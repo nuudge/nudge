@@ -273,6 +273,26 @@ impl App {
             .min(max_scroll) as u16;
         self.input_view_width = input_inner_width;
 
+        let prompt = match &self.pending {
+            Some(p) if self.mode == Mode::Foreground => {
+                let mut body = vec![
+                    Line::from(vec![
+                        Span::styled("Tool: ", Style::default().add_modifier(Modifier::BOLD)),
+                        Span::raw(p.tool_name.clone()),
+                    ]),
+                    Line::from(""),
+                ];
+                for line in p.summary.lines() {
+                    body.push(Line::from(sanitize_span_text(line)));
+                }
+                body.push(Line::from(""));
+                let para = Paragraph::new(body).wrap(Wrap { trim: false });
+                let rows = para.line_count(input_inner_width as u16) as u16;
+                Some((para, rows))
+            }
+            _ => None,
+        };
+
         // The QR panel replaces the input box; the log shrinks (Min(0)) rather than
         // being taken over.
         let show_qr = self.mode == Mode::Background
@@ -292,6 +312,10 @@ impl App {
             (Constraint::Min(0), (qr_rows + code_rows + 6) as u16)
         } else if self.mode == Mode::Background {
             (Constraint::Min(3), 4)
+        } else if let Some((_, rows)) = &prompt {
+            // borders(2) + body + the fixed Allow row, capped at 40% of the frame.
+            let cap = (f.area().height * 2 / 5).max(5);
+            (Constraint::Min(3), (rows + 3).min(cap))
         } else {
             (Constraint::Min(3), input_height)
         };
@@ -409,6 +433,27 @@ impl App {
                 .wrap(Wrap { trim: true })
                 .block(Block::default().borders(Borders::ALL).title("paused"));
             f.render_widget(banner, input_area);
+        } else if let (Some((body, rows)), Some(p)) = (prompt, self.pending.as_mut()) {
+            let max_scroll = rows.saturating_sub(input_area.height.saturating_sub(3));
+            p.scroll = p.scroll.min(max_scroll);
+            let title = if max_scroll > 0 {
+                "permission (↑/↓ scroll)"
+            } else {
+                "permission"
+            };
+            let block = Block::default().borders(Borders::ALL).title(title);
+            let [body_area, allow_area] =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
+                    .areas(block.inner(input_area));
+            f.render_widget(block, input_area);
+            f.render_widget(body.scroll((p.scroll, 0)), body_area);
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    "Allow?  [y]es  /  [N]o",
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+                allow_area,
+            );
         } else {
             // Pre-wrapped into rows (see wrap_input) so the Paragraph needs no `Wrap`,
             // keeping the cursor mapping below exact.
@@ -427,6 +472,11 @@ impl App {
                 x: input_area.x + 1 + cursor_col as u16,
                 y: input_area.y + 1 + cursor_row_vis,
             });
+        }
+
+        // Pickers would cover the bottom-pane permission prompt, so they wait for its answer.
+        if self.pending.is_some() {
+            return;
         }
 
         if let Some(sel) = self.model_picker {
@@ -497,41 +547,6 @@ impl App {
                     .borders(Borders::ALL)
                     .title("Connect a peer session"),
             );
-            f.render_widget(para, popup);
-        }
-
-        // Drawn last so a permission prompt sits on top of an open picker.
-        if let Some(p) = &mut self.pending {
-            let popup = centered_rect(60, 30, f.area());
-            f.render_widget(Clear, popup);
-            let mut body = vec![
-                Line::from(vec![
-                    Span::styled("Tool: ", Style::default().add_modifier(Modifier::BOLD)),
-                    Span::raw(p.tool_name.clone()),
-                ]),
-                Line::from(""),
-            ];
-            for line in p.summary.lines() {
-                body.push(Line::from(sanitize_span_text(line)));
-            }
-            body.push(Line::from(""));
-            body.push(Line::from(Span::styled(
-                "Allow?  [y]es  /  [N]o",
-                Style::default().add_modifier(Modifier::BOLD),
-            )));
-            let para = Paragraph::new(body).wrap(Wrap { trim: false });
-            let inner_width = popup.width.saturating_sub(2);
-            let visible = popup.height.saturating_sub(2);
-            let max_scroll = (para.line_count(inner_width) as u16).saturating_sub(visible);
-            p.scroll = p.scroll.min(max_scroll);
-            let title = if max_scroll > 0 {
-                "permission (↑/↓ scroll)"
-            } else {
-                "permission"
-            };
-            let para = para
-                .block(Block::default().borders(Borders::ALL).title(title))
-                .scroll((p.scroll, 0));
             f.render_widget(para, popup);
         }
     }

@@ -319,7 +319,7 @@ impl App {
 
     // Returns true when visible state changed, so the caller can skip motion-only redraws.
     pub(super) fn handle_mouse(&mut self, ev: MouseEvent) -> bool {
-        // A permission popup is modal, so the wheel scrolls it rather than the log behind.
+        // A pending permission prompt is modal, so the wheel scrolls it rather than the log.
         if let Some(pending) = &mut self.pending {
             match ev.kind {
                 MouseEventKind::ScrollUp => {
@@ -728,5 +728,55 @@ mod tests {
         assert!(app.session_picker.is_none());
         assert!(rx.try_recv().is_err(), "Esc must send nothing");
         assert_eq!(app.input, "draft");
+    }
+
+    fn render_rows(app: &mut App, height: u16) -> Vec<String> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    fn request_permission(app: &mut App, summary: &str) {
+        app.handle_agent_event(crate::core::ControllerEvent::PermissionRequest {
+            tool_use_id: "t".into(),
+            tool_name: "Bash".into(),
+            summary: summary.into(),
+        });
+    }
+
+    #[tokio::test]
+    async fn permission_prompt_replaces_the_input_box_and_keeps_the_log_visible() {
+        let mut app = app_with_input("draft", 5, 80);
+        app.push(super::super::app::LogEntry::Info("earlier log line".into()));
+        request_permission(&mut app, "rm -rf target");
+
+        let rows = render_rows(&mut app, 20);
+        assert!(rows[1..10].iter().any(|r| r.contains("earlier log line")));
+        let bottom = rows[10..].join("\n");
+        assert!(bottom.contains("rm -rf target"), "{bottom}");
+        assert!(rows[18].contains("Allow?"), "{}", rows[18]);
+        assert!(!bottom.contains("draft"), "{bottom}");
+
+        let (tx, _rx) = mpsc::channel(4);
+        app.handle_key(press(KeyCode::Char('y')), &tx);
+        let rows = render_rows(&mut app, 20);
+        assert!(rows[17].contains("message ("), "{}", rows[17]);
+        assert!(rows[18].contains("draft"), "{}", rows[18]);
+    }
+
+    #[tokio::test]
+    async fn long_permission_prompt_is_capped_and_keeps_the_allow_line() {
+        let mut app = test_app();
+        let summary: Vec<String> = (0..100).map(|i| format!("line {i}")).collect();
+        request_permission(&mut app, &summary.join("\n"));
+
+        let rows = render_rows(&mut app, 30);
+        // 40% of 30 rows: the prompt's top border sits at row 18.
+        assert!(rows[18].contains("permission (↑/↓ scroll)"), "{}", rows[18]);
+        assert!(rows[28].contains("Allow?"), "{}", rows[28]);
     }
 }
