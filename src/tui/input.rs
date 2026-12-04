@@ -198,20 +198,11 @@ impl App {
             KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.expanded = !self.expanded;
             }
-            // Alt/Ctrl+Enter = newline. Shift+Enter is unsupported: the kitty flag that
-            // would disambiguate it breaks IME composition in crossterm 0.28.
-            KeyCode::Enter
-                if key
-                    .modifiers
-                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
-            {
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.insert_char('\n');
             }
-            // Ctrl+J fallback: terminals without the kitty protocol send Ctrl+Enter as
-            // bare CR (indistinguishable from Enter), but Ctrl+J (LF) is unambiguous.
-            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.insert_char('\n');
-            }
+            // Swallow Ctrl+J so it doesn't type a literal 'j'.
+            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {}
             // Odd trailing-backslash count = newline (POSIX parity): the newline escape
             // hatch that works regardless of terminal quirks.
             KeyCode::Enter
@@ -638,6 +629,45 @@ mod tests {
         app.handle_key(ctrl('w'), &tx);
         assert_eq!(app.input, "hello ");
         assert_eq!(app.cursor, 6);
+    }
+
+    #[tokio::test]
+    async fn shift_enter_inserts_newline_without_sending() {
+        let mut app = app_with_input("hi", 2, 80);
+        let (tx, mut rx) = mpsc::channel(4);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), &tx);
+        assert_eq!(app.input, "hi\n");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn alt_enter_sends() {
+        let mut app = app_with_input("hi", 2, 80);
+        let (tx, mut rx) = mpsc::channel(4);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), &tx);
+        assert!(app.input.is_empty());
+        match rx.try_recv() {
+            Ok(UiEvent::UserMessage { text }) => assert_eq!(text, "hi"),
+            other => panic!("expected the message, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn backslash_enter_inserts_newline() {
+        let mut app = app_with_input("hi\\", 3, 80);
+        let (tx, mut rx) = mpsc::channel(4);
+        app.handle_key(press(KeyCode::Enter), &tx);
+        assert_eq!(app.input, "hi\n");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn ctrl_j_inserts_nothing() {
+        let mut app = app_with_input("hi", 2, 80);
+        let (tx, mut rx) = mpsc::channel(4);
+        app.handle_key(ctrl('j'), &tx);
+        assert_eq!(app.input, "hi");
+        assert!(rx.try_recv().is_err());
     }
 
     fn header_after_session_info(auto: bool) -> String {

@@ -182,7 +182,7 @@ fn enter_screen<W: Write>(w: &mut W) -> io::Result<()> {
         EnableBracketedPaste,
         EnableMouseCapture
     )?;
-    // Opt into the kitty keyboard protocol so Ctrl/Shift+Enter arrive as distinct
+    // Opt into the kitty keyboard protocol so Shift+Enter arrives as distinct
     // events. Best-effort: unsupported terminals ignore the CSI, so don't error.
     let _ = execute!(
         w,

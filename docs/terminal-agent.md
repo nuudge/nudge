@@ -75,7 +75,7 @@ Message input (readline-style editing):
 | Key | Action |
 |---|---|
 | `Enter` | send message |
-| `Alt+Enter` / `Ctrl+Enter` / `Ctrl-J` / trailing `\` + `Enter` | insert newline (paste keeps newlines) |
+| `Shift+Enter` / trailing `\` + `Enter` | insert newline (paste keeps newlines) |
 | `←` `→` | move cursor one character |
 | `↑` `↓` | move cursor one display row (follows wrapped lines; the input box scrolls to keep the cursor visible) |
 | `Ctrl-A` / `Ctrl-E` | jump to start / end of line |
@@ -95,7 +95,7 @@ Everything else:
 | `Ctrl-C` (or `Ctrl-D` on empty input) | quit |
 
 > **tmux users**: plugins that bind `C-h/j/k/l` for pane navigation (e.g.
-> vim-tmux-navigator) intercept `Ctrl-J`/`Ctrl-K` before nudge sees them. Add `nudge` to
+> vim-tmux-navigator) intercept `Ctrl-K` before nudge sees them. Add `nudge` to
 > the plugin's pass-through pattern, e.g.
 > `set -g @vim_navigator_pattern '(\S+/)?g?\.?(view|l?n?vim?x?|fzf|nudge)(diff)?(-wrapped)?'`.
 
