@@ -89,7 +89,7 @@ Everything else:
 |---|---|
 | `Ctrl-O` | expand / collapse tool results and thinking |
 | mouse wheel / `PgUp` `PgDn` / `Home` `End` | scroll the log / jump / resume tail-follow |
-| `y` / `n` / `Esc` | answer permission prompt (`↑` `↓` `PgUp` `PgDn` scroll its detail popup) |
+| `y` / `n` / `Esc` | answer permission prompt (shown in place of the input box; `↑` `↓` `PgUp` `PgDn` scroll its detail) |
 | `↑` `↓` then `Enter` / `Esc` | choose / cancel in the model picker (`/model`) |
 | `Enter` (while backgrounded) | return to the foreground |
 | `Ctrl-C` (or `Ctrl-D` on empty input) | quit |
