@@ -99,6 +99,24 @@ Everything else:
 > the plugin's pass-through pattern, e.g.
 > `set -g @vim_navigator_pattern '(\S+/)?g?\.?(view|l?n?vim?x?|fzf|nudge)(diff)?(-wrapped)?'`.
 
+> **Shift+Enter** needs a terminal that speaks the kitty keyboard protocol (kitty,
+> Ghostty, WezTerm, iTerm2, Alacritty 0.16+). Elsewhere, trailing `\` + `Enter`
+> always works.
+>
+> tmux doesn't speak the kitty protocol, so inside tmux it only forwards
+> Shift+Enter with extended keys forced on:
+>
+> ```tmux
+> set -s extended-keys always
+> set -s extended-keys-format csi-u
+> set -as terminal-features ',*:extkeys'
+> ```
+>
+> tmux requests extended keys from the outer terminal with xterm's
+> modifyOtherKeys, which Alacritty doesn't implement. Under tmux in Alacritty,
+> also bind Shift+Enter in `alacritty.toml`:
+> `{ key = "Return", mods = "Shift", chars = "\u001b[13;2u" }`.
+
 ## Slash commands
 
 Type these as a single-line message starting with `/` (multi-line input that happens to
