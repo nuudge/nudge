@@ -417,7 +417,7 @@ impl App {
                 .scroll((input_scroll, 0))
                 .block(
                     Block::default().borders(Borders::ALL).title(
-                        "message (Enter=send · Alt+Enter or \\<Enter>=newline · Ctrl-U/K/W=delete · Ctrl-O=expand · /background · Ctrl-C=quit)",
+                        "message (Enter=send · Shift+Enter or \\<Enter>=newline · Ctrl-U/K/W=delete · Ctrl-O=expand · /background · Ctrl-C=quit)",
                     ),
                 );
             f.render_widget(input, input_area);
