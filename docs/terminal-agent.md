@@ -80,7 +80,7 @@ message.
 | `Enter` | — | send the message |
 | `Shift+Enter` or trailing `\` + `Enter` | — | insert a newline (paste keeps newlines) |
 | `←` `→` | — | move the cursor one character |
-| `↑` `↓` | — | move the cursor one display row (follows wrapped lines) |
+| `↑` `↓` | — | move the cursor one display row (follows wrapped lines); on the first / last row, step through [message history](#message-history) |
 | `Backspace` | — | delete the character before the cursor |
 | `Ctrl-A` / `Ctrl-E` | — | jump to start / end of line |
 | `Ctrl-U` / `Ctrl-K` | — | delete to start / end of line |
@@ -122,6 +122,21 @@ message.
 > vim-tmux-navigator) intercept `Ctrl-K` before nudge sees them. Add `nudge` to
 > the plugin's pass-through pattern, e.g.
 > `set -g @vim_navigator_pattern '(\S+/)?g?\.?(view|l?n?vim?x?|fzf|nudge)(diff)?(-wrapped)?'`.
+
+### Message history
+
+`↑` on the input's first row (or in an empty box) recalls your previous message or slash
+command; keep pressing to go further back. `↓` on the last row steps forward, and past the
+newest entry it brings back what you were typing. A recalled multi-line entry opens with
+the cursor at its end, so `↑` walks its lines before going further back.
+
+Sending a recalled entry, edited or not, adds it as a new entry and leaves the original
+unchanged. Edits are dropped if you move to another entry or back to your draft without
+sending. A repeat of the newest entry isn't added twice, and messages from peers or other
+users never appear.
+
+History lives in memory and ends when nudge quits. `--resume` brings back the messages you
+sent earlier in the session, but not slash commands.
 
 ### Copying text
 

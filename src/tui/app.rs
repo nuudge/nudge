@@ -56,6 +56,12 @@ pub(super) struct App {
     pub(super) cursor: usize,
     // Input-box wrap width from the last render; Up/Down need it to map wrapped rows.
     pub(super) input_view_width: usize,
+    pub(super) history: Vec<String>,
+    // Some while browsing history; the draft is restored on moving past the newest entry.
+    pub(super) history_pos: Option<usize>,
+    pub(super) history_draft: String,
+    // A foreground re-attach replays echoes already in history; this many are skipped.
+    pub(super) replay_skip: usize,
     // Empty = idle; non-empty drives the spinner.
     pub(super) status: String,
     pub(super) session_id: String,
@@ -140,6 +146,10 @@ impl App {
             input: String::new(),
             cursor: 0,
             input_view_width: 0,
+            history: Vec::new(),
+            history_pos: None,
+            history_draft: String::new(),
+            replay_skip: 0,
             status: String::new(),
             session_id: cfg.session_id,
             session_name: cfg.session_name,
@@ -185,6 +195,11 @@ impl App {
     // Clear the log so it rebuilds from the broker's replay on reattach.
     pub(super) fn enter_foreground(&mut self) {
         self.mode = Mode::Foreground;
+        self.replay_skip = self
+            .log
+            .iter()
+            .filter(|e| matches!(e, LogEntry::User { sender, .. } if *sender == self.self_name))
+            .count();
         self.log.clear();
         self.scroll = 0;
         self.auto_scroll = true;
@@ -193,6 +208,12 @@ impl App {
     // Doesn't touch auto_scroll — an event shouldn't yank a reading user to the bottom.
     pub(super) fn push(&mut self, entry: LogEntry) {
         self.log.push(entry);
+    }
+
+    pub(super) fn push_history(&mut self, text: String) {
+        if !text.trim().is_empty() && self.history.last() != Some(&text) {
+            self.history.push(text);
+        }
     }
 
     fn scope_qr(&self, scope: PairScope) -> Option<&String> {
