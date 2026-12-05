@@ -179,7 +179,9 @@ async fn run_loop<H: SessionHandle>(
                     let result = view::open_in_editor(&text, line).await;
                     enable_raw_mode()?;
                     enter_screen(terminal.backend_mut())?;
-                    terminal.clear()?;
+                    // Not clear(): since ratatui 0.30 it first queries the cursor position,
+                    // which can time out. Resizing to the same size clears without querying.
+                    terminal.resize(terminal.size()?.into())?;
                     input_stream = EventStream::new();
                     if let Err(e) = result {
                         app.push(LogEntry::Warn(e));
