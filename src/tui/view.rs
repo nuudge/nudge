@@ -46,12 +46,20 @@ pub(super) fn conversation_markdown(log: &[LogEntry], self_name: &str) -> Option
     Some((lines.join("\n") + "\n", line))
 }
 
-// Edits are discarded: the file is removed once the editor exits.
-pub(super) async fn open_in_editor(text: &str, line: usize) -> Result<(), String> {
+pub(super) enum Edited {
+    Saved(String),
+    // The editor exited non-zero; carries the message describing it.
+    Cancelled(String),
+}
+
+// Opens `text` at `line` in the user's editor. The temp file is removed once the editor
+// exits; on a zero exit its contents come back as `Saved`.
+pub(super) async fn edit_in_editor(text: &str, line: usize, label: &str) -> Result<Edited, String> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let path = std::env::temp_dir().join(format!("nudge-view-{}-{nanos}.md", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("nudge-{label}-{}-{nanos}.md", std::process::id()));
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -74,11 +82,24 @@ pub(super) async fn open_in_editor(text: &str, line: usize) -> Result<(), String
         .env("NUDGE_EDITOR", &editor)
         .status()
         .await;
-    let _ = std::fs::remove_file(&path);
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("editor `{editor}` exited with {s}")),
+    let result = match status {
+        Ok(s) if s.success() => std::fs::read_to_string(&path)
+            .map(Edited::Saved)
+            .map_err(|e| format!("could not read {}: {e}", path.display())),
+        Ok(s) => Ok(Edited::Cancelled(format!(
+            "editor `{editor}` exited with {s}"
+        ))),
         Err(e) => Err(format!("could not start editor `{editor}`: {e}")),
+    };
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
+// Files conventionally end in a newline that isn't part of the draft.
+pub(super) fn draft_from_file(contents: String) -> String {
+    match contents.strip_suffix('\n') {
+        Some(stripped) => stripped.to_string(),
+        None => contents,
     }
 }
 
@@ -207,6 +228,14 @@ mod tests {
         assert_eq!(args("code --wait"), ["--wait", "--goto", "/tmp/v.md:12"]);
         assert_eq!(args("subl"), ["-w", "/tmp/v.md:12"]);
         assert_eq!(args("hx"), ["/tmp/v.md"]);
+    }
+
+    #[test]
+    fn draft_read_back_strips_exactly_one_trailing_newline() {
+        assert_eq!(draft_from_file("fix it\n".into()), "fix it");
+        assert_eq!(draft_from_file("fix it\n\n".into()), "fix it\n");
+        assert_eq!(draft_from_file("fix it".into()), "fix it");
+        assert_eq!(draft_from_file("\n".into()), "");
     }
 
     #[test]

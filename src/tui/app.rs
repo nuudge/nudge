@@ -1,4 +1,7 @@
+use crate::config::InputMode;
 use crate::core::{HandoffStatus, SessionChoice};
+
+use super::vim::Vim;
 
 // Stored semantically (not pre-rendered) so the Ctrl-O expand toggle can re-format.
 pub(super) enum LogEntry {
@@ -62,6 +65,8 @@ pub(super) struct App {
     pub(super) history_draft: String,
     // A foreground re-attach replays echoes already in history; this many are skipped.
     pub(super) replay_skip: usize,
+    // Some in vim input mode, where the editor state replaces `input` and `cursor`.
+    pub(super) vim: Option<Vim>,
     // Empty = idle; non-empty drives the spinner.
     pub(super) status: String,
     pub(super) session_id: String,
@@ -88,6 +93,7 @@ pub(super) struct App {
     pub(super) pending_transition: Option<Mode>,
     // Applied by the run loop, which owns the terminal the editor needs.
     pub(super) view_requested: bool,
+    pub(super) draft_requested: bool,
     // Present only on the owner TUI with NUDGE_RELAY set.
     pub(super) pairing_qr: Option<String>,
     pub(super) pairing_code: Option<String>,
@@ -119,6 +125,7 @@ pub struct UiConfig {
     pub is_owner: bool,
     pub user_name: String,
     pub models: Vec<(String, String)>,
+    pub input_mode: InputMode,
 }
 
 // Full is always minted when any pairing is; watch/agent may be absent.
@@ -150,6 +157,7 @@ impl App {
             history_pos: None,
             history_draft: String::new(),
             replay_skip: 0,
+            vim: (cfg.input_mode == InputMode::Vim).then(Vim::new),
             status: String::new(),
             session_id: cfg.session_id,
             session_name: cfg.session_name,
@@ -170,6 +178,7 @@ impl App {
             mode: Mode::Foreground,
             pending_transition: None,
             view_requested: false,
+            draft_requested: false,
             pairing_qr: cfg.pairing_qr,
             pairing_code: cfg.pairing_code,
             pairing_qr_watch: cfg.pairing_qr_watch,

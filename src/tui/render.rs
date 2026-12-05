@@ -263,7 +263,10 @@ impl App {
         let input_inner_width = f.area().width.saturating_sub(2).max(1) as usize;
         let (input_rows, cursor_row, cursor_col) =
             wrap_input(&self.input, self.cursor, input_inner_width);
-        let total_input_lines = input_rows.len();
+        let total_input_lines = match &self.vim {
+            Some(vim) => vim.wrapped_rows(input_inner_width),
+            None => input_rows.len(),
+        };
         let visible_input_lines = total_input_lines.clamp(1, MAX_INPUT_LINES);
         let input_height = (visible_input_lines as u16) + 2;
         // Scroll keeps the cursor on the last visible row when below the window.
@@ -455,6 +458,11 @@ impl App {
                 )),
                 allow_area,
             );
+        } else if let Some(vim) = self.vim.as_mut() {
+            let block = Block::default().borders(Borders::ALL).title(vim.title());
+            let inner = block.inner(input_area);
+            f.render_widget(block, input_area);
+            vim.render(inner, f.buffer_mut());
         } else {
             // Pre-wrapped into rows (see wrap_input) so the Paragraph needs no `Wrap`,
             // keeping the cursor mapping below exact.
