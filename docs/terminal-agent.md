@@ -70,30 +70,34 @@ The `--daemon` / `--attach` flags are about detaching and remote control — see
 
 ## TUI controls
 
-Message input (readline-style editing):
+Every key and slash command in one table. Type a slash command as a single-line message
+starting with `/`; multi-line input that starts with `/` (e.g. a pasted path) goes to the
+model.
 
-| Key | Action |
-|---|---|
-| `Enter` | send message |
-| `Shift+Enter` / trailing `\` + `Enter` | insert newline (paste keeps newlines) |
-| `←` `→` | move cursor one character |
-| `↑` `↓` | move cursor one display row (follows wrapped lines; the input box scrolls to keep the cursor visible) |
-| `Ctrl-A` / `Ctrl-E` | jump to start / end of line |
-| `Ctrl-U` | delete from cursor to start of line |
-| `Ctrl-K` | delete from cursor to end of line |
-| `Ctrl-W` | delete the previous word |
-
-Everything else:
-
-| Key | Action |
-|---|---|
-| `Ctrl-O` | expand / collapse tool results and thinking |
-| `Ctrl-G` / `Ctrl-Shift-G` | open the conversation in your editor (same as `/view`) |
-| mouse wheel / `PgUp` `PgDn` / `Home` `End` | scroll the log / jump / resume tail-follow |
-| `y` / `n` / `Esc` | answer permission prompt (shown in place of the input box; `↑` `↓` `PgUp` `PgDn` scroll its detail) |
-| `↑` `↓` then `Enter` / `Esc` | choose / cancel in the model picker (`/model`) |
-| `Enter` (while backgrounded) | return to the foreground |
-| `Ctrl-C` (or `Ctrl-D` on empty input) | quit |
+| Key | Command | Action |
+|---|---|---|
+| `Enter` | — | send the message |
+| `Shift+Enter` / trailing `\` + `Enter` | — | insert a newline (paste keeps newlines) |
+| `←` `→` | — | move the cursor one character |
+| `↑` `↓` | — | move the cursor one display row (follows wrapped lines) |
+| `Ctrl-A` / `Ctrl-E` | — | jump to start / end of line |
+| `Ctrl-U` / `Ctrl-K` | — | delete to start / end of line |
+| `Ctrl-W` | — | delete the previous word |
+| mouse wheel / `PgUp` `PgDn` | — | scroll the log |
+| `Home` / `End` | — | jump to the top / resume following the tail |
+| `Ctrl-O` | — | expand / collapse tool results and thinking |
+| `Ctrl-G` / `Ctrl-Shift-G` | `/view` | open the conversation in your editor — see [Copying text](#copying-text) |
+| `y` / `n` / `Esc` | — | answer the permission prompt (shown in place of the input box; `↑` `↓` `PgUp` `PgDn` scroll its detail) |
+| — | `/model` | open the model picker (`↑` `↓`, `Enter` / `Esc`); `/model <id>` switches directly |
+| — | `/mcp` | list loaded MCP servers and the dormant ones available to load |
+| — | `/mcp load <name>` / `/mcp unload <name>` | connect / disconnect a dormant server mid-session |
+| — | `/session-rename [name]` | rename the session; bare, the agent derives a name (git branch + short id in a repo, else an LLM-suggested summary) |
+| — | `/peers` | list connected peer agents and spawned subagents |
+| — | `/connect-peer [id\|name\|code]` | connect another session's agent: a local session by id, short id or name, a remote one by pairing code; bare, pick a local session — see [Peer agents](peers.md) |
+| — | `/auto` | toggle auto mode: work is delegated to a supervised subagent — see [Subagents](subagents.md#auto-mode) |
+| — | `/background` (alias `/bg`) | detach and run the agent headless; with `NUDGE_RELAY` set, also shows a pairing QR (`w` cycles full-access → watch-only → agent-peer) |
+| `Enter` (while backgrounded) | — | return to the foreground |
+| `Ctrl-C` (or `Ctrl-D` on empty input) | `exit` | quit |
 
 > **tmux users**: plugins that bind `C-h/j/k/l` for pane navigation (e.g.
 > vim-tmux-navigator) intercept `Ctrl-K` before nudge sees them. Add `nudge` to
@@ -118,22 +122,18 @@ Everything else:
 > also bind Shift+Enter in `alacritty.toml`:
 > `{ key = "Return", mods = "Shift", chars = "\u001b[13;2u" }`.
 
-## Slash commands
+### Copying text
 
-Type these as a single-line message starting with `/` (multi-line input that happens to
-start with `/`, e.g. a pasted path, still goes to the model):
+Press `Ctrl-G` (or type `/view`) to open the conversation in your editor, with the cursor
+on the last reply. Select and yank as usual, then quit the editor to return to nudge.
+Messages and replies appear in full as markdown, and tool calls as one-line summaries. It's
+a throwaway copy: edits are discarded and the file is deleted when you quit.
 
-| Command | Action |
-|---|---|
-| `/model` | open the model picker (`/model <id>` switches directly) |
-| `/mcp` | list loaded MCP servers and the dormant ones available to load |
-| `/mcp load <name>` / `/mcp unload <name>` | connect / disconnect a dormant server mid-session |
-| `/session-rename [name]` | rename the session; bare, the agent derives a name (git branch + short id in a repo, else an LLM-suggested summary) |
-| `/peers` | list connected peer agents and spawned subagents |
-| `/connect-peer <id\|name\|code>` | connect this agent to another session's agent: a local session by id, short id or name, a remote one by pairing code — see [Peer agents](peers.md) |
-| `/auto` | toggle auto mode: work is delegated to a supervised subagent — see [Subagents](subagents.md#auto-mode) |
-| `/background` (alias `/bg`) | detach and run the agent headless; with `NUDGE_RELAY` set, also shows a pairing QR (`w` cycles full-access → watch-only → agent-peer) — reattach with `Enter` |
-| `/view` | open the conversation as markdown in `$VISUAL` / `$EDITOR` (otherwise the first of `nvim`, `vim`, `emacs -nw`, `vi` on `PATH`), at the last reply, for selecting and copying; tool calls appear as one-line summaries, and edits are discarded |
+The editor is `$VISUAL`, then `$EDITOR`, otherwise the first of `nvim`, `vim`,
+`emacs -nw`, `vi` on your `PATH`.
+
+For a quick selection without the editor, hold `Shift` while dragging (`Option` in iTerm2).
+nudge captures the mouse for scrolling, so a plain drag doesn't select.
 
 ## Sessions
 
