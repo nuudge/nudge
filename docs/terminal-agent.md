@@ -70,16 +70,18 @@ The `--daemon` / `--attach` flags are about detaching and remote control — see
 
 ## TUI controls
 
-Every key and slash command in one table. Type a slash command as a single-line message
-starting with `/`; multi-line input that starts with `/` (e.g. a pasted path) goes to the
-model.
+Keys and slash commands. A single-line message starting with `/` is a slash command; an
+unrecognized one is answered with "unknown command" and not sent to the model. Multi-line
+input that starts with `/` (e.g. a pasted multi-line path list) goes to the model as a
+message.
 
 | Key | Command | Action |
 |---|---|---|
 | `Enter` | — | send the message |
-| `Shift+Enter` / trailing `\` + `Enter` | — | insert a newline (paste keeps newlines) |
+| `Shift+Enter` or trailing `\` + `Enter` | — | insert a newline (paste keeps newlines) |
 | `←` `→` | — | move the cursor one character |
 | `↑` `↓` | — | move the cursor one display row (follows wrapped lines) |
+| `Backspace` | — | delete the character before the cursor |
 | `Ctrl-A` / `Ctrl-E` | — | jump to start / end of line |
 | `Ctrl-U` / `Ctrl-K` | — | delete to start / end of line |
 | `Ctrl-W` | — | delete the previous word |
@@ -87,22 +89,16 @@ model.
 | `Home` / `End` | — | jump to the top / resume following the tail |
 | `Ctrl-O` | — | expand / collapse tool results and thinking |
 | `Ctrl-G` / `Ctrl-Shift-G` | `/view` | open the conversation in your editor — see [Copying text](#copying-text) |
-| `y` / `n` / `Esc` | — | answer the permission prompt (shown in place of the input box; `↑` `↓` `PgUp` `PgDn` scroll its detail) |
+| `y` / `n` or `Esc` | — | allow / deny the pending tool call (the prompt replaces the input box; `↑` `↓` `PgUp` `PgDn` and the mouse wheel scroll its detail) |
 | — | `/model` | open the model picker (`↑` `↓`, `Enter` / `Esc`); `/model <id>` switches directly |
 | — | `/mcp` | list loaded MCP servers and the dormant ones available to load |
 | — | `/mcp load <name>` / `/mcp unload <name>` | connect / disconnect a dormant server mid-session |
 | — | `/session-rename [name]` | rename the session; bare, the agent derives a name (git branch + short id in a repo, else an LLM-suggested summary) |
 | — | `/peers` | list connected peer agents and spawned subagents |
-| — | `/connect-peer [id\|name\|code]` | connect another session's agent: a local session by id, short id or name, a remote one by pairing code; bare, pick a local session — see [Peer agents](peers.md) |
+| — | `/connect-peer [id\|name\|code]` | connect a peer: a local session by id, short id or name, a remote one by pairing code; bare, pick one of this directory's other sessions (`↑` `↓`, `Enter` / `Esc`) — see [Peer agents](peers.md) |
 | — | `/auto` | toggle auto mode: work is delegated to a supervised subagent — see [Subagents](subagents.md#auto-mode) |
-| — | `/background` (alias `/bg`) | detach and run the agent headless; with `NUDGE_RELAY` set, also shows a pairing QR (`w` cycles full-access → watch-only → agent-peer) |
-| `Enter` (while backgrounded) | — | return to the foreground |
-| `Ctrl-C` (or `Ctrl-D` on empty input) | `exit` | quit |
-
-> **tmux users**: plugins that bind `C-h/j/k/l` for pane navigation (e.g.
-> vim-tmux-navigator) intercept `Ctrl-K` before nudge sees them. Add `nudge` to
-> the plugin's pass-through pattern, e.g.
-> `set -g @vim_navigator_pattern '(\S+/)?g?\.?(view|l?n?vim?x?|fzf|nudge)(diff)?(-wrapped)?'`.
+| — | `/background` (alias `/bg`) | detach and run the agent headless; with `NUDGE_RELAY` set, also shows a pairing QR. While backgrounded: `Enter` returns to the foreground, `w` cycles full-access → watch-only → agent-peer, `Ctrl-C` quits |
+| `Ctrl-C` (or `Ctrl-D` on empty input) | — | quit; typing `exit` and `Enter` also quits (answer or close an open prompt or picker first) |
 
 > **Shift+Enter** needs a terminal that speaks the kitty keyboard protocol (kitty,
 > Ghostty, WezTerm, iTerm2, Alacritty 0.16+). Elsewhere, trailing `\` + `Enter`
@@ -122,12 +118,19 @@ model.
 > also bind Shift+Enter in `alacritty.toml`:
 > `{ key = "Return", mods = "Shift", chars = "\u001b[13;2u" }`.
 
+> **tmux users**: plugins that bind `C-h/j/k/l` for pane navigation (e.g.
+> vim-tmux-navigator) intercept `Ctrl-K` before nudge sees them. Add `nudge` to
+> the plugin's pass-through pattern, e.g.
+> `set -g @vim_navigator_pattern '(\S+/)?g?\.?(view|l?n?vim?x?|fzf|nudge)(diff)?(-wrapped)?'`.
+
 ### Copying text
 
-Press `Ctrl-G` (or type `/view`) to open the conversation in your editor, with the cursor
-on the last reply. Select and yank as usual, then quit the editor to return to nudge.
-Messages and replies appear in full as markdown, and tool calls as one-line summaries. It's
-a throwaway copy: edits are discarded and the file is deleted when you quit.
+Press `Ctrl-G` (or type `/view`) to open the conversation in your editor. In vi, vim, nvim,
+nano, emacs, VS Code (`code`) and Sublime Text (`subl`) the cursor lands on the last reply;
+other editors open at the top. Select and yank as usual, then quit the editor to return to
+nudge. Messages and replies appear in full as markdown, and tool calls as one-line
+summaries (thinking, tool output and notices are left out). It's a throwaway copy: edits
+are discarded and the file is deleted when you quit.
 
 The editor is `$VISUAL`, then `$EDITOR`, otherwise the first of `nvim`, `vim`,
 `emacs -nw`, `vi` on your `PATH`.

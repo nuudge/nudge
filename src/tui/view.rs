@@ -70,8 +70,7 @@ pub(super) async fn open_in_editor(text: &str, line: usize) -> Result<(), String
         .arg("-c")
         .arg("$NUDGE_EDITOR \"$@\"")
         .arg("sh")
-        .arg(format!("+{line}"))
-        .arg(&path)
+        .args(editor_args(&editor, &path.to_string_lossy(), line))
         .env("NUDGE_EDITOR", &editor)
         .status()
         .await;
@@ -90,6 +89,34 @@ fn fallback_editor(path: &str) -> &'static str {
         .into_iter()
         .find(|(bin, _)| std::env::split_paths(path).any(|dir| dir.join(bin).is_file()))
         .map_or("vi", |(_, cmd)| cmd)
+}
+
+// Arguments that open {path} at {line}, keyed by program name. GUI editors need their
+// wait flag, or they return at once and the file is deleted before it's read.
+const LINE_ARGS: &[(&str, &[&str])] = &[
+    ("vi", &["+{line}", "{path}"]),
+    ("vim", &["+{line}", "{path}"]),
+    ("nvim", &["+{line}", "{path}"]),
+    ("nano", &["+{line}", "{path}"]),
+    ("emacs", &["+{line}", "{path}"]),
+    ("code", &["--wait", "--goto", "{path}:{line}"]),
+    ("subl", &["-w", "{path}:{line}"]),
+];
+
+fn editor_args(editor: &str, path: &str, line: usize) -> Vec<String> {
+    let program = editor.split_whitespace().next().unwrap_or("");
+    let program = program.rsplit('/').next().unwrap_or(program);
+    let template: &[&str] = LINE_ARGS
+        .iter()
+        .find(|(name, _)| *name == program)
+        .map_or(&["{path}"], |(_, args)| args);
+    template
+        .iter()
+        .map(|a| {
+            a.replace("{path}", path)
+                .replace("{line}", &line.to_string())
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -169,6 +196,17 @@ mod tests {
         std::fs::remove_file(some.join("vim")).unwrap();
         assert_eq!(fallback_editor(&path(&[&some])), "emacs -nw");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn editor_args_jump_to_the_line_in_known_editors_only() {
+        let args = |editor| editor_args(editor, "/tmp/v.md", 12);
+        assert_eq!(args("nvim"), ["+12", "/tmp/v.md"]);
+        assert_eq!(args("/usr/bin/vim -R"), ["+12", "/tmp/v.md"]);
+        assert_eq!(args("emacs -nw"), ["+12", "/tmp/v.md"]);
+        assert_eq!(args("code --wait"), ["--wait", "--goto", "/tmp/v.md:12"]);
+        assert_eq!(args("subl"), ["-w", "/tmp/v.md:12"]);
+        assert_eq!(args("hx"), ["/tmp/v.md"]);
     }
 
     #[test]
