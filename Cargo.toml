@@ -53,3 +53,5 @@ base64 = "0.22"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std"] }
+edtui = { version = "0.11.10", default-features = false }
+unicode-width = "0.2"

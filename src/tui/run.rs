@@ -21,7 +21,8 @@ use crate::core::{
 
 use super::SPINNER_TICK;
 use super::app::{App, LogEntry, Mode, UiConfig};
-use super::view;
+use super::view::{self, Edited};
+use super::vim;
 
 pub async fn run<H: SessionHandle>(
     host: &H,
@@ -163,30 +164,57 @@ async fn run_loop<H: SessionHandle>(
             }
         }
 
-        if std::mem::take(&mut app.view_requested) {
+        if let Some(text) = app.vim.as_mut().and_then(|v| v.take_clipboard()) {
+            let out = terminal.backend_mut();
+            out.write_all(vim::osc52(&text).as_bytes())?;
+            out.flush()?;
+        }
+
+        let editor_job = if std::mem::take(&mut app.view_requested) {
             match view::conversation_markdown(&app.log, &app.self_name) {
                 None => {
                     app.push(LogEntry::Info("nothing to view yet".into()));
                     app.auto_scroll = true;
+                    None
                 }
-                Some((text, line)) => {
-                    // EventStream's reader thread would steal the editor's keystrokes;
-                    // dropping the stream stops it.
-                    drop(input_stream);
-                    disable_raw_mode()?;
-                    leave_screen(terminal.backend_mut())?;
-                    terminal.show_cursor()?;
-                    let result = view::open_in_editor(&text, line).await;
-                    enable_raw_mode()?;
-                    enter_screen(terminal.backend_mut())?;
-                    // Not clear(): since ratatui 0.30 it first queries the cursor position,
-                    // which can time out. Resizing to the same size clears without querying.
-                    terminal.resize(terminal.size()?.into())?;
-                    input_stream = EventStream::new();
-                    if let Err(e) = result {
-                        app.push(LogEntry::Warn(e));
-                        app.auto_scroll = true;
+                Some((text, line)) => Some((false, text, line)),
+            }
+        } else if std::mem::take(&mut app.draft_requested) {
+            app.vim.as_ref().map(|v| {
+                let draft = v.text();
+                let last_line = draft.split('\n').count();
+                (true, format!("{draft}\n"), last_line)
+            })
+        } else {
+            None
+        };
+        if let Some((is_draft, text, line)) = editor_job {
+            // EventStream's reader thread would steal the editor's keystrokes;
+            // dropping the stream stops it.
+            drop(input_stream);
+            disable_raw_mode()?;
+            leave_screen(terminal.backend_mut())?;
+            terminal.show_cursor()?;
+            let label = if is_draft { "draft" } else { "view" };
+            let result = view::edit_in_editor(&text, line, label).await;
+            enable_raw_mode()?;
+            enter_screen(terminal.backend_mut())?;
+            // Not clear(): since ratatui 0.30 it first queries the cursor position,
+            // which can time out. Resizing to the same size clears without querying.
+            terminal.resize(terminal.size()?.into())?;
+            input_stream = EventStream::new();
+            match result {
+                Ok(Edited::Saved(contents)) if is_draft => {
+                    if let Some(vim) = app.vim.as_mut() {
+                        vim.set_text(&view::draft_from_file(contents));
                     }
+                }
+                Ok(Edited::Saved(_)) => {}
+                // A non-zero exit from the draft editor is a deliberate cancel (`:cq`).
+                Ok(Edited::Cancelled(_)) if is_draft => {}
+                Ok(Edited::Cancelled(e)) | Err(e) => {
+                    app.push(LogEntry::Warn(e));
+                    app.auto_scroll = true;
                 }
             }
         }

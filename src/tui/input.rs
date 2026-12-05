@@ -4,6 +4,7 @@ use tokio::sync::mpsc;
 use crate::core::UiEvent;
 
 use super::app::{App, LogEntry, Mode};
+use super::vim::Intercept;
 
 impl App {
     pub(super) fn handle_background_key(&mut self, key: KeyEvent) {
@@ -219,26 +220,21 @@ impl App {
             return;
         }
 
+        if self.handle_global_key(key, ui_tx) {
+            return;
+        }
+        if let Some(vim) = &mut self.vim {
+            match vim.on_key(key) {
+                None => {}
+                Some(Intercept::Submit) => self.submit_vim(ui_tx),
+                Some(Intercept::Older) => self.recall_into_vim(Self::history_prev),
+                Some(Intercept::Newer) => self.recall_into_vim(Self::history_next),
+                Some(Intercept::EditDraft) => self.draft_requested = true,
+            }
+            return;
+        }
+
         match key.code {
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let _ = ui_tx.try_send(UiEvent::Quit);
-                self.quit = true;
-            }
-            KeyCode::Char('d')
-                if key.modifiers.contains(KeyModifiers::CONTROL) && self.input.is_empty() =>
-            {
-                let _ = ui_tx.try_send(UiEvent::Quit);
-                self.quit = true;
-            }
-            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.expanded = !self.expanded;
-            }
-            // Ctrl+Shift+G arrives as 'G', as 'g'+SHIFT, or (without kitty) as plain Ctrl+G.
-            KeyCode::Char('g') | KeyCode::Char('G')
-                if key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                self.view_requested = true;
-            }
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.insert_char('\n');
             }
@@ -258,34 +254,7 @@ impl App {
                 self.backspace();
                 self.insert_char('\n');
             }
-            KeyCode::Enter => {
-                let trimmed = self.input.trim();
-                if trimmed.is_empty() {
-                    return;
-                }
-                if trimmed.eq_ignore_ascii_case("exit") {
-                    let _ = ui_tx.try_send(UiEvent::Quit);
-                    self.quit = true;
-                    return;
-                }
-                self.history_pos = None;
-                self.history_draft.clear();
-                // Single-line `/...` is a slash command; multi-line starting with `/` is a message.
-                if trimmed.starts_with('/') && !trimmed.contains('\n') {
-                    let cmd = trimmed.to_string();
-                    self.clear_input();
-                    self.push_history(cmd.clone());
-                    self.handle_command(&cmd, ui_tx);
-                    return;
-                }
-                let text = std::mem::take(&mut self.input);
-                self.cursor = 0;
-                // Rendered on the broker's echo, not here, so live and replay match. The echo
-                // also adds it to history.
-                self.status = "thinking".into();
-                self.auto_scroll = true;
-                let _ = ui_tx.try_send(UiEvent::UserMessage { text });
-            }
+            KeyCode::Enter => self.submit(ui_tx),
             KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.cursor = self.line_start();
             }
@@ -321,13 +290,6 @@ impl App {
             KeyCode::Backspace => {
                 self.backspace();
             }
-            KeyCode::PageUp => {
-                self.auto_scroll = false;
-                self.scroll = self.scroll.saturating_sub(10);
-            }
-            KeyCode::PageDown => {
-                self.scroll = self.scroll.saturating_add(10);
-            }
             KeyCode::Home => {
                 self.auto_scroll = false;
                 self.scroll = 0;
@@ -336,6 +298,103 @@ impl App {
                 self.auto_scroll = true;
             }
             _ => {}
+        }
+    }
+
+    // Keys nudge keeps in both input modes. Returns whether the key was taken.
+    fn handle_global_key(&mut self, key: KeyEvent, ui_tx: &mpsc::Sender<UiEvent>) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('c') if ctrl => {
+                let _ = ui_tx.try_send(UiEvent::Quit);
+                self.quit = true;
+            }
+            KeyCode::Char('d') if ctrl && self.input_is_empty() => {
+                let _ = ui_tx.try_send(UiEvent::Quit);
+                self.quit = true;
+            }
+            KeyCode::Char('o') if ctrl => {
+                self.expanded = !self.expanded;
+            }
+            // Ctrl+Shift+G arrives as 'G', as 'g'+SHIFT, or (without kitty) as plain Ctrl+G.
+            KeyCode::Char('g') | KeyCode::Char('G') if ctrl => {
+                self.view_requested = true;
+            }
+            KeyCode::PageUp => {
+                self.auto_scroll = false;
+                self.scroll = self.scroll.saturating_sub(10);
+            }
+            KeyCode::PageDown => {
+                self.scroll = self.scroll.saturating_add(10);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn input_is_empty(&self) -> bool {
+        match &self.vim {
+            Some(vim) => vim.text().is_empty(),
+            None => self.input.is_empty(),
+        }
+    }
+
+    fn submit(&mut self, ui_tx: &mpsc::Sender<UiEvent>) {
+        let trimmed = self.input.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.eq_ignore_ascii_case("exit") {
+            let _ = ui_tx.try_send(UiEvent::Quit);
+            self.quit = true;
+            return;
+        }
+        self.history_pos = None;
+        self.history_draft.clear();
+        // Single-line `/...` is a slash command; multi-line starting with `/` is a message.
+        if trimmed.starts_with('/') && !trimmed.contains('\n') {
+            let cmd = trimmed.to_string();
+            self.clear_input();
+            self.push_history(cmd.clone());
+            self.handle_command(&cmd, ui_tx);
+            return;
+        }
+        let text = std::mem::take(&mut self.input);
+        self.cursor = 0;
+        // Rendered on the broker's echo, not here, so live and replay match. The echo
+        // also adds it to history.
+        self.status = "thinking".into();
+        self.auto_scroll = true;
+        let _ = ui_tx.try_send(UiEvent::UserMessage { text });
+    }
+
+    // In vim mode `input` holds the editor's text only for the duration of a submit or a
+    // history step, so both share the standard-mode code.
+    fn submit_vim(&mut self, ui_tx: &mpsc::Sender<UiEvent>) {
+        if let Some(vim) = &self.vim {
+            self.input = vim.text();
+        }
+        self.submit(ui_tx);
+        if self.input.trim().is_empty() {
+            self.clear_input();
+            if let Some(vim) = &mut self.vim {
+                vim.clear();
+            }
+        }
+    }
+
+    fn recall_into_vim(&mut self, step: fn(&mut Self)) {
+        if let Some(vim) = &self.vim {
+            self.input = vim.text();
+        }
+        let before = self.history_pos;
+        step(self);
+        let text = std::mem::take(&mut self.input);
+        self.cursor = 0;
+        if self.history_pos != before
+            && let Some(vim) = &mut self.vim
+        {
+            vim.set_text(&text);
         }
     }
 
@@ -404,17 +463,18 @@ impl App {
     // Bracketed paste arrives as one event (newlines intact). Normalize tabs/control
     // chars here, since a literal tab garbles cells and desyncs the cursor math.
     pub(super) fn handle_paste(&mut self, text: String) {
+        let mut normalized = String::with_capacity(text.len());
         for c in text.chars() {
             match c {
-                '\t' => {
-                    for _ in 0..4 {
-                        self.insert_char(' ');
-                    }
-                }
-                '\n' => self.insert_char('\n'),
+                '\t' => normalized.push_str("    "),
+                '\n' => normalized.push('\n'),
                 c if c.is_control() => {}
-                c => self.insert_char(c),
+                c => normalized.push(c),
             }
+        }
+        match &mut self.vim {
+            Some(vim) => vim.insert_str(&normalized),
+            None => normalized.chars().for_each(|c| self.insert_char(c)),
         }
     }
 }
@@ -498,6 +558,7 @@ mod tests {
             is_owner: true,
             user_name: "u".into(),
             models: Vec::new(),
+            input_mode: crate::config::InputMode::Standard,
         })
     }
 
@@ -986,5 +1047,168 @@ mod tests {
         assert_eq!(app.history_pos, None);
         echo(&mut app, "fix it!", "u");
         assert_eq!(app.history, ["fix it", "fix it!"]);
+    }
+    fn vim_app() -> App {
+        let mut app = test_app();
+        app.vim = Some(super::super::vim::Vim::new());
+        app
+    }
+
+    fn type_keys(app: &mut App, text: &str, tx: &mpsc::Sender<UiEvent>) {
+        for c in text.chars() {
+            app.handle_key(press(KeyCode::Char(c)), tx);
+        }
+    }
+
+    fn vim_text(app: &App) -> String {
+        app.vim.as_ref().unwrap().text()
+    }
+
+    fn vim_mode(app: &App) -> edtui::EditorMode {
+        app.vim.as_ref().unwrap().state.mode
+    }
+
+    #[tokio::test]
+    async fn vim_insert_mode_enter_inserts_a_newline_and_sends_nothing() {
+        let mut app = vim_app();
+        let (tx, mut rx) = mpsc::channel(4);
+        type_keys(&mut app, "hi", &tx);
+        app.handle_key(press(KeyCode::Enter), &tx);
+        assert_eq!(vim_text(&app), "hi\n");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn vim_esc_then_enter_sends_and_leaves_an_empty_insert_mode_box() {
+        let mut app = vim_app();
+        let (tx, mut rx) = mpsc::channel(4);
+        assert_eq!(vim_mode(&app), edtui::EditorMode::Insert);
+        type_keys(&mut app, "hi", &tx);
+        app.handle_key(press(KeyCode::Esc), &tx);
+        assert_eq!(vim_mode(&app), edtui::EditorMode::Normal);
+        app.handle_key(press(KeyCode::Enter), &tx);
+        match rx.try_recv() {
+            Ok(UiEvent::UserMessage { text }) => assert_eq!(text, "hi"),
+            other => panic!("expected the message, got {other:?}"),
+        }
+        assert_eq!(vim_text(&app), "");
+        assert_eq!(vim_mode(&app), edtui::EditorMode::Insert);
+    }
+
+    #[tokio::test]
+    async fn vim_normal_mode_enter_runs_slash_commands_through_the_shared_submit() {
+        let mut app = vim_app();
+        let (tx, mut rx) = mpsc::channel(4);
+        type_keys(&mut app, "/view", &tx);
+        app.handle_key(press(KeyCode::Esc), &tx);
+        app.handle_key(press(KeyCode::Enter), &tx);
+        assert!(app.view_requested);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.history, ["/view"]);
+    }
+
+    #[tokio::test]
+    async fn vim_k_on_the_first_row_recalls_history_and_moves_up_elsewhere() {
+        let mut app = vim_app();
+        let (tx, _rx) = mpsc::channel(4);
+        echo(&mut app, "old", "u");
+        type_keys(&mut app, "a", &tx);
+        app.handle_key(press(KeyCode::Enter), &tx);
+        type_keys(&mut app, "b", &tx);
+        app.handle_key(press(KeyCode::Esc), &tx);
+
+        app.handle_key(press(KeyCode::Char('k')), &tx);
+        assert_eq!(vim_text(&app), "a\nb");
+        assert_eq!(app.vim.as_ref().unwrap().state.cursor.row, 0);
+        app.handle_key(press(KeyCode::Char('k')), &tx);
+        assert_eq!(vim_text(&app), "old");
+        app.handle_key(press(KeyCode::Char('j')), &tx);
+        assert_eq!(
+            vim_text(&app),
+            "a\nb",
+            "past the newest entry restores the draft"
+        );
+    }
+
+    #[tokio::test]
+    async fn vim_k_after_f_is_the_find_target_not_history() {
+        let mut app = vim_app();
+        let (tx, _rx) = mpsc::channel(4);
+        echo(&mut app, "old", "u");
+        type_keys(&mut app, "xxk", &tx);
+        app.handle_key(press(KeyCode::Esc), &tx);
+        app.handle_key(press(KeyCode::Char('0')), &tx);
+        type_keys(&mut app, "fk", &tx);
+        assert_eq!(vim_text(&app), "xxk");
+        assert_eq!(app.vim.as_ref().unwrap().state.cursor.col, 2);
+    }
+
+    #[tokio::test]
+    async fn vim_ctrl_e_requests_the_draft_editor_only_in_normal_mode() {
+        let mut app = vim_app();
+        let (tx, _rx) = mpsc::channel(4);
+        type_keys(&mut app, "draft", &tx);
+        app.handle_key(ctrl('e'), &tx);
+        assert!(!app.draft_requested);
+        app.handle_key(press(KeyCode::Esc), &tx);
+        app.handle_key(ctrl('e'), &tx);
+        assert!(app.draft_requested);
+    }
+
+    #[tokio::test]
+    async fn vim_ctrl_c_quits_and_ctrl_d_quits_only_on_an_empty_box() {
+        let mut app = vim_app();
+        let (tx, _rx) = mpsc::channel(4);
+        type_keys(&mut app, "x", &tx);
+        app.handle_key(ctrl('d'), &tx);
+        assert!(!app.quit);
+        app.handle_key(ctrl('c'), &tx);
+        assert!(app.quit);
+
+        let mut app = vim_app();
+        app.handle_key(ctrl('d'), &tx);
+        assert!(app.quit);
+    }
+
+    #[tokio::test]
+    async fn vim_box_shows_the_mode_in_its_title_and_grows_with_its_rows() {
+        let mut app = vim_app();
+        app.vim.as_mut().unwrap().set_text("a\nb\nc");
+        let rows = render_rows(&mut app, 20);
+        assert!(rows[15].contains("-- INSERT --"), "{}", rows[15]);
+        assert!(rows[16].starts_with("│a"), "{}", rows[16]);
+        assert!(rows[18].starts_with("│c"), "{}", rows[18]);
+
+        let (tx, _rx) = mpsc::channel(4);
+        app.handle_key(press(KeyCode::Esc), &tx);
+        let rows = render_rows(&mut app, 20);
+        assert!(rows[15].contains("-- NORMAL --"), "{}", rows[15]);
+    }
+
+    #[test]
+    fn scrolled_hint_names_pgdn_in_vim_mode_and_end_in_standard() {
+        for (mut app, hint) in [
+            (vim_app(), "(scrolled — PgDn to follow)"),
+            (test_app(), "(scrolled — End to follow)"),
+        ] {
+            for i in 0..40 {
+                app.push(super::super::app::LogEntry::Info(format!("line {i}")));
+            }
+            render_rows(&mut app, 20);
+            app.auto_scroll = false;
+            app.scroll = 0;
+            let rows = render_rows(&mut app, 20);
+            assert!(rows.iter().any(|r| r.contains(hint)), "{rows:#?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn vim_paste_lands_at_the_cursor_with_tabs_expanded() {
+        let mut app = vim_app();
+        let (tx, _rx) = mpsc::channel(4);
+        type_keys(&mut app, "ad", &tx);
+        app.handle_key(press(KeyCode::Left), &tx);
+        app.handle_paste("b\tc\u{7}".into());
+        assert_eq!(vim_text(&app), "ab    cd");
     }
 }

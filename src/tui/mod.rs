@@ -8,6 +8,7 @@ mod render;
 mod run;
 mod text;
 mod view;
+mod vim;
 
 pub use app::UiConfig;
 pub use run::run;

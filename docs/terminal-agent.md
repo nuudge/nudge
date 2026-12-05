@@ -73,20 +73,22 @@ The `--daemon` / `--attach` flags are about detaching and remote control — see
 Keys and slash commands. A single-line message starting with `/` is a slash command; an
 unrecognized one is answered with "unknown command" and not sent to the model. Multi-line
 input that starts with `/` (e.g. a pasted multi-line path list) goes to the model as a
-message.
+message. With `NUDGE_INPUT=vim` the input box is a modal editor (see
+[Vim input mode](#vim-input-mode)): its insert mode keeps the editing keys below, normal mode
+uses vim's, and the rows below note the other differences.
 
 | Key | Command | Action |
 |---|---|---|
-| `Enter` | — | send the message |
-| `Shift+Enter` or trailing `\` + `Enter` | — | insert a newline (paste keeps newlines) |
+| `Enter` | — | send the message (vim: insert a newline in insert mode, send in normal mode) |
+| `Shift+Enter` or trailing `\` + `Enter` | — | insert a newline (paste keeps newlines; standard mode only) |
 | `←` `→` | — | move the cursor one character |
-| `↑` `↓` | — | move the cursor one display row (follows wrapped lines); on the first / last row, step through [message history](#message-history) |
+| `↑` `↓` | — | move the cursor one display row (follows wrapped lines); on the first / last row, step through [message history](#message-history) (vim: see [Vim input mode](#vim-input-mode)) |
 | `Backspace` | — | delete the character before the cursor |
-| `Ctrl-A` / `Ctrl-E` | — | jump to start / end of line |
+| `Ctrl-A` / `Ctrl-E` | — | jump to start / end of line (vim normal mode: `Ctrl-E` edits the draft in your editor — see [Vim input mode](#vim-input-mode)) |
 | `Ctrl-U` / `Ctrl-K` | — | delete to start / end of line |
 | `Ctrl-W` | — | delete the previous word |
 | mouse wheel / `PgUp` `PgDn` | — | scroll the log |
-| `Home` / `End` | — | jump to the top / resume following the tail |
+| `Home` / `End` | — | jump to the top / resume following the tail (vim: start / end of line; `PgUp` / `PgDn` still scroll the log) |
 | `Ctrl-O` | — | expand / collapse tool results and thinking |
 | `Ctrl-G` / `Ctrl-Shift-G` | `/view` | open the conversation in your editor — see [Copying text](#copying-text) |
 | `y` / `n` or `Esc` | — | allow / deny the pending tool call (the prompt replaces the input box; `↑` `↓` `PgUp` `PgDn` and the mouse wheel scroll its detail) |
@@ -137,6 +139,30 @@ users never appear.
 
 History lives in memory and ends when nudge quits. `--resume` brings back the messages you
 sent earlier in the session, but not slash commands.
+
+### Vim input mode
+
+Set `NUDGE_INPUT=vim` (in `~/.nudge/config.env`, a project `.env` or your shell) to make the
+input box a modal editor built on [edtui](https://github.com/preiter93/edtui). The box title
+shows the mode with a short key hint, and the pattern while searching with `/`.
+
+- The box starts in insert mode, where `Enter` inserts a newline. `Esc` switches to normal
+  mode, where `Enter` sends. After sending, the box is empty and back in insert mode.
+- In normal mode, `k` or `↑` on the first line and `j` or `↓` on the last line step through
+  [message history](#message-history); lines are the box's lines, not wrapped rows. In insert
+  mode the arrows only move the cursor.
+- `Ctrl-E` in normal mode opens the draft in your editor, chosen as for `/view`. Save and
+  quit (`:wq`), then press `Enter` to send; nothing is sent on its own. Quitting with an
+  error (`:cq`) leaves the draft as it was.
+- Yanks and deletes in normal and visual mode (`yy`, `dd`, `y` on a selection, …) also go to
+  the system clipboard over OSC 52 and `p` / `P` paste the last one; insert-mode `Ctrl-W` /
+  `Ctrl-U` touch neither. Under tmux, OSC 52 needs `set -g set-clipboard on`.
+  A terminal paste lands at the cursor in any mode.
+- Motions and operators are edtui's; see its
+  [keybindings](https://docs.rs/edtui/0.11.10/edtui/#keybindings).
+- `Ctrl-C`, `Ctrl-D` on an empty box, `Ctrl-O`, `Ctrl-G`, `PgUp` / `PgDn` and the mouse wheel
+  keep their meaning in every mode. `Home` / `End` move within the line, so scroll back to the
+  newest output with `PgDn`.
 
 ### Copying text
 
