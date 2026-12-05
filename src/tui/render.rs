@@ -406,7 +406,12 @@ impl App {
             if !status_text.is_empty() {
                 status_text.push_str("  ");
             }
-            status_text.push_str("(scrolled — End to follow)");
+            // In vim mode End belongs to the editor; paging to the bottom resumes following.
+            status_text.push_str(if self.vim.is_some() {
+                "(scrolled — PgDn to follow)"
+            } else {
+                "(scrolled — End to follow)"
+            });
         }
         // Mode tags right-aligned on the status row; dropped when the left side needs the room.
         let mut mode_tags = format!("thinking: {}", self.thinking_display);

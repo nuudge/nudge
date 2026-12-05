@@ -1185,6 +1185,23 @@ mod tests {
         assert!(rows[15].contains("-- NORMAL --"), "{}", rows[15]);
     }
 
+    #[test]
+    fn scrolled_hint_names_pgdn_in_vim_mode_and_end_in_standard() {
+        for (mut app, hint) in [
+            (vim_app(), "(scrolled — PgDn to follow)"),
+            (test_app(), "(scrolled — End to follow)"),
+        ] {
+            for i in 0..40 {
+                app.push(super::super::app::LogEntry::Info(format!("line {i}")));
+            }
+            render_rows(&mut app, 20);
+            app.auto_scroll = false;
+            app.scroll = 0;
+            let rows = render_rows(&mut app, 20);
+            assert!(rows.iter().any(|r| r.contains(hint)), "{rows:#?}");
+        }
+    }
+
     #[tokio::test]
     async fn vim_paste_lands_at_the_cursor_with_tabs_expanded() {
         let mut app = vim_app();
