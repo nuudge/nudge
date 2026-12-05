@@ -133,7 +133,7 @@ summaries (thinking, tool output and notices are left out). It's a throwaway cop
 are discarded and the file is deleted when you quit.
 
 The editor is `$VISUAL`, then `$EDITOR`, otherwise the first of `nvim`, `vim`,
-`emacs -nw`, `vi` on your `PATH`.
+`emacs -nw`, `vi` on your `PATH`. GUI editors (VS Code, Sublime Text) are untested.
 
 For a quick selection without the editor, hold `Shift` while dragging (`Option` in iTerm2).
 nudge captures the mouse for scrolling, so a plain drag doesn't select.
