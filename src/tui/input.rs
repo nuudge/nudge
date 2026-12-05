@@ -72,14 +72,49 @@ impl App {
         i
     }
 
-    fn move_cursor_row(&mut self, delta: isize) {
+    fn move_cursor_row(&mut self, delta: isize) -> bool {
         let width = self.input_view_width.max(1);
         let (rows, row, col) = wrap_input(&self.input, self.cursor, width);
         let target = row as isize + delta;
         if target < 0 || target as usize >= rows.len() {
-            return;
+            return false;
         }
         self.cursor = char_index_at(&self.input, target as usize, col, width);
+        true
+    }
+
+    fn set_input_from_history(&mut self, text: String) {
+        self.cursor = text.chars().count();
+        self.input = text;
+    }
+
+    fn history_prev(&mut self) {
+        let Some(i) = self
+            .history_pos
+            .unwrap_or(self.history.len())
+            .checked_sub(1)
+        else {
+            return;
+        };
+        if self.history_pos.is_none() {
+            self.history_draft = std::mem::take(&mut self.input);
+        }
+        self.history_pos = Some(i);
+        self.set_input_from_history(self.history[i].clone());
+    }
+
+    fn history_next(&mut self) {
+        let Some(i) = self.history_pos else {
+            return;
+        };
+        let text = if i + 1 < self.history.len() {
+            self.history_pos = Some(i + 1);
+            self.history[i + 1].clone()
+        } else {
+            self.history_pos = None;
+            std::mem::take(&mut self.history_draft)
+        };
+        self.set_input_from_history(text);
     }
 
     fn line_start(&self) -> usize {
@@ -233,16 +268,20 @@ impl App {
                     self.quit = true;
                     return;
                 }
+                self.history_pos = None;
+                self.history_draft.clear();
                 // Single-line `/...` is a slash command; multi-line starting with `/` is a message.
                 if trimmed.starts_with('/') && !trimmed.contains('\n') {
                     let cmd = trimmed.to_string();
                     self.clear_input();
+                    self.push_history(cmd.clone());
                     self.handle_command(&cmd, ui_tx);
                     return;
                 }
                 let text = std::mem::take(&mut self.input);
                 self.cursor = 0;
-                // Rendered on the broker's echo, not here, so live and replay match.
+                // Rendered on the broker's echo, not here, so live and replay match. The echo
+                // also adds it to history.
                 self.status = "thinking".into();
                 self.auto_scroll = true;
                 let _ = ui_tx.try_send(UiEvent::UserMessage { text });
@@ -262,8 +301,16 @@ impl App {
             KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.delete_chars(self.prev_word_start(), self.cursor);
             }
-            KeyCode::Up => self.move_cursor_row(-1),
-            KeyCode::Down => self.move_cursor_row(1),
+            KeyCode::Up => {
+                if !self.move_cursor_row(-1) {
+                    self.history_prev();
+                }
+            }
+            KeyCode::Down => {
+                if !self.move_cursor_row(1) {
+                    self.history_next();
+                }
+            }
             KeyCode::Left => {
                 self.cursor = self.cursor.saturating_sub(1);
             }
@@ -829,5 +876,115 @@ mod tests {
         // 40% of 30 rows: the prompt's top border sits at row 18.
         assert!(rows[18].contains("permission (↑/↓ scroll)"), "{}", rows[18]);
         assert!(rows[28].contains("Allow?"), "{}", rows[28]);
+    }
+
+    fn echo(app: &mut App, text: &str, sender: &str) {
+        app.handle_agent_event(crate::core::ControllerEvent::UserMessage {
+            text: text.into(),
+            sender: sender.into(),
+        });
+    }
+
+    fn submit(app: &mut App, text: &str, tx: &mpsc::Sender<UiEvent>) {
+        app.handle_paste(text.into());
+        app.handle_key(press(KeyCode::Enter), tx);
+    }
+
+    #[tokio::test]
+    async fn up_on_empty_box_recalls_newest_then_older_and_stops_at_oldest() {
+        let mut app = app_with_input("", 0, 80);
+        let (tx, _rx) = mpsc::channel(4);
+        echo(&mut app, "one", "u");
+        echo(&mut app, "two", "u");
+
+        app.handle_key(press(KeyCode::Up), &tx);
+        assert_eq!((app.input.as_str(), app.cursor), ("two", 3));
+        app.handle_key(press(KeyCode::Up), &tx);
+        assert_eq!(app.input, "one");
+        app.handle_key(press(KeyCode::Up), &tx);
+        assert_eq!(app.input, "one");
+    }
+
+    #[tokio::test]
+    async fn down_past_newest_restores_the_draft() {
+        let mut app = app_with_input("dra", 3, 80);
+        let (tx, _rx) = mpsc::channel(4);
+        echo(&mut app, "one", "u");
+
+        app.handle_key(press(KeyCode::Up), &tx);
+        assert_eq!(app.input, "one");
+        app.handle_key(press(KeyCode::Down), &tx);
+        assert_eq!((app.input.as_str(), app.cursor), ("dra", 3));
+        app.handle_key(press(KeyCode::Down), &tx);
+        assert_eq!(app.input, "dra");
+    }
+
+    #[tokio::test]
+    async fn up_off_the_first_row_moves_the_cursor_and_multi_row_entries_are_walked_first() {
+        let mut app = app_with_input("abc\ndef", 5, 80);
+        let (tx, _rx) = mpsc::channel(4);
+        echo(&mut app, "one", "u");
+        echo(&mut app, "a\nb", "u");
+
+        app.handle_key(press(KeyCode::Up), &tx);
+        assert_eq!((app.input.as_str(), app.cursor), ("abc\ndef", 1));
+        app.handle_key(press(KeyCode::Up), &tx);
+        assert_eq!((app.input.as_str(), app.cursor), ("a\nb", 3));
+        app.handle_key(press(KeyCode::Up), &tx);
+        assert_eq!((app.input.as_str(), app.cursor), ("a\nb", 1));
+        app.handle_key(press(KeyCode::Up), &tx);
+        assert_eq!(app.input, "one");
+    }
+
+    #[tokio::test]
+    async fn slash_commands_enter_history_without_consecutive_duplicates() {
+        let mut app = test_app();
+        let (tx, _rx) = mpsc::channel(4);
+        submit(&mut app, "/view", &tx);
+        submit(&mut app, "/peers", &tx);
+        submit(&mut app, "/peers", &tx);
+        echo(&mut app, "hi", "u");
+        echo(&mut app, "hi", "u");
+        submit(&mut app, "/view", &tx);
+        assert_eq!(app.history, ["/view", "/peers", "hi", "/view"]);
+    }
+
+    #[tokio::test]
+    async fn replay_seeds_own_messages_and_live_echo_and_reattach_add_nothing_twice() {
+        let mut app = test_app();
+        let (tx, mut rx) = mpsc::channel(4);
+        echo(&mut app, "mine", "u");
+        echo(&mut app, "theirs", "alice");
+
+        submit(&mut app, "live", &tx);
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::UserMessage { .. })));
+        echo(&mut app, "live", "u");
+        assert_eq!(app.history, ["mine", "live"]);
+
+        app.enter_foreground();
+        for (text, sender) in [("mine", "u"), ("theirs", "alice"), ("live", "u")] {
+            echo(&mut app, text, sender);
+        }
+        assert_eq!(app.history, ["mine", "live"]);
+        echo(&mut app, "after", "u");
+        assert_eq!(app.history, ["mine", "live", "after"]);
+    }
+
+    #[tokio::test]
+    async fn sending_an_edited_recalled_entry_appends_and_keeps_the_original() {
+        let mut app = test_app();
+        let (tx, mut rx) = mpsc::channel(4);
+        echo(&mut app, "fix it", "u");
+
+        app.handle_key(press(KeyCode::Up), &tx);
+        app.handle_key(press(KeyCode::Char('!')), &tx);
+        app.handle_key(press(KeyCode::Enter), &tx);
+        match rx.try_recv() {
+            Ok(UiEvent::UserMessage { text }) => assert_eq!(text, "fix it!"),
+            other => panic!("expected the edited message, got {other:?}"),
+        }
+        assert_eq!(app.history_pos, None);
+        echo(&mut app, "fix it!", "u");
+        assert_eq!(app.history, ["fix it", "fix it!"]);
     }
 }

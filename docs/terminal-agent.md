@@ -80,7 +80,7 @@ message.
 | `Enter` | — | send the message |
 | `Shift+Enter` or trailing `\` + `Enter` | — | insert a newline (paste keeps newlines) |
 | `←` `→` | — | move the cursor one character |
-| `↑` `↓` | — | move the cursor one display row (follows wrapped lines) |
+| `↑` `↓` | — | move the cursor one display row (follows wrapped lines); on the first / last row, walk history (this session's messages and slash commands; messages only after a resume) |
 | `Backspace` | — | delete the character before the cursor |
 | `Ctrl-A` / `Ctrl-E` | — | jump to start / end of line |
 | `Ctrl-U` / `Ctrl-K` | — | delete to start / end of line |
