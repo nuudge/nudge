@@ -20,7 +20,7 @@ pub(super) enum Intercept {
     EditDraft,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Register {
     text: String,
     to_clipboard: Option<String>,
@@ -116,7 +116,13 @@ impl Vim {
             && !self.awaiting_target
             && plain
             && matches!(key.code, KeyCode::Char('f') | KeyCode::Char('t'));
+        // edtui's insert-mode Ctrl-W/Ctrl-U are delete actions that write the register;
+        // like vim, insert mode must leave it (and the system clipboard) alone.
+        let saved = (mode == EditorMode::Insert).then(|| self.register.borrow().clone());
         self.handler.on_key_event(key, &mut self.state);
+        if let Some(saved) = saved {
+            *self.register.borrow_mut() = saved;
+        }
         None
     }
 
@@ -225,5 +231,43 @@ mod tests {
         }
         assert_eq!(vim.take_clipboard().as_deref(), Some("\nword"));
         assert_eq!(vim.text(), "word\nword");
+    }
+
+    #[test]
+    fn insert_mode_deletes_leave_the_register_and_clipboard_alone() {
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        let mut vim = Vim::new();
+        vim.set_text("keep");
+        vim.state.mode = EditorMode::Normal;
+        vim.state.cursor = Index2::new(0, 0);
+        vim.on_key(key('y'));
+        vim.on_key(key('y'));
+        vim.take_clipboard();
+
+        vim.on_key(key('o'));
+        assert_eq!(vim.state.mode, EditorMode::Insert);
+        for c in "typo".chars() {
+            vim.on_key(key(c));
+        }
+        vim.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(vim.text(), "keep\n");
+        assert_eq!(vim.take_clipboard(), None);
+
+        vim.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        vim.on_key(key('p'));
+        assert_eq!(vim.text(), "keep\nkeep\n");
+    }
+
+    #[test]
+    fn normal_mode_dd_reaches_the_clipboard() {
+        let mut vim = Vim::new();
+        vim.set_text("gone\nstays");
+        vim.state.mode = EditorMode::Normal;
+        vim.state.cursor = Index2::new(0, 0);
+        for _ in 0..2 {
+            vim.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        }
+        assert_eq!(vim.text(), "stays");
+        assert!(vim.take_clipboard().is_some_and(|t| t.contains("gone")));
     }
 }

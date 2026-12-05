@@ -153,8 +153,9 @@ shows the mode.
 - `Ctrl-E` in normal mode opens the draft in your editor, chosen as for `/view`. Save and
   quit (`:wq`), then press `Enter` to send; nothing is sent on its own. Quitting with an
   error (`:cq`) leaves the draft as it was.
-- Yanks and deletes (`yy`, `dd`, `y` in visual mode, …) also go to the system clipboard over
-  OSC 52, and `p` / `P` paste the last one. Under tmux, OSC 52 needs `set -g set-clipboard on`.
+- Yanks and deletes in normal and visual mode (`yy`, `dd`, `y` on a selection, …) also go to
+  the system clipboard over OSC 52 and `p` / `P` paste the last one; insert-mode `Ctrl-W` /
+  `Ctrl-U` touch neither. Under tmux, OSC 52 needs `set -g set-clipboard on`.
   A terminal paste lands at the cursor in any mode.
 - Motions and operators are edtui's; see its
   [keybindings](https://github.com/preiter93/edtui#keybindings).
