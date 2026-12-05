@@ -73,21 +73,23 @@ The `--daemon` / `--attach` flags are about detaching and remote control — see
 Keys and slash commands. A single-line message starting with `/` is a slash command; an
 unrecognized one is answered with "unknown command" and not sent to the model. Multi-line
 input that starts with `/` (e.g. a pasted multi-line path list) goes to the model as a
-message.
+message. With `NUDGE_INPUT=vim` the input box is a modal editor whose editing keys are
+edtui's; the rows below say where it differs (see [Vim input mode](#vim-input-mode)).
 
 | Key | Command | Action |
 |---|---|---|
-| `Enter` | — | send the message |
-| `Shift+Enter` or trailing `\` + `Enter` | — | insert a newline (paste keeps newlines) |
+| `Enter` | — | send the message (vim: in normal mode; in insert mode it inserts a newline) |
+| `Shift+Enter` or trailing `\` + `Enter` | — | insert a newline (paste keeps newlines); standard mode only |
 | `←` `→` | — | move the cursor one character |
-| `↑` `↓` | — | move the cursor one display row (follows wrapped lines); on the first / last row, step through [message history](#message-history) |
+| `↑` `↓` | — | move the cursor one display row (follows wrapped lines); on the first / last row, step through [message history](#message-history) (vim: `k` `j` too, in normal mode) |
 | `Backspace` | — | delete the character before the cursor |
 | `Ctrl-A` / `Ctrl-E` | — | jump to start / end of line |
 | `Ctrl-U` / `Ctrl-K` | — | delete to start / end of line |
 | `Ctrl-W` | — | delete the previous word |
 | mouse wheel / `PgUp` `PgDn` | — | scroll the log |
-| `Home` / `End` | — | jump to the top / resume following the tail |
+| `Home` / `End` | — | jump to the top / resume following the tail (vim: start / end of line) |
 | `Ctrl-O` | — | expand / collapse tool results and thinking |
+| `Ctrl-E` | — | vim normal mode: edit the draft in your editor — see [Vim input mode](#vim-input-mode) |
 | `Ctrl-G` / `Ctrl-Shift-G` | `/view` | open the conversation in your editor — see [Copying text](#copying-text) |
 | `y` / `n` or `Esc` | — | allow / deny the pending tool call (the prompt replaces the input box; `↑` `↓` `PgUp` `PgDn` and the mouse wheel scroll its detail) |
 | — | `/model` | open the model picker (`↑` `↓`, `Enter` / `Esc`); `/model <id>` switches directly |
@@ -137,6 +139,27 @@ users never appear.
 
 History lives in memory and ends when nudge quits. `--resume` brings back the messages you
 sent earlier in the session, but not slash commands.
+
+### Vim input mode
+
+Set `NUDGE_INPUT=vim` (in `~/.nudge/config.env`, a project `.env` or your shell) to make the
+input box a modal editor built on [edtui](https://github.com/preiter93/edtui). The box title
+shows the mode.
+
+- The box starts in insert mode, where `Enter` inserts a newline. `Esc` switches to normal
+  mode, where `Enter` sends. After sending, the box is empty and back in insert mode.
+- In normal mode, `k` or `↑` on the first line and `j` or `↓` on the last line step through
+  [message history](#message-history).
+- `Ctrl-E` in normal mode opens the draft in your editor, chosen as for `/view`. Save and
+  quit (`:wq`), then press `Enter` to send; nothing is sent on its own. Quitting with an
+  error (`:cq`) leaves the draft as it was.
+- Yanks and deletes (`yy`, `dd`, `y` in visual mode, …) also go to the system clipboard over
+  OSC 52, and `p` / `P` paste the last one. Under tmux, OSC 52 needs `set -g set-clipboard on`.
+  A terminal paste lands at the cursor in any mode.
+- Motions and operators are edtui's; see its
+  [keybindings](https://github.com/preiter93/edtui#keybindings).
+- `Ctrl-C`, `Ctrl-D` on an empty box, `Ctrl-O`, `Ctrl-G`, `PgUp` / `PgDn` and the mouse wheel
+  keep their meaning in every mode.
 
 ### Copying text
 
