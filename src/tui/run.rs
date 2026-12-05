@@ -21,6 +21,7 @@ use crate::core::{
 
 use super::SPINNER_TICK;
 use super::app::{App, LogEntry, Mode, UiConfig};
+use super::view;
 
 pub async fn run<H: SessionHandle>(
     host: &H,
@@ -157,6 +158,32 @@ async fn run_loop<H: SessionHandle>(
                         None => app.push(LogEntry::Warn(
                             "could not foreground — session has ended".into(),
                         )),
+                    }
+                }
+            }
+        }
+
+        if std::mem::take(&mut app.view_requested) {
+            match view::conversation_markdown(&app.log, &app.self_name) {
+                None => {
+                    app.push(LogEntry::Info("nothing to view yet".into()));
+                    app.auto_scroll = true;
+                }
+                Some((text, line)) => {
+                    // EventStream's reader thread would steal the editor's keystrokes;
+                    // dropping the stream stops it.
+                    drop(input_stream);
+                    disable_raw_mode()?;
+                    leave_screen(terminal.backend_mut())?;
+                    terminal.show_cursor()?;
+                    let result = view::open_in_editor(&text, line).await;
+                    enable_raw_mode()?;
+                    enter_screen(terminal.backend_mut())?;
+                    terminal.clear()?;
+                    input_stream = EventStream::new();
+                    if let Err(e) = result {
+                        app.push(LogEntry::Warn(e));
+                        app.auto_scroll = true;
                     }
                 }
             }

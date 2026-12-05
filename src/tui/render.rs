@@ -333,8 +333,9 @@ impl App {
         let status_area = chunks[1];
         let input_area = chunks[2];
 
-        let inner_width = log_area.width.saturating_sub(2);
-        let visible = log_area.height.saturating_sub(2);
+        // The log has only a top border, so terminal selection doesn't pick up `│`.
+        let inner_width = log_area.width;
+        let visible = log_area.height.saturating_sub(1);
         let lines = self.render_log(inner_width as usize);
 
         // Count post-wrap rows, not source lines: with Wrap a long line spans several
@@ -388,7 +389,7 @@ impl App {
         )));
         let title = Line::from(title_spans);
         let log = log_paragraph
-            .block(Block::default().borders(Borders::ALL).title(title))
+            .block(Block::default().borders(Borders::TOP).title(title))
             .scroll((self.scroll, 0));
         f.render_widget(log, log_area);
 

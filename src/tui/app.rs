@@ -80,6 +80,8 @@ pub(super) struct App {
     pub(super) mode: Mode,
     // Set by handlers, applied by the run loop (which holds the host handle).
     pub(super) pending_transition: Option<Mode>,
+    // Applied by the run loop, which owns the terminal the editor needs.
+    pub(super) view_requested: bool,
     // Present only on the owner TUI with NUDGE_RELAY set.
     pub(super) pairing_qr: Option<String>,
     pub(super) pairing_code: Option<String>,
@@ -157,6 +159,7 @@ impl App {
             session_picker: None,
             mode: Mode::Foreground,
             pending_transition: None,
+            view_requested: false,
             pairing_qr: cfg.pairing_qr,
             pairing_code: cfg.pairing_code,
             pairing_qr_watch: cfg.pairing_qr_watch,

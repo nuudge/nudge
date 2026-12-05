@@ -7,6 +7,7 @@ mod markdown;
 mod render;
 mod run;
 mod text;
+mod view;
 
 pub use app::UiConfig;
 pub use run::run;
