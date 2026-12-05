@@ -88,6 +88,7 @@ Everything else:
 | Key | Action |
 |---|---|
 | `Ctrl-O` | expand / collapse tool results and thinking |
+| `Ctrl-G` / `Ctrl-Shift-G` | open the conversation in your editor (same as `/view`) |
 | mouse wheel / `PgUp` `PgDn` / `Home` `End` | scroll the log / jump / resume tail-follow |
 | `y` / `n` / `Esc` | answer permission prompt (shown in place of the input box; `↑` `↓` `PgUp` `PgDn` scroll its detail) |
 | `↑` `↓` then `Enter` / `Esc` | choose / cancel in the model picker (`/model`) |
@@ -132,6 +133,7 @@ start with `/`, e.g. a pasted path, still goes to the model):
 | `/connect-peer <id\|name\|code>` | connect this agent to another session's agent: a local session by id, short id or name, a remote one by pairing code — see [Peer agents](peers.md) |
 | `/auto` | toggle auto mode: work is delegated to a supervised subagent — see [Subagents](subagents.md#auto-mode) |
 | `/background` (alias `/bg`) | detach and run the agent headless; with `NUDGE_RELAY` set, also shows a pairing QR (`w` cycles full-access → watch-only → agent-peer) — reattach with `Enter` |
+| `/view` | open the conversation as markdown in `$VISUAL` / `$EDITOR` (otherwise the first of `nvim`, `vim`, `emacs -nw`, `vi` on `PATH`), at the last reply, for selecting and copying; tool calls appear as one-line summaries, and edits are discarded |
 
 ## Sessions
 

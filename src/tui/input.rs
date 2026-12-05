@@ -198,6 +198,12 @@ impl App {
             KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.expanded = !self.expanded;
             }
+            // Ctrl+Shift+G arrives as 'G', as 'g'+SHIFT, or (without kitty) as plain Ctrl+G.
+            KeyCode::Char('g') | KeyCode::Char('G')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.view_requested = true;
+            }
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.insert_char('\n');
             }
@@ -309,6 +315,7 @@ impl App {
             Some("/background") | Some("/bg") => {
                 self.pending_transition = Some(Mode::Background);
             }
+            Some("/view") => self.view_requested = true,
             _ => {
                 let _ = ui_tx.try_send(UiEvent::Command {
                     line: cmd.to_string(),
@@ -728,6 +735,50 @@ mod tests {
         assert!(app.session_picker.is_none());
         assert!(rx.try_recv().is_err(), "Esc must send nothing");
         assert_eq!(app.input, "draft");
+    }
+
+    #[tokio::test]
+    async fn ctrl_g_ctrl_shift_g_and_view_request_the_editor_without_sending() {
+        let keys = [
+            ctrl('g'),
+            KeyEvent::new(
+                KeyCode::Char('g'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            KeyEvent::new(
+                KeyCode::Char('G'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+        ];
+        for key in keys {
+            let mut app = app_with_input("draft", 5, 80);
+            let (tx, mut rx) = mpsc::channel(4);
+            app.handle_key(key, &tx);
+            assert!(app.view_requested, "{key:?}");
+            assert_eq!(app.input, "draft");
+            assert!(rx.try_recv().is_err());
+        }
+
+        let mut app = app_with_input("/view", 5, 80);
+        let (tx, mut rx) = mpsc::channel(4);
+        app.handle_key(press(KeyCode::Enter), &tx);
+        assert!(app.view_requested);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn log_rows_have_no_side_borders() {
+        let mut app = test_app();
+        app.push(super::super::app::LogEntry::Info("x".repeat(200)));
+        let rows = render_rows(&mut app, 20);
+        for row in &rows[..16] {
+            let first = row.chars().next().unwrap();
+            let last = row.chars().last().unwrap();
+            assert!(first != '│' && last != '│', "{row}");
+        }
+        assert!(rows[1].starts_with("[info]"), "{}", rows[1]);
+        // The unbroken run wraps onto its own rows, filling every column.
+        assert_eq!(rows[2], "x".repeat(80));
     }
 
     fn render_rows(app: &mut App, height: u16) -> Vec<String> {
