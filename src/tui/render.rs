@@ -1,5 +1,3 @@
-use std::sync::LazyLock;
-
 use ratatui::layout::{Constraint, Direction, Layout, Position};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -15,6 +13,7 @@ use super::text::{
     centered_rect, emit_collapsed_result, emit_expanded_result, emit_expanded_thinking,
     emit_prefixed, emit_prefixed_lines, first_content_line, sanitize_span_text, truncate_chars,
 };
+use super::theme::TRUECOLOR;
 use super::{MAX_INPUT_LINES, SPINNER_FRAMES};
 
 impl App {
@@ -36,25 +35,16 @@ impl App {
                     } else {
                         format!("{sender} > ")
                     };
-                    emit_prefixed(
-                        &mut out,
-                        text,
-                        &prefix,
-                        Style::default()
-                            .fg(Color::Blue)
-                            .add_modifier(Modifier::BOLD),
-                    );
+                    emit_prefixed(&mut out, text, &prefix, self.theme.user);
                 }
                 LogEntry::Assistant(text) => {
-                    let body = markdown::render(text);
-                    emit_prefixed_lines(&mut out, body, "* ", Style::default().fg(Color::Cyan))
+                    let body = markdown::render(text, &self.theme);
+                    emit_prefixed_lines(&mut out, body, "* ", self.theme.assistant)
                 }
                 LogEntry::Thinking(text) => {
-                    let style = Style::default()
-                        .fg(Color::Magenta)
-                        .add_modifier(Modifier::ITALIC | Modifier::DIM);
+                    let style = self.theme.thinking;
                     if self.expanded {
-                        emit_expanded_thinking(&mut out, text, style);
+                        emit_expanded_thinking(&mut out, text, &self.theme);
                     } else {
                         let marker = "✻ Thinking… ";
                         let first = sanitize_span_text(first_content_line(text));
@@ -75,10 +65,10 @@ impl App {
                     let (bullet, bullet_style) = match result {
                         None => (
                             SPINNER_FRAMES[self.spinner_frame % SPINNER_FRAMES.len()],
-                            Style::default().fg(Color::Yellow),
+                            self.theme.pending,
                         ),
-                        Some(o) if o.is_error => ('⏺', Style::default().fg(Color::Red)),
-                        Some(_) => ('⏺', Style::default().fg(Color::Green)),
+                        Some(o) if o.is_error => ('⏺', self.theme.error),
+                        Some(_) => ('⏺', self.theme.success),
                     };
                     // Sanitize before measuring so a tab/newline in the summary can't garble the row.
                     let summary_flat = sanitize_span_text(summary);
@@ -97,20 +87,20 @@ impl App {
                         Span::raw(format!("({header_summary})")),
                     ]));
                     match result {
-                        None => out.push(Line::from(Span::styled(
-                            "  ⎿ running…",
-                            Style::default()
-                                .fg(Color::DarkGray)
-                                .add_modifier(Modifier::ITALIC),
-                        ))),
+                        None => out.push(Line::from(Span::styled("  ⎿ running…", self.theme.hint))),
                         Some(outcome) => {
                             let elbow_style = if outcome.is_error {
-                                Style::default().fg(Color::Red)
+                                self.theme.error
                             } else {
-                                Style::default().fg(Color::DarkGray)
+                                self.theme.muted
                             };
                             if self.expanded || tools::always_expand(name) {
-                                emit_expanded_result(&mut out, &outcome.content, elbow_style);
+                                emit_expanded_result(
+                                    &mut out,
+                                    &outcome.content,
+                                    elbow_style,
+                                    &self.theme,
+                                );
                             } else {
                                 // Errors always preview, even for count-only tools.
                                 let preview = outcome.is_error || tools::preview_output(name);
@@ -120,6 +110,7 @@ impl App {
                                     elbow_style,
                                     width,
                                     preview,
+                                    &self.theme,
                                 );
                             }
                         }
@@ -135,37 +126,37 @@ impl App {
                         format!(
                             "[usage] in={in_tokens} out={out_tokens} cache_write={cache_write} cache_read={cache_read}"
                         ),
-                        Style::default().fg(Color::DarkGray),
+                        self.theme.muted,
                     )));
                 }
                 LogEntry::Allow(name) => {
                     out.push(Line::from(Span::styled(
                         format!("[allow] {name}"),
-                        Style::default().fg(Color::Green),
+                        self.theme.success,
                     )));
                 }
                 LogEntry::Deny(name) => {
                     out.push(Line::from(Span::styled(
                         format!("[deny] {name}"),
-                        Style::default().fg(Color::Red),
+                        self.theme.error,
                     )));
                 }
                 LogEntry::Info(text) => {
                     out.push(Line::from(Span::styled(
                         format!("[info] {}", sanitize_span_text(text)),
-                        Style::default().fg(Color::DarkGray),
+                        self.theme.muted,
                     )));
                 }
                 LogEntry::Warn(text) => {
                     out.push(Line::from(Span::styled(
                         format!("[warn] {}", sanitize_span_text(text)),
-                        Style::default().fg(Color::Yellow),
+                        self.theme.warn,
                     )));
                 }
                 LogEntry::Error(text) => {
                     out.push(Line::from(Span::styled(
                         format!("[error] {}", sanitize_span_text(text)),
-                        Style::default().fg(Color::Red),
+                        self.theme.error,
                     )));
                 }
             }
@@ -174,10 +165,8 @@ impl App {
     }
 
     fn splash_lines(&self, width: usize) -> Vec<Line<'static>> {
-        let muted = Style::default().fg(Color::DarkGray);
-        let accent = Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD);
+        let muted = self.theme.muted;
+        let accent = self.theme.accent;
         let info: Vec<(&str, Style, bool)> = [
             (concat!("v", env!("CARGO_PKG_VERSION")), accent, false),
             (self.model.as_str(), muted, false),
@@ -216,10 +205,11 @@ impl App {
                 if *TRUECOLOR {
                     spans.extend(row.chars().enumerate().map(|(i, c)| {
                         let t = i as f32 / (logo_width - 1) as f32;
-                        Span::styled(c.to_string(), Style::default().fg(gradient(t)))
+                        let color = gradient(&self.theme.gradient, t);
+                        Span::styled(c.to_string(), Style::default().fg(color))
                     }));
                 } else {
-                    spans.push(Span::styled(*row, Style::default().fg(Color::Cyan)));
+                    spans.push(Span::styled(*row, self.theme.logo));
                 }
                 spans
             });
@@ -281,7 +271,7 @@ impl App {
         };
         out.push(Line::from(Span::styled(
             label.to_string(),
-            Style::default().fg(Color::Cyan),
+            self.theme.pair_label,
         )));
         let qr_style = Style::default().fg(Color::Black).bg(Color::White);
         if let Some(qr) = self.visible_pairing_qr() {
@@ -296,10 +286,7 @@ impl App {
             let chars: Vec<char> = code.chars().collect();
             for chunk in chars.chunks(w) {
                 let s: String = chunk.iter().collect();
-                out.push(Line::from(Span::styled(
-                    s,
-                    Style::default().fg(Color::DarkGray),
-                )));
+                out.push(Line::from(Span::styled(s, self.theme.muted)));
             }
         }
         out.push(Line::from(""));
@@ -311,10 +298,7 @@ impl App {
         } else {
             format!("{scan_hint} · Enter = foreground · Ctrl-C = quit")
         };
-        out.push(Line::from(Span::styled(
-            footer,
-            Style::default().fg(Color::Yellow),
-        )));
+        out.push(Line::from(Span::styled(footer, self.theme.keys)));
         out
     }
 
@@ -322,32 +306,29 @@ impl App {
     fn background_banner_body(&self) -> Vec<Line<'static>> {
         let hint = Line::from(Span::styled(
             "Enter = foreground · Ctrl-C = quit",
-            Style::default().fg(Color::Yellow),
+            self.theme.keys,
         ));
         if self.pairing_qr.is_some() {
             let msg = match &self.handoff_status {
                 Some(HandoffStatus::Failed(e)) => Line::from(Span::styled(
                     format!("relay unreachable — phone handoff unavailable ({e})"),
-                    Style::default().fg(Color::Red),
+                    self.theme.error,
                 )),
-                _ => Line::from(Span::styled(
-                    "connecting to relay…",
-                    Style::default().fg(Color::DarkGray),
-                )),
+                _ => Line::from(Span::styled("connecting to relay…", self.theme.muted)),
             };
             vec![msg, hint]
         } else if self.is_owner {
             vec![
                 Line::from(Span::styled(
                     "backgrounded — phone handoff off (set NUDGE_RELAY to enable it)",
-                    Style::default().fg(Color::DarkGray),
+                    self.theme.muted,
                 )),
                 hint,
             ]
         } else {
             vec![Line::from(Span::styled(
                 "⏸  backgrounded — Enter to foreground · Ctrl-C to quit",
-                Style::default().fg(Color::DarkGray),
+                self.theme.muted,
             ))]
         }
     }
@@ -453,41 +434,17 @@ impl App {
         };
         // Leading badge so the role survives title clipping on narrow terminals.
         let (badge, badge_style) = if self.is_owner {
-            (
-                " owner ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            )
+            (" owner ", self.theme.badge_owner)
         } else {
-            (
-                " guest ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )
+            (" guest ", self.theme.badge_guest)
         };
         let session_label = self.session_name.as_deref().unwrap_or(&self.session_id);
         let mut title_spans = vec![Span::styled(badge, badge_style)];
         if self.auto {
-            title_spans.push(Span::styled(
-                " AUTO ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ));
+            title_spans.push(Span::styled(" AUTO ", self.theme.badge_auto));
         }
         if self.yolo {
-            title_spans.push(Span::styled(
-                " YOLO ",
-                Style::default()
-                    .fg(Color::White)
-                    .bg(Color::Red)
-                    .add_modifier(Modifier::BOLD),
-            ));
+            title_spans.push(Span::styled(" YOLO ", self.theme.badge_yolo));
         }
         title_spans.push(Span::raw(format!(
             " nudge · {} · {} · {git_tag} · {} · {}",
@@ -529,7 +486,7 @@ impl App {
             status_text.push_str(&" ".repeat(pad));
             status_text.push_str(&mode_tags);
         }
-        let status = Paragraph::new(status_text).style(Style::default().fg(Color::DarkGray));
+        let status = Paragraph::new(status_text).style(self.theme.muted);
         f.render_widget(status, status_area);
 
         if show_qr {
@@ -604,9 +561,7 @@ impl App {
                 let marker = if i == sel { "❯ " } else { "  " };
                 let current = if *id == self.model { "  (current)" } else { "" };
                 let style = if i == sel {
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
+                    self.theme.selection
                 } else {
                     Style::default()
                 };
@@ -618,7 +573,7 @@ impl App {
             body.push(Line::from(""));
             body.push(Line::from(Span::styled(
                 "↑/↓ move · Enter select · Esc cancel",
-                Style::default().fg(Color::DarkGray),
+                self.theme.muted,
             )));
             let para = Paragraph::new(body)
                 .block(Block::default().borders(Borders::ALL).title("Select model"));
@@ -639,9 +594,7 @@ impl App {
                 let state = if s.live { "live" } else { "ended" };
                 let connected = if s.connected { "  (connected)" } else { "" };
                 let style = if i == *sel {
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
+                    self.theme.selection
                 } else {
                     Style::default()
                 };
@@ -657,7 +610,7 @@ impl App {
             body.push(Line::from(""));
             body.push(Line::from(Span::styled(
                 "↑/↓ move · Enter connect · Esc cancel",
-                Style::default().fg(Color::DarkGray),
+                self.theme.muted,
             )));
             let para = Paragraph::new(body).block(
                 Block::default()
@@ -697,22 +650,13 @@ const TIPS: [(&str, &str); 5] = [
     ("/background", "continue on your phone"),
 ];
 
-static TRUECOLOR: LazyLock<bool> =
-    LazyLock::new(|| std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit"));
-
-// Cyan → blue → magenta.
-fn gradient(t: f32) -> Color {
-    const STOPS: [(f32, f32, f32); 3] = [
-        (0.0, 215.0, 255.0),
-        (95.0, 135.0, 255.0),
-        (215.0, 95.0, 255.0),
-    ];
-    let x = t.clamp(0.0, 1.0) * (STOPS.len() - 1) as f32;
-    let i = (x as usize).min(STOPS.len() - 2);
+fn gradient(stops: &[[u8; 3]], t: f32) -> Color {
+    let x = t.clamp(0.0, 1.0) * (stops.len() - 1) as f32;
+    let i = (x as usize).min(stops.len() - 2);
     let f = x - i as f32;
-    let (a, b) = (STOPS[i], STOPS[i + 1]);
-    let mix = |p: f32, q: f32| (p + (q - p) * f) as u8;
-    Color::Rgb(mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+    let (a, b) = (stops[i], stops[i + 1]);
+    let mix = |k: usize| (a[k] as f32 + (b[k] as f32 - a[k] as f32) * f) as u8;
+    Color::Rgb(mix(0), mix(1), mix(2))
 }
 
 fn truncate_chars_left(s: &str, max: usize) -> String {
@@ -752,6 +696,7 @@ mod tests {
             input_mode: crate::config::InputMode::Standard,
             yolo: false,
             splash,
+            theme: super::super::theme::Theme::builtin(true),
         });
         app.cwd_display = "~/proj".into();
         app.git_branch = Some("main".into());

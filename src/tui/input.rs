@@ -561,6 +561,7 @@ mod tests {
             models: Vec::new(),
             input_mode: crate::config::InputMode::Standard,
             splash: false,
+            theme: super::super::theme::Theme::builtin(true),
         })
     }
 

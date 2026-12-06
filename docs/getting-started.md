@@ -102,6 +102,7 @@ line falls back to the built-in default:
 | `NUDGE_THINKING` | `summarized` | Thinking display: `summarized` or `omitted` (the `--thinking` flag overrides) |
 | `NUDGE_MAX_ITERATIONS` | `50` | Model calls allowed per turn before the agent pauses for guidance |
 | `NUDGE_NAME` | `$USER` | Your display name in transcripts (commented out in the generated file) |
+| `NUDGE_THEME` | `auto` | Colors: `auto` (follow the terminal's background), `dark` or `light`; commented out in the generated file — see [Themes](terminal-agent.md#themes) |
 | `NUDGE_RELAY` | shared relay | Relay WebSocket URL for phone handoff and remote peers — see [Remote control & relay](remote-and-relay.md) |
 
 ## Next steps

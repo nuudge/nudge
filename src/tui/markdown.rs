@@ -2,15 +2,15 @@
 //! here knows about markers or width.
 
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-const CODE_FG: Color = Color::Yellow;
-const HEADING_FG: Color = Color::Cyan;
-const QUOTE_FG: Color = Color::DarkGray;
+use super::theme::Theme;
+
 const RULE: &str = "────────────────────";
 
-struct Renderer {
+struct Renderer<'a> {
+    theme: &'a Theme,
     out: Vec<Line<'static>>,
     cur: Vec<Span<'static>>,
     bold: u32,
@@ -38,9 +38,10 @@ struct Table {
     in_head: bool,
 }
 
-impl Renderer {
-    fn new() -> Self {
+impl<'a> Renderer<'a> {
+    fn new(theme: &'a Theme) -> Self {
         Self {
+            theme,
             out: Vec::new(),
             cur: Vec::new(),
             bold: 0,
@@ -78,10 +79,10 @@ impl Renderer {
             s = s.add_modifier(Modifier::CROSSED_OUT);
         }
         if self.in_quote > 0 {
-            s = s.fg(QUOTE_FG);
+            s = s.patch(self.theme.md_quote);
         }
         if let Some(level) = self.heading {
-            s = s.fg(HEADING_FG).add_modifier(Modifier::BOLD);
+            s = s.patch(self.theme.md_heading);
             if level == HeadingLevel::H1 {
                 s = s.add_modifier(Modifier::UNDERLINED);
             }
@@ -97,15 +98,14 @@ impl Renderer {
         let prefix = self.line_prefix();
         if !prefix.is_empty() {
             let style = if self.in_quote > 0 {
-                Style::default().fg(QUOTE_FG)
+                self.theme.md_quote
             } else {
                 Style::default()
             };
             self.cur.push(Span::styled(prefix, style));
         }
         if let Some(marker) = self.pending_marker.take() {
-            self.cur
-                .push(Span::styled(marker, Style::default().fg(HEADING_FG)));
+            self.cur.push(Span::styled(marker, self.theme.md_marker));
         }
     }
 
@@ -151,7 +151,7 @@ impl Renderer {
                 if let Some(table) = &mut self.table {
                     table.cur_cell.push_str(&sanitize(&t));
                 } else {
-                    self.push_span(sanitize(&t), Style::default().fg(CODE_FG));
+                    self.push_span(sanitize(&t), self.theme.md_code);
                 }
             }
             // Soft break (source newline in a paragraph) → space; the outer Paragraph
@@ -167,14 +167,12 @@ impl Renderer {
             Event::HardBreak => self.flush_soft(),
             Event::Rule => {
                 self.flush_soft();
-                self.out.push(Line::from(Span::styled(
-                    RULE,
-                    Style::default().fg(QUOTE_FG),
-                )));
+                self.out
+                    .push(Line::from(Span::styled(RULE, self.theme.md_quote)));
             }
             Event::TaskListMarker(done) => {
                 let mark = if done { "[x] " } else { "[ ] " };
-                self.push_span(mark.into(), Style::default().fg(HEADING_FG));
+                self.push_span(mark.into(), self.theme.md_marker);
             }
             // Render raw HTML/math text rather than dropping it.
             Event::Html(t) | Event::InlineHtml(t) => {
@@ -182,7 +180,7 @@ impl Renderer {
                 self.push_span(sanitize(&t), style);
             }
             Event::InlineMath(t) | Event::DisplayMath(t) => {
-                self.push_span(sanitize(&t), Style::default().fg(CODE_FG));
+                self.push_span(sanitize(&t), self.theme.md_code);
             }
             Event::FootnoteReference(_) => {}
         }
@@ -313,7 +311,7 @@ impl Renderer {
 
     // One Text event spans multiple lines; split so each becomes its own indented row.
     fn emit_code_lines(&mut self, text: &str) {
-        let style = Style::default().fg(CODE_FG);
+        let style = self.theme.md_code;
         // Drop the block's trailing newline so there's no spurious blank code row.
         for line in text.trim_end_matches('\n').split('\n') {
             self.out.push(Line::from(Span::styled(
@@ -348,7 +346,7 @@ impl Renderer {
         if !t.header.is_empty() {
             self.out.push(Line::from(Span::styled(
                 format!("{prefix}{}", row_string(&t.header, &widths, &t.aligns)),
-                Style::default().fg(HEADING_FG).add_modifier(Modifier::BOLD),
+                self.theme.md_heading,
             )));
             let sep = widths
                 .iter()
@@ -357,7 +355,7 @@ impl Renderer {
                 .join("─┼─");
             self.out.push(Line::from(Span::styled(
                 format!("{prefix}{sep}"),
-                Style::default().fg(QUOTE_FG),
+                self.theme.md_quote,
             )));
         }
         for row in &t.rows {
@@ -409,13 +407,13 @@ fn sanitize(s: &str) -> String {
 
 /// Parse `text` as CommonMark and render to styled lines, trimming the trailing
 /// blank so the caller's inter-entry spacing isn't doubled.
-pub fn render(text: &str) -> Vec<Line<'static>> {
+pub fn render(text: &str, theme: &Theme) -> Vec<Line<'static>> {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
     opts.insert(Options::ENABLE_TABLES);
 
-    let mut r = Renderer::new();
+    let mut r = Renderer::new(theme);
     for ev in Parser::new_ext(text, opts) {
         r.handle(ev);
     }

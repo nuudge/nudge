@@ -36,6 +36,7 @@ pub async fn run(target: &str, cli: &Cli) -> Result<()> {
         models: Vec::new(),
         input_mode: crate::config::input_mode()?,
         splash: false,
+        theme: tui::Theme::load(crate::config::theme_mode()?)?,
     };
     // `connect` rather than the silent `SessionHandle::attach`: this runs before the
     // TUI owns the screen, so a connection failure can surface its cause here.

@@ -167,6 +167,38 @@ shows the mode with a short key hint, and the pattern while searching with `/`.
   keep their meaning in every mode. `Home` / `End` move within the line, so scroll back to the
   newest output with `PgDn`.
 
+### Themes
+
+nudge ships two [Catppuccin](https://catppuccin.com) themes: Mocha (dark) and Latte (light).
+`NUDGE_THEME` picks one: `dark`, `light`, or `auto` (the default). With `auto`, nudge asks
+the terminal for its background color at startup and uses Latte on a light background.
+When the terminal doesn't answer (no TTY, some multiplexers), it uses Mocha.
+
+To change individual colors, create `~/.nudge/theme.toml`. Roles at the top level apply in
+both modes; roles under `dark.` or `light.` apply in that mode only and win over the top
+level:
+
+```toml
+[user]          # your messages, in both modes
+fg = "#e5c07b"
+bold = true
+
+[light.muted]   # notices, tool output, the status row; light mode only
+fg = 244
+```
+
+A role you set replaces the built-in one entirely, so list every key you want it to keep;
+roles you don't set keep their defaults. A role takes `fg` and `bg` colors and `bold`,
+`italic`, `dim` and `underline` flags. A color is an ANSI name (`cyan`, `dark_gray`,
+`light_red`, …), `"#rrggbb"` or a 0–255 index. `gradient` (or `dark.gradient` /
+`light.gradient`) lists the `"#rrggbb"` stops of the startup logo. The built-in
+[`src/tui/themes/mocha.toml`](../src/tui/themes/mocha.toml) is the full role list, and
+[`latte.toml`](../src/tui/themes/latte.toml) sets the same roles. An unknown role or key, or
+a bad color, stops nudge at startup with an error naming the file and the key.
+
+When `COLORTERM` isn't `truecolor` or `24bit`, every `#rrggbb` color is shown as the nearest
+of the terminal's 256 colors, and the logo is drawn in one color instead of a gradient.
+
 ### Copying text
 
 Press `Ctrl-G` (or type `/view`) to open the conversation in your editor. In vi, vim, nvim,
