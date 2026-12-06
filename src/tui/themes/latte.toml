@@ -1,0 +1,96 @@
+# Catppuccin Latte, nudge's light theme. It sets the same roles as mocha.toml, which is the reference list.
+# ~/.nudge/theme.toml overrides it role by role: a role set there replaces the one below
+# entirely, so give it every key you want.
+#
+# A role is a table with any of these keys:
+#   fg, bg                          a color: an ANSI name ("cyan", "dark_gray",
+#                                   "light_red", …), "#rrggbb", or a 0–255 index (208)
+#   bold, italic, dim, underline    true or false
+
+# The startup logo's left-to-right gradient on truecolor terminals: two or more "#rrggbb".
+gradient = ["#209fb5", "#1e66f5", "#8839ef"]
+
+# Conversation log
+[user]  # your messages
+fg = "#1e66f5"
+bold = true
+
+[assistant]  # the reply marker
+fg = "#8839ef"
+
+[thinking]
+fg = "#7c7f93"
+italic = true
+
+[pending]  # a running tool
+fg = "#df8e1d"
+
+[success]
+fg = "#40a02b"
+
+[warn]
+fg = "#fe640b"
+
+[error]
+fg = "#d20f39"
+
+[muted]  # notices, tool output, the status row
+fg = "#8c8fa1"
+
+[hint]  # "ctrl+o to expand" and similar
+fg = "#9ca0b0"
+italic = true
+
+# Markdown in replies
+[md_code]
+fg = "#fe640b"
+
+[md_heading]
+fg = "#7287fd"
+bold = true
+
+[md_marker]  # list and task markers
+fg = "#179299"
+
+[md_quote]
+fg = "#8c8fa1"
+
+# Header badges
+[badge_owner]
+fg = "#eff1f5"
+bg = "#40a02b"
+bold = true
+
+[badge_guest]
+fg = "#eff1f5"
+bg = "#209fb5"
+bold = true
+
+[badge_auto]
+fg = "#eff1f5"
+bg = "#df8e1d"
+bold = true
+
+[badge_yolo]
+fg = "#eff1f5"
+bg = "#d20f39"
+bold = true
+
+# Startup splash; `logo` colors the logo when there's no truecolor
+[accent]
+fg = "#8839ef"
+bold = true
+
+[logo]
+fg = "#8839ef"
+
+# Pickers and panels
+[selection]
+fg = "#8839ef"
+bold = true
+
+[pair_label]
+fg = "#209fb5"
+
+[keys]  # key hints in the background panel
+fg = "#df8e1d"

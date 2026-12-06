@@ -1,8 +1,9 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use super::EXPANDED_MAX_LINES;
+use super::theme::Theme;
 
 // Marker on the first line, 2-space continuation indent on the rest.
 pub(super) fn emit_prefixed(
@@ -89,7 +90,8 @@ pub(super) fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
-pub(super) fn emit_expanded_thinking(out: &mut Vec<Line<'static>>, content: &str, style: Style) {
+pub(super) fn emit_expanded_thinking(out: &mut Vec<Line<'static>>, content: &str, theme: &Theme) {
+    let style = theme.thinking;
     let lines: Vec<&str> = content.lines().collect();
     let total = lines.len();
     if total == 0 {
@@ -107,9 +109,7 @@ pub(super) fn emit_expanded_thinking(out: &mut Vec<Line<'static>>, content: &str
     if total > shown {
         out.push(Line::from(Span::styled(
             format!("  +{} more lines", total - shown),
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
+            theme.hint,
         )));
     }
 }
@@ -122,13 +122,14 @@ pub(super) fn emit_collapsed_result(
     elbow_style: Style,
     width: usize,
     preview: bool,
+    theme: &Theme,
 ) {
     const ELBOW: &str = "  ⎿ ";
     let first = sanitize_span_text(first_content_line(content));
     if first.is_empty() {
         out.push(Line::from(vec![
             Span::styled(ELBOW, elbow_style),
-            Span::styled("(no output)", Style::default().fg(Color::DarkGray)),
+            Span::styled("(no output)", theme.muted),
         ]));
         return;
     }
@@ -136,12 +137,7 @@ pub(super) fn emit_collapsed_result(
     if !preview && total > 1 {
         out.push(Line::from(vec![
             Span::styled(ELBOW, elbow_style),
-            Span::styled(
-                format!("{total} lines (ctrl+o to expand)"),
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::ITALIC),
-            ),
+            Span::styled(format!("{total} lines (ctrl+o to expand)"), theme.hint),
         ]));
         return;
     }
@@ -160,12 +156,7 @@ pub(super) fn emit_collapsed_result(
     out.push(Line::from(vec![
         Span::styled(ELBOW, elbow_style),
         Span::raw(truncate_chars(&first, budget)),
-        Span::styled(
-            suffix,
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
-        ),
+        Span::styled(suffix, theme.hint),
     ]));
 }
 
@@ -173,6 +164,7 @@ pub(super) fn emit_expanded_result(
     out: &mut Vec<Line<'static>>,
     content: &str,
     elbow_style: Style,
+    theme: &Theme,
 ) {
     const ELBOW: &str = "  ⎿ ";
     let lines: Vec<&str> = content.lines().collect();
@@ -180,7 +172,7 @@ pub(super) fn emit_expanded_result(
     if total == 0 {
         out.push(Line::from(vec![
             Span::styled(ELBOW, elbow_style),
-            Span::styled("(no output)", Style::default().fg(Color::DarkGray)),
+            Span::styled("(no output)", theme.muted),
         ]));
         return;
     }
@@ -198,9 +190,7 @@ pub(super) fn emit_expanded_result(
     if total > shown {
         out.push(Line::from(Span::styled(
             format!("    +{} more lines", total - shown),
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
+            theme.hint,
         )));
     }
 }

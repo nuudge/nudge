@@ -122,6 +122,27 @@ fn parse_input_mode(raw: Option<&str>) -> Result<InputMode> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    Auto,
+    Dark,
+    Light,
+}
+
+/// A free function so the keyless guest `--attach` path resolves it identically.
+pub fn theme_mode() -> Result<ThemeMode> {
+    parse_theme_mode(nonempty_var("NUDGE_THEME").as_deref())
+}
+
+fn parse_theme_mode(raw: Option<&str>) -> Result<ThemeMode> {
+    match raw {
+        None | Some("auto") => Ok(ThemeMode::Auto),
+        Some("dark") => Ok(ThemeMode::Dark),
+        Some("light") => Ok(ThemeMode::Light),
+        Some(other) => bail!("NUDGE_THEME must be 'auto', 'dark' or 'light', got '{other}'"),
+    }
+}
+
 // A set-but-empty var (e.g. the template's `NUDGE_NAME=` uncommented without a
 // value) reads the same as unset.
 fn nonempty_var(key: &str) -> Option<String> {
@@ -214,5 +235,15 @@ mod tests {
         assert_eq!(parse_input_mode(Some("vim")).unwrap(), InputMode::Vim);
         let err = parse_input_mode(Some("emacs")).unwrap_err().to_string();
         assert!(err.contains("'standard' or 'vim'"), "{err}");
+    }
+
+    #[test]
+    fn theme_mode_defaults_to_auto_and_names_the_valid_values() {
+        assert_eq!(parse_theme_mode(None).unwrap(), ThemeMode::Auto);
+        assert_eq!(parse_theme_mode(Some("auto")).unwrap(), ThemeMode::Auto);
+        assert_eq!(parse_theme_mode(Some("dark")).unwrap(), ThemeMode::Dark);
+        assert_eq!(parse_theme_mode(Some("light")).unwrap(), ThemeMode::Light);
+        let err = parse_theme_mode(Some("solarized")).unwrap_err().to_string();
+        assert!(err.contains("'auto', 'dark' or 'light'"), "{err}");
     }
 }

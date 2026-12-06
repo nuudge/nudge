@@ -1,6 +1,7 @@
 use crate::config::InputMode;
 use crate::core::{HandoffStatus, SessionChoice};
 
+use super::theme::Theme;
 use super::vim::Vim;
 
 // Stored semantically (not pre-rendered) so the Ctrl-O expand toggle can re-format.
@@ -108,6 +109,7 @@ pub(super) struct App {
     pub(super) is_owner: bool,
     pub(super) self_name: String,
     pub(super) splash: bool,
+    pub(super) theme: Theme,
     pub(super) quit: bool,
 }
 
@@ -130,6 +132,7 @@ pub struct UiConfig {
     pub models: Vec<(String, String)>,
     pub input_mode: InputMode,
     pub splash: bool,
+    pub theme: Theme,
 }
 
 // Full is always minted when any pairing is; watch/agent may be absent.
@@ -195,6 +198,7 @@ impl App {
             is_owner: cfg.is_owner,
             self_name: cfg.user_name,
             splash: cfg.splash,
+            theme: cfg.theme,
             quit: false,
         }
     }
