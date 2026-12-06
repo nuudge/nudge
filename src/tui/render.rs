@@ -135,13 +135,13 @@ impl App {
                 }
                 LogEntry::Allow(name) => {
                     out.push(Line::from(Span::styled(
-                        format!("[allow] {name}"),
+                        format!("✓ {name}"),
                         self.theme.success,
                     )));
                 }
                 LogEntry::Deny(name) => {
                     out.push(Line::from(Span::styled(
-                        format!("[deny] {name}"),
+                        format!("✗ {name}"),
                         self.theme.error,
                     )));
                 }
@@ -1007,7 +1007,7 @@ mod tests {
     #[test]
     fn log_glyphs_are_single_width() {
         use unicode_width::UnicodeWidthStr;
-        for glyph in ["ℹ", "⚠", "✗", "▌", "↑", "↓", "·"] {
+        for glyph in ["ℹ", "⚠", "✗", "✓", "▌", "↑", "↓", "·"] {
             assert_eq!(glyph.width(), 1, "{glyph}");
         }
     }
