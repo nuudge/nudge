@@ -68,6 +68,12 @@ child, answering its permission prompts the way you would from your phone.
 → [Auto mode](docs/subagents.md#auto-mode), and
 [the case study that started it](https://blog.nuudge.workers.dev/i-didnt-build-an-auto-mode/)
 
+Sitting right there and just want speed? `/yolo` is the explicit no-gates choice: your
+agent's own tool calls stop asking. Its safety comes from delegation instead: the agent
+plans with you and hands execution to a subagent whose check-ins it reviews, escalating the
+scary ones to you. A red **YOLO** badge shows when it's on; `/auto` and `/yolo` are never on
+together. → [Yolo mode](docs/subagents.md#yolo-mode)
+
 ## One connection, every direction
 
 Every arrow in this picture is the same operation — `attach`, whether the transport
@@ -125,8 +131,8 @@ One protocol for everyone doesn't mean everyone can do everything. Every client 
 identity when it attaches, and its capabilities come from the pairing scope you handed out —
 full-access, watch-only, or agent-peer — never from what the client claims. A peer agent
 never sees your permission prompts, let alone answers them: every tool call is gated by its
-own session's human. For the same reason only you can switch on auto mode; a connected peer
-agent can't. The whole transport is end-to-end encrypted and the relay is
+own session's human. For the same reason only you can switch on auto or yolo mode; a
+connected peer agent can't. The whole transport is end-to-end encrypted and the relay is
 ciphertext-blind. And the file tools make the dangerous thing unrepresentable: no generic
 `Write` tool (only `Edit` and `CreateNew`), read-before-edit enforced, and `Bash` declares
 its *intent* next to the raw command you approve. → [Security](docs/security.md)

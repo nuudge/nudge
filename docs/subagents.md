@@ -132,6 +132,27 @@ client that may answer permission prompts can turn it on — a peer agent connec
 `/connect-peer` cannot. Subagents follow the project's `AGENTS.md` just as the main agent
 does.
 
+### Yolo mode
+
+Yolo mode is for when you're at the keyboard and the per-call prompt is friction. `/yolo`
+turns off permission prompts for your agent's own tool calls, including spawning and
+dismissing subagents. Where auto mode assumes you're gone, yolo assumes you're here:
+
+| | auto | yolo |
+|---|---|---|
+| your agent's shell and file-writing calls | refused; it delegates | run without asking |
+| subagent check-ins | approve or deny; risky steps skipped and reported | approve, deny, or escalate to you |
+
+The safety moves into delegation. The agent is told to do research, code survey, planning
+and small fixes itself, and to hand multi-file or long-running work to a subagent whose
+check-ins and result it reviews. Destructive or hard-to-reverse actions still need your
+say-so: it asks in the conversation first.
+
+`/auto` and `/yolo` are exclusive: turning one on turns the other off, and toggling the
+active one returns to normal prompts. Yolo survives `--resume` the same way, shows a red
+**YOLO** badge in the terminal and phone headers, and, like auto, only the session's owner
+can turn it on, and only in a session that can spawn subagents.
+
 ## The design: an agent is just another client
 
 There is no special subagent machinery under the hood — no spawn runtime, no side-band
