@@ -33,14 +33,18 @@ impl App {
                         SenderRole::Supervised => self.theme.sender_supervised,
                         SenderRole::Peer => self.theme.sender_peer,
                     };
+                    // An empty sender (an unattributed replayed entry) renders as an own
+                    // turn rather than a stray " > ".
+                    let prefix = if sender.is_empty() || *sender == self.self_name {
+                        "> ".to_string()
+                    } else {
+                        format!("{sender} > ")
+                    };
                     let mut lines = text.lines();
-                    let mut first = vec![Span::styled("▌ ", style)];
-                    // An empty sender (an unattributed replayed entry) reads as an own turn.
-                    if !sender.is_empty() && *sender != self.self_name {
-                        first.push(Span::styled(format!("{sender}: "), style));
-                    }
-                    first.push(Span::raw(sanitize_span_text(lines.next().unwrap_or(""))));
-                    out.push(Line::from(first));
+                    out.push(Line::from(vec![
+                        Span::styled(prefix, style),
+                        Span::raw(sanitize_span_text(lines.next().unwrap_or(""))),
+                    ]));
                     for line in lines {
                         out.push(Line::from(format!("  {}", sanitize_span_text(line))));
                     }
@@ -933,12 +937,12 @@ mod tests {
     }
 
     #[test]
-    fn the_sender_bar_and_name_take_the_role_color_and_the_text_does_not() {
+    fn the_sender_prefix_takes_the_role_color_and_the_text_does_not() {
         let mut app = app(false);
         let entries = [
-            ("u", SenderRole::Supervisor, "▌ "),
-            ("kid", SenderRole::Supervised, "▌ kid: "),
-            ("other", SenderRole::Peer, "▌ other: "),
+            ("u", SenderRole::Supervisor, "> "),
+            ("kid", SenderRole::Supervised, "kid > "),
+            ("other", SenderRole::Peer, "other > "),
         ];
         for (sender, role, _) in entries {
             app.push(LogEntry::User {
@@ -959,19 +963,18 @@ mod tests {
         ];
         for (row, ((_, _, prefix), style)) in entries.iter().zip(styles).enumerate() {
             let y = row as u16 + 1;
-            assert_eq!(buf[(0, y)].fg, style.fg.unwrap(), "{prefix}");
-            assert!(buf[(0, y)].modifier.contains(Modifier::BOLD), "{prefix}");
-            if prefix.ends_with(": ") {
-                assert_eq!(buf[(2, y)].fg, style.fg.unwrap(), "{prefix} name");
-            }
             let x = prefix.chars().count() as u16;
+            for px in 0..x - 1 {
+                assert_eq!(buf[(px, y)].fg, style.fg.unwrap(), "{prefix} at {px}");
+                assert!(buf[(px, y)].modifier.contains(Modifier::BOLD), "{prefix}");
+            }
             assert_eq!(buf[(x, y)].symbol(), "h");
             assert_eq!(buf[(x, y)].fg, Color::Reset, "{prefix} text");
         }
     }
 
     #[test]
-    fn only_a_messages_first_line_gets_the_bar() {
+    fn continuation_lines_are_indented_without_the_prefix() {
         let mut app = app(false);
         app.push(LogEntry::User {
             text: "one\ntwo\nthree".into(),
@@ -981,10 +984,9 @@ mod tests {
         let buf = draw(&mut app, 60, 20);
         let rows = log_rows(&mut app, 60);
         let peer = super::super::theme::Theme::builtin(true).sender_peer;
-        assert_eq!(rows[0], "▌ other: one");
+        assert_eq!(rows[0], "other > one");
         assert_eq!(buf[(0, 1)].fg, peer.fg.unwrap());
         assert_eq!(&rows[1..3], ["  two", "  three"]);
-        assert!(!rows[1..3].iter().any(|r| r.contains('▌')));
     }
 
     fn draw(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
@@ -1023,7 +1025,7 @@ mod tests {
     #[test]
     fn log_glyphs_are_single_width() {
         use unicode_width::UnicodeWidthStr;
-        for glyph in ["ℹ", "⚠", "✗", "✓", "▌", "↑", "↓", "·"] {
+        for glyph in ["ℹ", "⚠", "✗", "✓", "↑", "↓", "·"] {
             assert_eq!(glyph.width(), 1, "{glyph}");
         }
     }
