@@ -51,8 +51,8 @@ pub(super) fn requires_permission(name: &str, mode: SessionMode) -> bool {
 pub(super) fn auto_mode_refusal(name: &str) -> String {
     format!(
         "Auto mode is on: you supervise and do not run {name} yourself. Send the work to \
-         your subagent with MessagePeer, or Spawn one if you have none. Read, Grep and Glob \
-         remain available."
+         your subagent with MessagePeer, or Spawn one if you have none. Read, Grep, Glob \
+         and other read-only tools remain available."
     )
 }
 
@@ -72,7 +72,7 @@ pub(super) fn mode_system_block(mode: SessionMode) -> Option<SystemBlock> {
 
 const AUTO_MODE_TEXT: &str = "## Auto mode is on
 
-The user has stepped away and asked you to work hands-off. Nothing reaches the user until you report — no permission prompts, no escalations. Your own Bash, Edit and CreateNew calls are refused in auto mode; Read, Grep and Glob work.
+The user has stepped away and asked you to work hands-off. Nothing reaches the user until you report — no permission prompts, no escalations. Your own calls to any tool that would normally ask permission — Bash, Edit, CreateNew, load_tool, and MCP tools that aren't read-only — are refused in auto mode; Read, Grep, Glob and other read-only tools work.
 
 Deciding what to do with each user message:
 - Answer it yourself when it is conversation, or a question you can answer from what you know or with a quick look using Read, Grep and Glob.

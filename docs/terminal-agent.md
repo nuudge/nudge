@@ -93,7 +93,7 @@ uses vim's, and the rows below note the other differences.
 | `Home` / `End` | — | jump to the top / resume following the tail (vim: start / end of line; `PgUp` / `PgDn` still scroll the log) |
 | `Ctrl-O` | — | expand / collapse tool results and thinking |
 | `Ctrl-G` / `Ctrl-Shift-G` | `/view` | open the conversation in your editor — see [Copying text](#copying-text) |
-| `y` / `n` or `Esc` | — | allow / deny the pending tool call (the prompt replaces the input box; `↑` `↓` `PgUp` `PgDn` and the mouse wheel scroll its detail) |
+| `y` / `n`, `Esc` or `Enter` | — | allow / deny the pending tool call; `Enter` denies (the prompt replaces the input box; `↑` `↓` `PgUp` `PgDn` and the mouse wheel scroll its detail) |
 | — | `/model` | open the model picker (`↑` `↓`, `Enter` / `Esc`); `/model <id>` switches directly |
 | — | `/mcp` | list loaded MCP servers and the dormant ones available to load |
 | — | `/mcp load <name>` / `/mcp unload <name>` | connect / disconnect a dormant server mid-session |
@@ -105,7 +105,7 @@ uses vim's, and the rows below note the other differences.
 | — | `/background` (alias `/bg`) | detach and run the agent headless; with `NUDGE_RELAY` set, also shows a pairing QR. While backgrounded: `Enter` returns to the foreground, `w` cycles full-access → watch-only → agent-peer, `Ctrl-C` quits |
 | — | `/vim` | switch the input box between vim and standard mode in this terminal; the choice is remembered for new and resumed sessions — see [Vim input mode](#vim-input-mode) |
 | — | `/help` | list the slash commands and keys in a popup; `Esc` closes it |
-| `Ctrl-C` (or `Ctrl-D` on empty input) | — | quit; typing `exit` and `Enter` also quits (answer or close an open prompt or picker first) |
+| `Ctrl-C` (or `Ctrl-D` on empty input) | — | quit; `Ctrl-C` works from anywhere, including an open prompt or picker. Typing `exit` and `Enter` also quits |
 
 > **Shift+Enter** needs a terminal that speaks the kitty keyboard protocol (kitty,
 > Ghostty, WezTerm, iTerm2, Alacritty 0.16+). Elsewhere, trailing `\` + `Enter`
