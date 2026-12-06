@@ -33,7 +33,6 @@ pub fn local_identity() -> ClientIdentity {
 
 pub async fn host(cli: Cli) -> Result<()> {
     let config = Config::from_env()?;
-    let input_mode = crate::config::input_mode()?;
     let theme = tui::Theme::load(crate::config::theme_mode()?)?;
     if cli.daemon && !cli.local && config.relay.is_none() {
         anyhow::bail!("--daemon serves the relay too: set NUDGE_RELAY, or pass --local");
@@ -101,7 +100,8 @@ pub async fn host(cli: Cli) -> Result<()> {
         is_owner: true,
         user_name: who.name.clone(),
         models: owned_models(MODELS),
-        input_mode,
+        input_mode: coding::input_mode()?,
+        save_input_mode: coding::set_input_mode,
         splash: cli.resume.is_none(),
         theme,
     };

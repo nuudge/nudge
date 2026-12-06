@@ -2,9 +2,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent
 use tokio::sync::mpsc;
 
 use crate::core::UiEvent;
+use crate::core::store::InputMode;
 
 use super::app::{App, LogEntry, Mode};
-use super::vim::Intercept;
+use super::vim::{Intercept, Vim};
 
 impl App {
     pub(super) fn handle_background_key(&mut self, key: KeyEvent) {
@@ -429,12 +430,33 @@ impl App {
             }
             Some("/view") => self.view_requested = true,
             Some("/help") => self.help_open = true,
+            Some("/vim") => self.toggle_vim(),
             _ => {
                 let _ = ui_tx.try_send(UiEvent::Command {
                     line: cmd.to_string(),
                 });
             }
         }
+    }
+
+    // The draft is the `/vim` line itself, which submit has already consumed, so both
+    // modes start from an empty box.
+    fn toggle_vim(&mut self) {
+        let mode = if self.vim.take().is_some() {
+            InputMode::Standard
+        } else {
+            self.vim = Some(Vim::new());
+            InputMode::Vim
+        };
+        let state = if mode == InputMode::Vim { "on" } else { "off" };
+        self.push(LogEntry::Info(format!("vim input {state}")));
+        if let Err(e) = (self.save_input_mode)(mode) {
+            self.push(LogEntry::Warn(format!(
+                "could not remember the input mode: {e:#}"
+            )));
+        }
+        self.push(LogEntry::Blank);
+        self.auto_scroll = true;
     }
 
     // Returns true when visible state changed, so the caller can skip motion-only redraws.
@@ -566,7 +588,8 @@ mod tests {
             is_owner: true,
             user_name: "u".into(),
             models: Vec::new(),
-            input_mode: crate::config::InputMode::Standard,
+            input_mode: InputMode::Standard,
+            save_input_mode: |_| Ok(()),
             splash: false,
             theme: super::super::theme::Theme::builtin(true),
         })
@@ -923,6 +946,7 @@ mod tests {
             "/model",
             "/background, /bg",
             "/view",
+            "/vim",
             "/help",
         ]) {
             assert!(text.contains(command), "{command} missing:\n{text}");
@@ -1272,5 +1296,62 @@ mod tests {
         app.handle_key(press(KeyCode::Left), &tx);
         app.handle_paste("b\tc\u{7}".into());
         assert_eq!(vim_text(&app), "ab    cd");
+    }
+
+    fn logged(app: &App) -> Vec<String> {
+        app.log
+            .iter()
+            .filter_map(|e| match e {
+                LogEntry::Info(t) => Some(format!("info: {t}")),
+                LogEntry::Warn(t) => Some(format!("warn: {t}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn vim_command_toggles_locally_into_an_empty_insert_mode_box_and_back() {
+        let mut app = test_app();
+        let (tx, mut rx) = mpsc::channel(4);
+        submit(&mut app, "/vim", &tx);
+        assert_eq!(
+            vim_text(&app),
+            "",
+            "the command line is not kept as a draft"
+        );
+        assert_eq!(vim_mode(&app), edtui::EditorMode::Insert);
+        assert!(app.input.is_empty());
+
+        type_keys(&mut app, "/vim", &tx);
+        app.handle_key(press(KeyCode::Esc), &tx);
+        app.handle_key(press(KeyCode::Enter), &tx);
+        assert!(app.vim.is_none());
+        assert_eq!((app.input.as_str(), app.cursor), ("", 0));
+
+        assert!(rx.try_recv().is_err(), "/vim is never sent");
+        assert_eq!(logged(&app), ["info: vim input on", "info: vim input off"]);
+        assert_eq!(app.history, ["/vim"]);
+    }
+
+    #[tokio::test]
+    async fn vim_command_saves_the_new_mode_and_a_failed_save_still_toggles() {
+        let mut app = test_app();
+        app.save_input_mode = |mode| anyhow::bail!("disk full saving {mode:?}");
+        let (tx, _rx) = mpsc::channel(4);
+        submit(&mut app, "/vim", &tx);
+        assert!(app.vim.is_some());
+        app.handle_paste("/vim".into());
+        app.handle_key(press(KeyCode::Esc), &tx);
+        app.handle_key(press(KeyCode::Enter), &tx);
+        assert!(app.vim.is_none());
+        assert_eq!(
+            logged(&app),
+            [
+                "info: vim input on",
+                "warn: could not remember the input mode: disk full saving Vim",
+                "info: vim input off",
+                "warn: could not remember the input mode: disk full saving Standard",
+            ]
+        );
     }
 }

@@ -42,6 +42,12 @@ impl SessionState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputMode {
+    Standard,
+    Vim,
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionRow {
     pub id: String,
@@ -276,6 +282,34 @@ impl SessionStore {
                 params![now()],
             )
             .context("recording legacy import marker")?;
+        Ok(())
+    }
+
+    pub fn input_mode(&self) -> Result<InputMode> {
+        let value = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'input_mode'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .context("reading the input mode")?;
+        Ok(match value.as_deref() {
+            Some("vim") => InputMode::Vim,
+            _ => InputMode::Standard,
+        })
+    }
+
+    pub fn set_input_mode(&self, mode: InputMode) -> Result<()> {
+        let value = match mode {
+            InputMode::Standard => "standard",
+            InputMode::Vim => "vim",
+        };
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('input_mode', ?1)",
+                params![value],
+            )
+            .context("saving the input mode")?;
         Ok(())
     }
 
@@ -841,6 +875,21 @@ mod tests {
             assert_eq!(s.mode("a").unwrap(), mode);
         }
         assert!(s.set_mode("missing", SessionMode::Yolo).is_err());
+    }
+
+    #[test]
+    fn input_mode_defaults_standard_and_survives_reopen() {
+        let path = temp_db();
+        {
+            let s = SessionStore::open(&path).unwrap();
+            assert_eq!(s.input_mode().unwrap(), InputMode::Standard);
+            s.set_input_mode(InputMode::Vim).unwrap();
+        }
+        let s = SessionStore::open(&path).unwrap();
+        assert_eq!(s.input_mode().unwrap(), InputMode::Vim);
+        s.set_input_mode(InputMode::Standard).unwrap();
+        assert_eq!(s.input_mode().unwrap(), InputMode::Standard);
+        std::fs::remove_file(&path).ok();
     }
 
     // Older binaries must still open it, so the schema version stays put.

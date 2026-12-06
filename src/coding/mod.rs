@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use crate::core::reference::{self, Candidate};
 use crate::core::session::{LoggedMessage, Resumed, Session};
-use crate::core::store::{SessionRow, SessionStore};
+use crate::core::store::{InputMode, SessionRow, SessionStore};
 use crate::core::{ClientKind, ControllerEvent, SenderRole};
 use crate::llm::{
     CODE_EXECUTION_NOTICE, ContentBlock, WEB_FETCH_TOOL, WEB_SEARCH_TOOL, merge_text_runs,
@@ -176,6 +176,14 @@ fn open_store() -> Result<SessionStore> {
         store.mark_legacy_import_done()?;
     }
     Ok(store)
+}
+
+pub fn input_mode() -> Result<InputMode> {
+    open_store()?.input_mode()
+}
+
+pub fn set_input_mode(mode: InputMode) -> Result<()> {
+    open_store()?.set_input_mode(mode)
 }
 
 pub fn open_new() -> Result<Session> {
