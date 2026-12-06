@@ -144,6 +144,11 @@ impl App {
         if key.kind != KeyEventKind::Press {
             return;
         }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            let _ = ui_tx.try_send(UiEvent::Quit);
+            self.quit = true;
+            return;
+        }
         if let Some(mut pending) = self.pending.take() {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -153,7 +158,7 @@ impl App {
                     });
                     self.auto_scroll = true;
                 }
-                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n') | KeyCode::Char('N') => {
                     let _ = ui_tx.try_send(UiEvent::PermissionResponse {
                         tool_use_id: pending.tool_use_id,
                         allow: false,
@@ -312,10 +317,6 @@ impl App {
     fn handle_global_key(&mut self, key: KeyEvent, ui_tx: &mpsc::Sender<UiEvent>) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('c') if ctrl => {
-                let _ = ui_tx.try_send(UiEvent::Quit);
-                self.quit = true;
-            }
             KeyCode::Char('d') if ctrl && self.input_is_empty() => {
                 let _ = ui_tx.try_send(UiEvent::Quit);
                 self.quit = true;
@@ -1022,6 +1023,52 @@ mod tests {
         // 40% of 30 rows: the prompt's top border sits at row 18.
         assert!(rows[18].contains("permission (↑/↓ scroll)"), "{}", rows[18]);
         assert!(rows[28].contains("Allow?"), "{}", rows[28]);
+    }
+
+    #[tokio::test]
+    async fn enter_on_a_permission_prompt_denies() {
+        let mut app = test_app();
+        request_permission(&mut app, "rm -rf target");
+        let (tx, mut rx) = mpsc::channel(4);
+        app.handle_key(press(KeyCode::Enter), &tx);
+        assert!(app.pending.is_none());
+        match rx.try_recv() {
+            Ok(UiEvent::PermissionResponse { tool_use_id, allow }) => {
+                assert_eq!((tool_use_id.as_str(), allow), ("t", false));
+            }
+            other => panic!("expected a denial, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_quits_with_a_prompt_or_picker_open() {
+        let opens: [fn(&mut App); 3] = [
+            |app| request_permission(app, "rm -rf target"),
+            |app| {
+                app.models = vec![("M".into(), "m".into())];
+                app.model_picker = Some(0);
+            },
+            |app| {
+                app.handle_agent_event(crate::core::ControllerEvent::SessionPicker {
+                    sessions: vec![crate::core::SessionChoice {
+                        id: "id-a".into(),
+                        name: None,
+                        live: true,
+                        turns: 0,
+                        last_activity: 0,
+                        connected: false,
+                    }],
+                })
+            },
+        ];
+        for open in opens {
+            let mut app = test_app();
+            open(&mut app);
+            let (tx, mut rx) = mpsc::channel(4);
+            app.handle_key(ctrl('c'), &tx);
+            assert!(app.quit);
+            assert!(matches!(rx.try_recv(), Ok(UiEvent::Quit)));
+        }
     }
 
     fn echo(app: &mut App, text: &str, sender: &str) {
