@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use rmcp::transport::{
     StreamableHttpClientTransport,
     auth::{
-        AuthClient, AuthError, AuthorizationManager, CredentialStore, OAuthClientConfig,
-        OAuthState, OAuthTokenResponse, StoredCredentials,
+        AuthClient, AuthError, AuthorizationManager, AuthorizationRequest, CredentialStore,
+        OAuthClientConfig, OAuthState, OAuthTokenResponse, StoredCredentials,
     },
     streamable_http_client::StreamableHttpClientTransportConfig,
 };
@@ -126,10 +126,11 @@ async fn run_browser_flow(
     scopes: &[String],
     notify: Notify<'_>,
 ) -> Result<()> {
-    let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
-
+    let request = AuthorizationRequest::new(redirect_uri())
+        .with_scopes(scopes)
+        .with_client_name("nudge");
     state
-        .start_authorization(&scope_refs, &redirect_uri(), Some("nudge"))
+        .start_authorization(request)
         .await
         .map_err(|e| anyhow!("oauth start_authorization failed: {e}"))?;
 
@@ -160,9 +161,10 @@ async fn pre_registered_transport(
         .await
         .map_err(|e| anyhow!("oauth discovery failed: {e}"))?;
     let metadata = mgr
-        .discover_metadata()
+        .resolve_metadata()
         .await
-        .map_err(|e| anyhow!("oauth metadata discovery failed: {e}"))?;
+        .map_err(|e| anyhow!("oauth metadata discovery failed: {e}"))?
+        .metadata;
     mgr.set_metadata(metadata);
     mgr.set_credential_store(FileCredentialStore::new(token_path(name)?));
 
