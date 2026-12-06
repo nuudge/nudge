@@ -75,7 +75,7 @@ The `--daemon` / `--attach` flags are about detaching and remote control — see
 Keys and slash commands. A single-line message starting with `/` is a slash command; an
 unrecognized one is answered with "unknown command" and not sent to the model. Multi-line
 input that starts with `/` (e.g. a pasted multi-line path list) goes to the model as a
-message. With `NUDGE_INPUT=vim` the input box is a modal editor (see
+message. After `/vim` the input box is a modal editor (see
 [Vim input mode](#vim-input-mode)): its insert mode keeps the editing keys below, normal mode
 uses vim's, and the rows below note the other differences.
 
@@ -103,6 +103,7 @@ uses vim's, and the rows below note the other differences.
 | — | `/auto` | toggle auto mode, for stepping away: work is delegated to a supervised subagent and nothing waits on you — see [Session modes](../README.md#session-modes) |
 | — | `/yolo` | toggle yolo mode, for when you're present and want speed: your agent's own calls stop asking, and it's told to delegate larger work — see [Session modes](../README.md#session-modes) |
 | — | `/background` (alias `/bg`) | detach and run the agent headless; with `NUDGE_RELAY` set, also shows a pairing QR. While backgrounded: `Enter` returns to the foreground, `w` cycles full-access → watch-only → agent-peer, `Ctrl-C` quits |
+| — | `/vim` | switch the input box between vim and standard mode in this terminal; the choice is remembered for new and resumed sessions — see [Vim input mode](#vim-input-mode) |
 | — | `/help` | list the slash commands and keys in a popup; `Esc` closes it |
 | `Ctrl-C` (or `Ctrl-D` on empty input) | — | quit; typing `exit` and `Enter` also quits (answer or close an open prompt or picker first) |
 
@@ -146,9 +147,10 @@ sent earlier in the session, but not slash commands.
 
 ### Vim input mode
 
-Set `NUDGE_INPUT=vim` (in `~/.nudge/config.env`, a project `.env` or your shell) to make the
-input box a modal editor built on [edtui](https://github.com/preiter93/edtui). The box title
-shows the mode with a short key hint, and the pattern while searching with `/`.
+`/vim` makes the input box a modal editor built on [edtui](https://github.com/preiter93/edtui);
+`/vim` again switches back to standard editing. It affects only your terminal, and nudge
+remembers the choice, so new and resumed sessions open in the mode you last used. The box
+title shows the mode with a short key hint, and the pattern while searching with `/`.
 
 - The box starts in insert mode, where `Enter` inserts a newline. `Esc` switches to normal
   mode, where `Enter` sends. After sending, the box is empty and back in insert mode.
