@@ -205,6 +205,12 @@ impl App {
             }
             return;
         }
+        if self.help_open {
+            if key.code == KeyCode::Esc {
+                self.help_open = false;
+            }
+            return;
+        }
         if let Some((sessions, sel)) = &mut self.session_picker {
             match key.code {
                 KeyCode::Up => *sel = sel.saturating_sub(1),
@@ -422,6 +428,7 @@ impl App {
                 self.pending_transition = Some(Mode::Background);
             }
             Some("/view") => self.view_requested = true,
+            Some("/help") => self.help_open = true,
             _ => {
                 let _ = ui_tx.try_send(UiEvent::Command {
                     line: cmd.to_string(),
@@ -902,6 +909,41 @@ mod tests {
         assert_eq!(rows[2], "x".repeat(80));
     }
 
+    #[tokio::test]
+    async fn help_lists_every_command_and_key_and_esc_closes_it() {
+        let mut app = app_with_input("/help", 5, 80);
+        app.commands = crate::core::agent::command_catalog();
+        let (tx, mut rx) = mpsc::channel(4);
+        app.handle_key(press(KeyCode::Enter), &tx);
+        assert!(app.help_open);
+        assert!(rx.try_recv().is_err(), "/help is local");
+
+        let text = render_rows(&mut app, 50).join("\n");
+        for command in app.commands.iter().map(|c| c.name.as_str()).chain([
+            "/model",
+            "/background, /bg",
+            "/view",
+            "/help",
+        ]) {
+            assert!(text.contains(command), "{command} missing:\n{text}");
+        }
+        for key in [
+            "Shift+Enter",
+            "Ctrl-W",
+            "Ctrl-O",
+            "Ctrl-G",
+            "PgUp / PgDn",
+            "Esc close",
+        ] {
+            assert!(text.contains(key), "{key} missing:\n{text}");
+        }
+
+        app.handle_key(press(KeyCode::Char('q')), &tx);
+        assert!(app.help_open, "only Esc closes it");
+        app.handle_key(press(KeyCode::Esc), &tx);
+        assert!(!app.help_open);
+    }
+
     fn render_rows(app: &mut App, height: u16) -> Vec<String> {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
@@ -936,7 +978,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(4);
         app.handle_key(press(KeyCode::Char('y')), &tx);
         let rows = render_rows(&mut app, 20);
-        assert!(rows[17].contains("message ("), "{}", rows[17]);
+        assert!(rows[17].contains("message Enter send"), "{}", rows[17]);
         assert!(rows[18].contains("draft"), "{}", rows[18]);
     }
 

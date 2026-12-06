@@ -337,6 +337,54 @@ impl App {
         }
     }
 
+    fn help_lines(&self) -> Vec<Line<'static>> {
+        let catalog = self
+            .commands
+            .iter()
+            .map(|c| match c.usage.split_once(" — ") {
+                Some((usage, what)) => (usage.to_string(), what.to_string()),
+                None => (c.usage.clone(), String::new()),
+            });
+        let commands: Vec<(String, String)> = LOCAL_COMMANDS
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .chain(catalog)
+            .collect();
+        let editing = if self.vim.is_some() {
+            &VIM_KEYS[..]
+        } else {
+            &EDITING_KEYS[..]
+        };
+        let keys: Vec<(String, String)> = editing
+            .iter()
+            .chain(&KEYS)
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let width = commands
+            .iter()
+            .chain(&keys)
+            .map(|(k, _)| k.chars().count())
+            .max()
+            .unwrap_or(0)
+            + 2;
+        let mut out = Vec::new();
+        for (heading, rows) in [("Commands", commands), ("Keys", keys)] {
+            if !out.is_empty() {
+                out.push(Line::from(""));
+            }
+            out.push(Line::from(Span::styled(heading, self.theme.accent)));
+            for (key, what) in rows {
+                out.push(Line::from(vec![
+                    Span::styled(format!("{key:<width$}"), self.theme.keys),
+                    Span::styled(what, self.theme.hint),
+                ]));
+            }
+        }
+        out.push(Line::from(""));
+        out.push(Line::from(Span::styled("Esc close", self.theme.muted)));
+        out
+    }
+
     fn panel<'a>(&self, title: impl Into<Line<'a>>) -> Block<'a> {
         Block::bordered()
             .border_type(BorderType::Rounded)
@@ -560,11 +608,12 @@ impl App {
             // Pre-wrapped into rows (see wrap_input) so the Paragraph needs no `Wrap`,
             // keeping the cursor mapping below exact.
             let input_body: Vec<Line> = input_rows.into_iter().map(Line::from).collect();
-            let input = Paragraph::new(input_body)
-                .scroll((input_scroll, 0))
-                .block(focused_input(&self.theme).title(
-                    "message (Enter=send · Shift+Enter or \\<Enter>=newline · Ctrl-U/K/W=delete · Ctrl-O=expand · /background · Ctrl-C=quit)",
-                ));
+            let input = Paragraph::new(input_body).scroll((input_scroll, 0)).block(
+                focused_input(&self.theme).title(Line::from(vec![
+                    Span::raw("message "),
+                    Span::styled("Enter send · Shift+Enter newline · /help", self.theme.hint),
+                ])),
+            );
             f.render_widget(input, input_area);
 
             let cursor_row_vis = (cursor_row as u16).saturating_sub(input_scroll);
@@ -602,6 +651,13 @@ impl App {
                 self.theme.muted,
             )));
             let para = Paragraph::new(body).block(self.panel("Select model"));
+            f.render_widget(para, popup);
+        }
+
+        if self.help_open {
+            let popup = centered_rect(70, 90, f.area());
+            f.render_widget(Clear, popup);
+            let para = Paragraph::new(self.help_lines()).block(self.panel("Help"));
             f.render_widget(para, popup);
         }
 
@@ -697,12 +753,53 @@ const LOGO: [&str; 5] = [
 const INDENT: usize = 2;
 const INFO_GAP: usize = 3;
 
-const TIPS: [(&str, &str); 5] = [
+const TIPS: [(&str, &str); 6] = [
     ("/connect-peer", "connect to another agent session"),
     ("/yolo · /auto", "switch session mode"),
     ("/model", "switch model"),
     ("Ctrl-G", "open the conversation in your editor"),
     ("/background", "continue on your phone"),
+    ("/help", "all commands and keys"),
+];
+
+// Handled by the TUI itself; everything else in /help comes from the daemon's catalog.
+const LOCAL_COMMANDS: [(&str, &str); 5] = [
+    ("/model", "pick a model from a list"),
+    (
+        "/background, /bg",
+        "detach this terminal and continue on your phone",
+    ),
+    ("/view", "open the conversation in your editor"),
+    ("/help", "this list"),
+    ("exit", "quit"),
+];
+
+const KEYS: [(&str, &str); 5] = [
+    ("Ctrl-O", "expand or collapse tool output and thinking"),
+    ("Ctrl-G", "open the conversation in your editor"),
+    ("PgUp / PgDn", "scroll the log (the mouse wheel too)"),
+    ("Ctrl-C", "quit"),
+    ("Ctrl-D", "quit, when the message box is empty"),
+];
+
+const EDITING_KEYS: [(&str, &str); 7] = [
+    ("Enter", "send"),
+    ("Shift+Enter, \\ Enter", "new line"),
+    (
+        "↑ / ↓",
+        "move between lines, then through your message history",
+    ),
+    ("Ctrl-A / Ctrl-E", "go to the start / end of the line"),
+    ("Ctrl-U / Ctrl-K", "delete to the start / end of the line"),
+    ("Ctrl-W", "delete the previous word"),
+    ("Home / End", "scroll to the top / follow the newest output"),
+];
+
+const VIM_KEYS: [(&str, &str); 4] = [
+    ("Esc / i", "normal mode / insert mode"),
+    ("Enter", "new line in insert mode, send in normal mode"),
+    ("k / j", "message history (normal mode, first / last line)"),
+    ("Ctrl-E", "edit the draft in your editor (normal mode)"),
 ];
 
 fn gradient(stops: &[[u8; 3]], t: f32) -> Color {
@@ -796,6 +893,7 @@ mod tests {
         assert_eq!(rows[6], "  /connect-peer  connect to another agent session");
         assert_eq!(rows[7], "  /yolo · /auto  switch session mode");
         assert_eq!(rows[10], "  /background    continue on your phone");
+        assert_eq!(rows[11], "  /help          all commands and keys");
     }
 
     #[test]

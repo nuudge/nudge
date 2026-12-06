@@ -103,6 +103,7 @@ uses vim's, and the rows below note the other differences.
 | — | `/auto` | toggle auto mode, for stepping away: work is delegated to a supervised subagent and nothing waits on you — see [Session modes](../README.md#session-modes) |
 | — | `/yolo` | toggle yolo mode, for when you're present and want speed: your agent's own calls stop asking, and it's told to delegate larger work — see [Session modes](../README.md#session-modes) |
 | — | `/background` (alias `/bg`) | detach and run the agent headless; with `NUDGE_RELAY` set, also shows a pairing QR. While backgrounded: `Enter` returns to the foreground, `w` cycles full-access → watch-only → agent-peer, `Ctrl-C` quits |
+| — | `/help` | list the slash commands and keys in a popup; `Esc` closes it |
 | `Ctrl-C` (or `Ctrl-D` on empty input) | — | quit; typing `exit` and `Enter` also quits (answer or close an open prompt or picker first) |
 
 > **Shift+Enter** needs a terminal that speaks the kitty keyboard protocol (kitty,
