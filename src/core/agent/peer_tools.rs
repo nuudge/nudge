@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use super::super::events::UiEvent;
 use super::super::host::BrokerHandle;
 use super::super::peer::{PeerFactory, PeerSet, SpawnRequest};
+use crate::core::session::SessionMode;
 use crate::llm::SystemBlock;
 
 pub(super) const MESSAGE_PEER: &str = "MessagePeer";
@@ -40,9 +41,9 @@ pub(super) fn roster_system_text(peers: &PeerSet) -> Option<String> {
 }
 
 // Spawn spends tokens and dismissal kills in-flight work, so the human gates both;
-// enabling auto mode is their consent. MessagePeer and RespondToPeer need no gate.
-pub(super) fn requires_permission(name: &str, auto: bool) -> bool {
-    !auto && (name == SPAWN || name == DISMISS_PEER)
+// enabling auto or yolo mode is their consent. MessagePeer and RespondToPeer need no gate.
+pub(super) fn requires_permission(name: &str, mode: SessionMode) -> bool {
+    mode == SessionMode::Normal && (name == SPAWN || name == DISMISS_PEER)
 }
 
 // An error result, not a denial: a denial parks the loop waiting for human guidance,
@@ -83,6 +84,22 @@ Deciding check-ins with RespondToPeer (approve or deny — there is no escalate 
 - approve: calls that serve the assigned task and stay within the working directory — edits, builds, tests, read-only commands, local git operations such as add, commit, and diff.
 - deny, with a message saying what to do instead: off-task work, retrying an approach that already failed, anything against the project instructions.
 - deny, with a message to skip the step, continue with the rest, and list it under \"Needs you\" in its report: deleting anything the task did not create, git push or history rewrites (reset --hard, rebase, force), writes outside the working directory, installing or upgrading packages, network access to hosts the task doesn't call for, and anything irreversible or that you are unsure about.";
+
+// Trailing and uncached like the auto block.
+pub(super) fn yolo_mode_system_block() -> SystemBlock {
+    SystemBlock {
+        text: YOLO_MODE_TEXT.into(),
+        cache: false,
+    }
+}
+
+const YOLO_MODE_TEXT: &str = "## Yolo mode is on
+
+The user is here and has turned off permission prompts for your own tool calls: they run without asking. That makes executing work yourself riskier, so delegate it.
+
+- Do directly: answering, research and code survey (Read, Grep, Glob, read-only commands), discussing the approach with the user, writing a `PLAN-*.md`, and small, obvious fixes.
+- Delegate to a subagent: multi-file changes, long-running work, anything with a written plan, and any task you'd want reviewed. Give it a self-contained task (goal, context, constraints, what to report), then review its check-ins and its result before telling the user it's done. Escalate a check-in to the user when it's destructive, irreversible or outside the task.
+- Permissions being off doesn't change the rule on destructive or hard-to-reverse actions: ask the user in the conversation first.";
 
 pub(super) fn permission_summary(name: &str, input: &Value) -> String {
     match name {

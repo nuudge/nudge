@@ -5,12 +5,19 @@ use crate::core::identity::ClientIdentity;
 use crate::core::store::{SessionState, SessionStore};
 use crate::llm::{ContentBlock, Message};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMode {
+    Normal,
+    Auto,
+    Yolo,
+}
+
 pub struct Session {
     pub id: String,
     pub cwd: PathBuf,
     // Metadata on the row only; the uuid stays the identity, so renaming never breaks resume.
     pub name: Option<String>,
-    pub auto: bool,
+    pub mode: SessionMode,
     store: SessionStore,
     // The in-flight turn's entries, flushed on `commit` or dropped on `rollback`, so the
     // store only ever holds the committed prefix the live model kept.
@@ -40,7 +47,7 @@ impl Session {
             id,
             cwd,
             name: None,
-            auto: false,
+            mode: SessionMode::Normal,
             store,
             staged: Vec::new(),
         })
@@ -52,7 +59,7 @@ impl Session {
         let row = store
             .session(id)?
             .with_context(|| format!("no session {id} in the store"))?;
-        let auto = store.auto(id)?;
+        let mode = store.mode(id)?;
         store.set_state(id, SessionState::Running)?;
 
         let mut ordinals = Vec::new();
@@ -86,7 +93,7 @@ impl Session {
             id: id.to_string(),
             cwd,
             name: row.name,
-            auto,
+            mode,
             store,
             staged: Vec::new(),
         };
@@ -115,11 +122,11 @@ impl Session {
         Ok(())
     }
 
-    // The in-memory flag changes even if saving fails, so a toggle always takes
+    // The in-memory mode changes even if saving fails, so a toggle always takes
     // effect for the running session; the error only means a resume won't restore it.
-    pub fn set_auto(&mut self, on: bool) -> Result<()> {
-        self.auto = on;
-        self.store.set_auto(&self.id, on)
+    pub fn set_mode(&mut self, mode: SessionMode) -> Result<()> {
+        self.mode = mode;
+        self.store.set_mode(&self.id, mode)
     }
 
     // Computed daemon-side (it knows HOME) so a remote client just renders the string.
@@ -303,16 +310,17 @@ mod tests {
     }
 
     #[test]
-    fn auto_persists_and_open_restores_it() {
+    fn mode_persists_and_open_restores_it() {
         let db = temp_db();
         let mut s = Session::create(cwd(), store_at(&db)).unwrap();
         let id = s.id.clone();
-        assert!(!s.auto);
-        s.set_auto(true).unwrap();
-        assert!(s.auto);
-
-        let resumed = Session::open(&id, cwd(), store_at(&db)).unwrap();
-        assert!(resumed.session.auto);
+        assert_eq!(s.mode, SessionMode::Normal);
+        for mode in [SessionMode::Auto, SessionMode::Yolo] {
+            s.set_mode(mode).unwrap();
+            assert_eq!(s.mode, mode);
+            let resumed = Session::open(&id, cwd(), store_at(&db)).unwrap();
+            assert_eq!(resumed.session.mode, mode);
+        }
 
         std::fs::remove_file(&db).ok();
     }

@@ -537,8 +537,8 @@ mod tests {
         );
     }
 
-    // Pinned for the Kotlin mirror (FramesTest). A frame without `auto` must still
-    // decode, as auto off.
+    // Pinned for the Kotlin mirror (FramesTest). A frame without `auto` or `yolo` must
+    // still decode, as both off.
     #[test]
     fn session_info_wire_bytes() {
         use crate::core::ControllerEvent;
@@ -549,11 +549,12 @@ mod tests {
             git_branch: None,
             session_id: "id".into(),
             session_name: None,
-            auto: true,
+            auto: false,
+            yolo: true,
         };
         assert_eq!(
             serde_json::to_string(&info).unwrap(),
-            r#"{"SessionInfo":{"model":"m","cwd":"/tmp","git_branch":null,"session_id":"id","session_name":null,"auto":true}}"#
+            r#"{"SessionInfo":{"model":"m","cwd":"/tmp","git_branch":null,"session_id":"id","session_name":null,"auto":false,"yolo":true}}"#
         );
 
         let legacy: ControllerEvent = serde_json::from_str(
@@ -562,7 +563,11 @@ mod tests {
         .unwrap();
         assert!(matches!(
             legacy,
-            ControllerEvent::SessionInfo { auto: false, .. }
+            ControllerEvent::SessionInfo {
+                auto: false,
+                yolo: false,
+                ..
+            }
         ));
     }
 

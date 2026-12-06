@@ -9,7 +9,7 @@ use crate::core::events::{AgentEvent, ControllerEvent, UiEvent};
 use crate::core::host::Controller;
 use crate::core::identity::{ClientIdentity, ClientKind};
 use crate::core::peer::{PeerFactory, PeerRegistration, PeerSet, SpawnRequest};
-use crate::core::session::Session;
+use crate::core::session::{Session, SessionMode};
 use crate::core::store::{SessionState, SessionStore};
 use crate::core::{SessionHandle, SessionHost};
 use crate::llm::{ContentBlock, Message, Provider, Request, Response, SystemBlock, Usage};
@@ -2801,7 +2801,7 @@ async fn auto_mode_spawns_unprompted_and_steers_under_the_policy() {
 }
 
 #[tokio::test]
-async fn auto_mode_is_unavailable_without_a_spawn_factory() {
+async fn auto_and_yolo_are_unavailable_without_a_spawn_factory() {
     let (session, dir) = mk_session();
     let (ui_tx, ui_rx) = mpsc::channel(16);
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
@@ -2816,6 +2816,8 @@ async fn auto_mode_is_unavailable_without_a_spawn_factory() {
 
     send_command(&ui_tx, "/auto").await;
     expect_notice(&mut agent_rx, "not available").await;
+    send_command(&ui_tx, "/yolo").await;
+    expect_notice(&mut agent_rx, "yolo mode is not available").await;
 
     ui_tx.send((None, UiEvent::Quit)).await.unwrap();
     task.await.unwrap().unwrap();
@@ -3106,7 +3108,11 @@ async fn auto_mode_survives_resume() {
     task.await.unwrap().unwrap();
 
     let store = SessionStore::open(&dir.join("nudge.db")).unwrap();
-    assert!(store.auto(&id).unwrap(), "the toggle is saved");
+    assert_eq!(
+        store.mode(&id).unwrap(),
+        SessionMode::Auto,
+        "the toggle is saved"
+    );
     let resumed = Session::open(&id, dir.clone(), store).unwrap();
 
     let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3150,6 +3156,256 @@ async fn auto_mode_survives_resume() {
         })
     });
     assert!(refused, "the restored mode is in effect");
+
+    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    task.await.unwrap().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// Each toggle replaces the other mode; toggling the active one returns to normal.
+#[tokio::test]
+async fn yolo_and_auto_toggle_and_are_exclusive() {
+    let (session, dir) = mk_session();
+    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (agent_tx, mut agent_rx) = mpsc::channel(16);
+    let task = tokio::spawn(run_agent(
+        mk_cfg(),
+        FakeProvider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        auto_io(ui_rx, agent_tx, PeerSet::default()),
+    ));
+
+    for (line, notice, auto, yolo) in [
+        ("/yolo", "yolo mode on", false, true),
+        ("/auto", "auto mode on", true, false),
+        ("/yolo", "yolo mode on", false, true),
+        ("/yolo", "yolo mode off", false, false),
+    ] {
+        send_command(&ui_tx, line).await;
+        expect_notice(&mut agent_rx, notice).await;
+        match agent_rx.recv().await {
+            Some(AgentEvent::SessionInfo {
+                auto: a, yolo: y, ..
+            }) => assert_eq!((a, y), (auto, yolo), "after {line}"),
+            other => panic!("expected SessionInfo after {line}, got {other:?}"),
+        }
+    }
+
+    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    task.await.unwrap().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn yolo_mode_runs_gated_calls_and_spawn_without_asking() {
+    let (session, dir) = mk_session();
+    let seen_system = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = SystemLogProvider {
+        responses: std::sync::Mutex::new(vec![
+            tool_use_response("GatedTool", serde_json::json!({})),
+            tool_use_response("Spawn", serde_json::json!({"task": "fix the bug"})),
+            end_turn_response("done"),
+            tool_use_response("GatedTool", serde_json::json!({})),
+            end_turn_response("done"),
+        ]),
+        seen_system: seen_system.clone(),
+    };
+    let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(peer_ctrl)));
+
+    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (agent_tx, mut agent_rx) = mpsc::channel(16);
+    let task = tokio::spawn(run_agent(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        AgentIo {
+            peer_factory: Some(stub_factory(slot.clone())),
+            ..mk_io(ui_rx, agent_tx, PeerSet::default(), None)
+        },
+    ));
+
+    send_command(&ui_tx, "/yolo").await;
+    expect_notice(&mut agent_rx, "yolo mode on").await;
+    ui_tx
+        .send((None, UiEvent::UserMessage { text: "go".into() }))
+        .await
+        .unwrap();
+    loop {
+        match agent_rx.recv().await {
+            Some(AgentEvent::PermissionRequest { tool_name, .. }) => {
+                panic!("yolo mode must not prompt for {tool_name}")
+            }
+            Some(AgentEvent::ToolResult { is_error, .. }) => assert!(!is_error),
+            Some(AgentEvent::TurnComplete) => break,
+            Some(_) => {}
+            None => panic!("loop ended early"),
+        }
+    }
+    assert!(slot.lock().unwrap().is_none(), "Spawn ran");
+    for system in seen_system.lock().unwrap().iter() {
+        assert!(
+            system.iter().any(|t| t.contains("Yolo mode is on")),
+            "every request carries the yolo block: {system:?}"
+        );
+    }
+
+    send_command(&ui_tx, "/yolo").await;
+    drain_until(
+        &mut agent_rx,
+        |ev| matches!(ev, AgentEvent::Notice { text, .. } if text == "yolo mode off"),
+    )
+    .await;
+    ui_tx
+        .send((
+            None,
+            UiEvent::UserMessage {
+                text: "again".into(),
+            },
+        ))
+        .await
+        .unwrap();
+    loop {
+        match agent_rx.recv().await {
+            Some(AgentEvent::PermissionRequest {
+                tool_name, respond, ..
+            }) => {
+                assert_eq!(tool_name, "GatedTool");
+                respond.send(true).unwrap();
+                break;
+            }
+            Some(AgentEvent::TurnComplete) => panic!("normal mode must prompt for GatedTool"),
+            Some(_) => {}
+            None => panic!("loop ended early"),
+        }
+    }
+    drain_until(&mut agent_rx, |ev| matches!(ev, AgentEvent::TurnComplete)).await;
+    let last = seen_system.lock().unwrap().last().unwrap().clone();
+    assert!(
+        !last.iter().any(|t| t.contains("Yolo mode is on")),
+        "toggling off drops the block: {last:?}"
+    );
+
+    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    task.await.unwrap().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn yolo_mode_check_in_can_still_escalate() {
+    let (session, dir) = mk_session();
+    let provider = ScriptedProvider {
+        responses: std::sync::Mutex::new(vec![tool_use_response(
+            "RespondToPeer",
+            serde_json::json!({"verdict": "escalate"}),
+        )]),
+        seen_messages: Default::default(),
+        seen_tools: Default::default(),
+    };
+
+    let mut peers = PeerSet::default();
+    let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
+    peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
+
+    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (agent_tx, mut agent_rx) = mpsc::channel(16);
+    let task = tokio::spawn(run_agent(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        auto_io(ui_rx, agent_tx, peers),
+    ));
+
+    send_command(&ui_tx, "/yolo").await;
+    expect_notice(&mut agent_rx, "yolo mode on").await;
+    peer_ev
+        .send(ControllerEvent::PermissionRequest {
+            tool_use_id: "t1".into(),
+            tool_name: "Bash".into(),
+            summary: "push to main".into(),
+        })
+        .unwrap();
+
+    let (summary, _) = answer_escalation(&mut agent_rx, true).await;
+    assert!(summary.contains("peer child-1"), "{summary}");
+    match peer_ui.recv().await {
+        Some(UiEvent::PermissionResponse { allow, .. }) => assert!(allow),
+        other => panic!("expected the human's answer routed to the peer, got {other:?}"),
+    }
+
+    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    task.await.unwrap().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn yolo_mode_survives_resume() {
+    let (session, dir) = mk_session();
+    let id = session.id.clone();
+
+    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (agent_tx, mut agent_rx) = mpsc::channel(16);
+    let task = tokio::spawn(run_agent(
+        mk_cfg(),
+        FakeProvider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        auto_io(ui_rx, agent_tx, PeerSet::default()),
+    ));
+    send_command(&ui_tx, "/yolo").await;
+    expect_notice(&mut agent_rx, "yolo mode on").await;
+    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    task.await.unwrap().unwrap();
+
+    let store = SessionStore::open(&dir.join("nudge.db")).unwrap();
+    assert_eq!(store.mode(&id).unwrap(), SessionMode::Yolo);
+    let resumed = Session::open(&id, dir.clone(), store).unwrap();
+
+    let provider = ScriptedProvider {
+        responses: std::sync::Mutex::new(vec![
+            tool_use_response("GatedTool", serde_json::json!({})),
+            end_turn_response("done"),
+        ]),
+        seen_messages: Default::default(),
+        seen_tools: Default::default(),
+    };
+    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (agent_tx, mut agent_rx) = mpsc::channel(16);
+    let task = tokio::spawn(run_agent(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        resumed.session,
+        Vec::new(),
+        auto_io(ui_rx, agent_tx, PeerSet::default()),
+    ));
+    expect_notice(
+        &mut agent_rx,
+        "yolo mode is on (restored from the last run) — /yolo turns it off",
+    )
+    .await;
+    ui_tx
+        .send((None, UiEvent::UserMessage { text: "go".into() }))
+        .await
+        .unwrap();
+    loop {
+        match agent_rx.recv().await {
+            Some(AgentEvent::PermissionRequest { tool_name, .. }) => {
+                panic!("a resumed yolo session must not prompt for {tool_name}")
+            }
+            Some(AgentEvent::ToolResult { is_error, .. }) => assert!(!is_error),
+            Some(AgentEvent::TurnComplete) => break,
+            Some(_) => {}
+            None => panic!("loop ended early"),
+        }
+    }
 
     ui_tx.send((None, UiEvent::Quit)).await.unwrap();
     task.await.unwrap().unwrap();

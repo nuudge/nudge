@@ -21,6 +21,7 @@ pub async fn run(target: &str, cli: &Cli) -> Result<()> {
         session_id: "(connecting…)".into(),
         session_name: None,
         auto: false,
+        yolo: false,
         model: crate::config::default_model(),
         thinking_display: crate::config::resolve_thinking(cli.thinking.as_ref())?,
         pairing_qr: None,

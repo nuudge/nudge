@@ -9,6 +9,7 @@ use tracing::{info, warn};
 use crate::cli::Cli;
 use crate::coding;
 use crate::config::Config;
+use crate::core::session::SessionMode;
 use crate::core::store::SessionRow;
 use crate::core::{self, AgentConfig, Backend, ClientIdentity};
 use crate::llm;
@@ -86,7 +87,8 @@ pub async fn host(cli: Cli) -> Result<()> {
     let mut ui_cfg = tui::UiConfig {
         session_id: session.id.clone(),
         session_name: session.name.clone(),
-        auto: session.auto,
+        auto: session.mode == SessionMode::Auto,
+        yolo: session.mode == SessionMode::Yolo,
         model: config.model.clone(),
         thinking_display: thinking_display.clone(),
         pairing_qr: None,
@@ -170,7 +172,8 @@ pub async fn host(cli: Cli) -> Result<()> {
             git_branch: backend.git_branch(),
             session_id: session.id.clone(),
             session_name: session.name.clone(),
-            auto: session.auto,
+            auto: session.mode == SessionMode::Auto,
+            yolo: session.mode == SessionMode::Yolo,
         },
     );
     seed.insert(

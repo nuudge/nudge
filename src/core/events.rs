@@ -57,6 +57,7 @@ pub enum AgentEvent {
         session_id: String,
         session_name: Option<String>,
         auto: bool,
+        yolo: bool,
     },
     Capabilities {
         commands: Vec<CommandInfo>,
@@ -125,6 +126,8 @@ pub enum ControllerEvent {
         // Defaulted so a newer client still decodes frames from an older daemon.
         #[serde(default)]
         auto: bool,
+        #[serde(default)]
+        yolo: bool,
     },
     Capabilities {
         commands: Vec<CommandInfo>,
