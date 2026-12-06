@@ -42,31 +42,53 @@ different direction.
 
 <p align="center"><em>One session, two clients — your laptop and your phone see the same stream, and either can drive.</em></p>
 
-## Auto mode, with a supervisor
+## Session modes
+
+Pick a mode by where you'll be while your agent works:
+
+- **Normal** (the default): you're watching, and you approve each risky call before it runs.
+- **Auto** (`/auto`): you're stepping away. Execution goes to a supervised subagent and
+  nothing waits on you.
+- **Yolo** (`/yolo`): you're here and want speed. Your agent's own calls stop asking, and
+  larger work goes to a supervised subagent.
+
+A risky call is a shell command, a file write, an MCP action that isn't read-only, or
+spawning or dismissing a subagent. A subagent's risky calls go to the agent that spawned
+it, which can pass them up to you.
+
+| | normal | auto | yolo |
+|---|---|---|---|
+| your agent's own risky calls | ask you | refused (except spawning and dismissing subagents); it delegates | run without asking |
+| a subagent's risky calls | your agent decides; may pass them to you | your agent approves or denies; risky steps are skipped and listed for you | your agent decides; may pass them to you |
+| prompts you see | every risky call, plus ones passed up | none | only ones passed up |
+| use it when | you want to approve each step | you're away for a while | you're present and the prompts are friction |
+
+### Auto mode, with a supervisor
 
 Most agents' auto mode is a blanket yes: every tool call approved, judgment switched off.
-nudge's `/auto` keeps the judgment and moves it. Turn it on and walk away: your agent hands
-the work to a subagent and supervises it, deciding every tool call the subagent asks
-permission for with your intent, the whole conversation, the subagent's recent activity and
-your project's `AGENTS.md` in view.
+nudge's `/auto` keeps the judgment and moves it. Your agent hands the work to a subagent and
+decides each call it asks permission for, with your intent, the whole conversation, the
+subagent's recent activity and your project's `AGENTS.md` in view:
 
-- **Routine calls are approved**: edits, builds, tests and local git inside the working
-  directory.
-- **Wrong turns are denied with a correction**, which the subagent picks up as its next
+- **Routine calls are approved**: edits, builds, tests, local git in the working directory.
+- **Wrong turns are denied with a correction**, which becomes the subagent's next
   instruction.
-- **Risky steps are skipped, not stalled**: a push, a history rewrite, deleting what the
-  task didn't create, writes outside the repo, installs. The subagent carries on with the
-  rest, and the final report ends with a **Needs you** list.
+- **Risky steps are skipped, not stalled**: pushes, history rewrites, deletions, writes
+  outside the repo, installs. The final report lists them under **Needs you**.
 
-Nothing waits on you, so you never come back to an agent frozen on a permission prompt, and
-nothing irreversible happens without you. The agent still answers questions and quick
-look-ups itself, and it keeps one subagent for the whole session. An **AUTO** badge in the
-terminal and phone headers shows when it's on, and it survives `--resume`.
+You never come back to an agent frozen on a permission prompt, and your agent is told to set
+aside anything irreversible for you. Under the hood it's the same one connection again:
+supervision is your agent attached to its subagent, answering its permission prompts the way
+you would from your phone. → [The case study that started it](https://blog.nuudge.workers.dev/i-didnt-build-an-auto-mode/)
 
-Under the hood it's the same one connection again: supervision is the parent attached to its
-child, answering its permission prompts the way you would from your phone.
-→ [Auto mode](docs/subagents.md#auto-mode), and
-[the case study that started it](https://blog.nuudge.workers.dev/i-didnt-build-an-auto-mode/)
+### Yolo mode
+
+`/yolo` is the explicit no-gates choice: your agent's own shell commands, file edits and MCP
+actions run without asking. Its safety comes from delegation, which your agent is told to use
+rather than forced to: it plans with you, does small fixes itself, and hands larger work to a
+subagent whose risky calls it reviews, passing the scary ones up to you.
+
+→ [How the modes work](docs/subagents.md#session-modes)
 
 ## One connection, every direction
 
@@ -125,8 +147,8 @@ One protocol for everyone doesn't mean everyone can do everything. Every client 
 identity when it attaches, and its capabilities come from the pairing scope you handed out —
 full-access, watch-only, or agent-peer — never from what the client claims. A peer agent
 never sees your permission prompts, let alone answers them: every tool call is gated by its
-own session's human. For the same reason only you can switch on auto mode; a connected peer
-agent can't. The whole transport is end-to-end encrypted and the relay is
+own session's human. For the same reason only you can switch on auto or yolo mode; a
+connected peer agent can't. The whole transport is end-to-end encrypted and the relay is
 ciphertext-blind. And the file tools make the dangerous thing unrepresentable: no generic
 `Write` tool (only `Edit` and `CreateNew`), read-before-edit enforced, and `Bash` declares
 its *intent* next to the raw command you approve. → [Security](docs/security.md)

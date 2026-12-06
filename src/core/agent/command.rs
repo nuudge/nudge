@@ -10,6 +10,7 @@ pub(super) enum Command {
     // Human-only.
     ConnectPeer(String),
     Auto,
+    Yolo,
     ModelUsage,
     Unknown(String),
 }
@@ -45,14 +46,15 @@ pub(super) fn parse(line: &str) -> Command {
             Command::ConnectPeer(arg.to_string())
         }
         Some("/auto") => Command::Auto,
+        Some("/yolo") => Command::Yolo,
         _ => Command::Unknown(line.to_string()),
     }
 }
 
-// Auto mode pre-approves future Spawn prompts, so the broker only lets a client that
-// may answer permission prompts issue it.
+// Auto and yolo mode pre-approve future permission prompts, so the broker only lets a
+// client that may answer permission prompts issue them.
 pub(crate) fn pre_approves_permissions(line: &str) -> bool {
-    matches!(parse(line), Command::Auto)
+    matches!(parse(line), Command::Auto | Command::Yolo)
 }
 
 // A bare `/connect-peer` gets a picker sent only to the controller that typed it, so
@@ -88,6 +90,10 @@ pub fn command_catalog() -> Vec<CommandInfo> {
             name: "/auto".into(),
             usage: "/auto — toggle auto mode (delegate work to a supervised subagent)".into(),
         },
+        CommandInfo {
+            name: "/yolo".into(),
+            usage: "/yolo — toggle yolo mode (your agent's tool calls run without asking)".into(),
+        },
     ]
 }
 
@@ -113,12 +119,16 @@ mod tests {
     }
 
     #[test]
-    fn only_auto_pre_approves_permissions() {
+    fn only_auto_and_yolo_pre_approve_permissions() {
         assert!(matches!(parse("/auto"), Command::Auto));
+        assert!(matches!(parse("/yolo"), Command::Yolo));
         assert!(pre_approves_permissions(" /auto "));
+        assert!(pre_approves_permissions(" /yolo "));
         assert!(!pre_approves_permissions("/peers"));
         assert!(!pre_approves_permissions("/automate"));
+        assert!(!pre_approves_permissions("/yolomode"));
         assert!(command_catalog().iter().any(|c| c.name == "/auto"));
+        assert!(command_catalog().iter().any(|c| c.name == "/yolo"));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use crate::core::identity::ClientIdentity;
 use crate::core::peer::{
     PeerDialer, PeerFactory, PeerRegistration, PeerSet, Registered, SessionLister,
 };
-use crate::core::session::{LoggedMessage, Session};
+use crate::core::session::{LoggedMessage, Session, SessionMode};
 use crate::llm::{
     CODE_EXECUTION_NOTICE, ContentBlock, Message, Provider, Request, WEB_FETCH_TOOL,
     WEB_SEARCH_TOOL, merge_text_runs, ran_code_execution, web_fetch_result, web_fetch_url,
@@ -77,18 +77,27 @@ async fn run_loop<P: Provider, B: Backend>(
         cfg.model.clone(),
         backend.git_branch(),
         session.name.clone(),
-        session.auto,
+        session.mode,
     );
 
     // A coalesce over-read stashes one input here; the next turn consumes it first.
     let mut pending_input: Option<LoopInput> = None;
     let mut last_context_cleared: Option<String> = None;
-    let mut auto = session.auto;
-    if auto {
+    let mut mode = session.mode;
+    let restored = match mode {
+        SessionMode::Normal => None,
+        SessionMode::Auto => {
+            Some("auto mode is on (restored from the last run) — /auto turns it off")
+        }
+        SessionMode::Yolo => {
+            Some("yolo mode is on (restored from the last run) — /yolo turns it off")
+        }
+    };
+    if let Some(text) = restored {
         let _ = agent_tx
             .send(AgentEvent::Notice {
                 log: true,
-                text: "auto mode is on (restored from the last run) — /auto turns it off".into(),
+                text: text.into(),
             })
             .await;
     }
@@ -123,7 +132,7 @@ async fn run_loop<P: Provider, B: Backend>(
                                 &mut peers,
                                 &agent_tx,
                                 &peer_factory,
-                                auto,
+                                mode,
                                 checkin,
                             )
                             .await?;
@@ -154,7 +163,7 @@ async fn run_loop<P: Provider, B: Backend>(
                         &peer_dialer,
                         &session_lister,
                         &peer_factory,
-                        &mut auto,
+                        &mut mode,
                     )
                     .await;
                 }
@@ -225,14 +234,16 @@ async fn run_loop<P: Provider, B: Backend>(
                     .await;
             }
             let (mut tools, tool_cache_boundary) = backend.tool_schemas();
-            tools.extend(peer_tools::schemas(&peers, &peer_factory, auto));
+            tools.extend(peer_tools::schemas(
+                &peers,
+                &peer_factory,
+                mode == SessionMode::Auto,
+            ));
             let mut system = backend.system_blocks();
             if let Some(text) = peer_tools::roster_system_text(&peers) {
                 system.push(crate::llm::SystemBlock { text, cache: false });
             }
-            if auto {
-                system.push(peer_tools::auto_mode_system_block());
-            }
+            system.extend(peer_tools::mode_system_block(mode));
             let req = Request {
                 model: &cfg.model,
                 max_tokens: cfg.max_tokens,
@@ -397,7 +408,7 @@ async fn run_loop<P: Provider, B: Backend>(
                     session.id.clone(),
                     session.cwd_display(),
                     session.name.clone(),
-                    session.auto,
+                    session.mode,
                     &mut last_session_ctx,
                 )
                 .await;
@@ -425,7 +436,7 @@ async fn run_loop<P: Provider, B: Backend>(
                 &mut peers,
                 &peer_factory,
                 &self_handle,
-                auto,
+                mode,
             )
             .await;
             if peers.roster() != roster_before {
@@ -446,7 +457,7 @@ async fn run_loop<P: Provider, B: Backend>(
                     session.id.clone(),
                     session.cwd_display(),
                     session.name.clone(),
-                    session.auto,
+                    session.mode,
                     &mut last_session_ctx,
                 )
                 .await;
@@ -479,7 +490,7 @@ async fn run_loop<P: Provider, B: Backend>(
                                 &peer_dialer,
                                 &session_lister,
                                 &peer_factory,
-                                &mut auto,
+                                &mut mode,
                             )
                             .await;
                         }
@@ -545,7 +556,7 @@ async fn run_loop<P: Provider, B: Backend>(
                     session.id.clone(),
                     session.cwd_display(),
                     session.name.clone(),
-                    session.auto,
+                    session.mode,
                     &mut last_session_ctx,
                 )
                 .await;
@@ -622,39 +633,43 @@ async fn dispatch_command<P: Provider, B: Backend>(
     messages: &[Message],
     peers: &PeerSet,
     agent_tx: &tokio::sync::mpsc::Sender<AgentEvent>,
-    last_session_ctx: &mut (String, Option<String>, Option<String>, bool),
+    last_session_ctx: &mut (String, Option<String>, Option<String>, SessionMode),
     self_handle: &BrokerHandle,
     peer_dialer: &Option<PeerDialer>,
     session_lister: &Option<SessionLister>,
     peer_factory: &Option<PeerFactory>,
-    auto: &mut bool,
+    mode: &mut SessionMode,
 ) {
     match command::parse(line) {
-        // Auto mode delegates through Spawn, so a session that cannot spawn can't use it.
-        Command::Auto => {
+        // Both modes rely on delegating through Spawn, so a session that cannot spawn
+        // can't use either.
+        cmd @ (Command::Auto | Command::Yolo) => {
+            let (target, name) = match cmd {
+                Command::Auto => (SessionMode::Auto, "auto"),
+                _ => (SessionMode::Yolo, "yolo"),
+            };
             let text = if peer_factory.is_none() {
-                "auto mode is not available in this session (it cannot spawn subagents)"
+                format!("{name} mode is not available in this session (it cannot spawn subagents)")
             } else {
-                *auto = !*auto;
-                if let Err(e) = session.set_auto(*auto) {
+                *mode = if *mode == target {
+                    SessionMode::Normal
+                } else {
+                    target
+                };
+                if let Err(e) = session.set_mode(*mode) {
                     let _ = agent_tx
                         .send(AgentEvent::Error {
-                            message: format!("couldn't save auto mode for resume: {e:#}"),
+                            message: format!("couldn't save {name} mode for resume: {e:#}"),
                         })
                         .await;
                 }
-                if *auto {
-                    "auto mode on — work is delegated to a supervised subagent and nothing waits on you; skipped steps are listed in the report"
-                } else {
-                    "auto mode off"
+                match *mode {
+                    SessionMode::Auto => "auto mode on — work is delegated to a supervised subagent and nothing waits on you; skipped steps are listed in the report".into(),
+                    SessionMode::Yolo => "yolo mode on — your agent's tool calls run without asking; it's encouraged to delegate execution to a supervised subagent".into(),
+                    SessionMode::Normal => format!("{name} mode off"),
                 }
             };
-            let _ = agent_tx
-                .send(AgentEvent::Notice {
-                    log: true,
-                    text: text.into(),
-                })
-                .await;
+            let _ = agent_tx.send(AgentEvent::Notice { log: true, text }).await;
             emit_session_info_if_changed(
                 agent_tx,
                 &cfg.model,
@@ -662,7 +677,7 @@ async fn dispatch_command<P: Provider, B: Backend>(
                 session.id.clone(),
                 session.cwd_display(),
                 session.name.clone(),
-                *auto,
+                *mode,
                 last_session_ctx,
             )
             .await;
@@ -676,7 +691,7 @@ async fn dispatch_command<P: Provider, B: Backend>(
                 session.id.clone(),
                 session.cwd_display(),
                 session.name.clone(),
-                session.auto,
+                session.mode,
                 last_session_ctx,
             )
             .await;

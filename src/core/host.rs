@@ -324,6 +324,7 @@ fn translate(ev: AgentEvent, pending: &mut HashMap<String, PendingPrompt>) -> Co
             session_id,
             session_name,
             auto,
+            yolo,
         } => ControllerEvent::SessionInfo {
             model,
             cwd,
@@ -331,6 +332,7 @@ fn translate(ev: AgentEvent, pending: &mut HashMap<String, PendingPrompt>) -> Co
             session_id,
             session_name,
             auto,
+            yolo,
         },
         AgentEvent::Capabilities {
             commands,
@@ -422,7 +424,7 @@ fn project(profile: &ClientProfile, ev: &ControllerEvent) -> Option<ControllerEv
     }
 }
 
-// A pre-approving command (/auto) also needs the right to answer permissions.
+// A pre-approving command (/auto, /yolo) also needs the right to answer permissions.
 fn verb_allowed(profile: &ClientProfile, ev: &UiEvent) -> bool {
     match ev {
         UiEvent::Quit => profile.may_quit,
@@ -1294,6 +1296,49 @@ mod tests {
         match loop_ui_rx.recv().await {
             Some((_, UiEvent::Command { line })) => assert_eq!(line, "/auto"),
             other => panic!("loop expected human /auto, got {other:?}"),
+        }
+
+        ctl_tx.send(HostCommand::Quit).unwrap();
+        broker_task.await.unwrap();
+    }
+
+    // /yolo ungates the session's own calls: neither a `/connect-peer` agent nor a
+    // supervising parent may switch it on.
+    #[tokio::test]
+    async fn yolo_is_refused_from_peers_and_supervisors() {
+        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
+        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
+        let broker_task = tokio::spawn(broker(
+            loop_ui_tx,
+            loop_agent_rx,
+            ctl_rx,
+            Vec::new(),
+            Arc::new(AtomicBool::new(false)),
+        ));
+
+        for profile in [ClientProfile::agent(), ClientProfile::supervisor()] {
+            let (mut client, ui) = try_attach_with(&ctl_tx, profile).await;
+            ui.send(UiEvent::Command {
+                line: "/yolo".into(),
+            })
+            .await
+            .unwrap();
+            match client.recv().await {
+                Some(ControllerEvent::Notice { text }) => assert!(text.contains("not permitted")),
+                other => panic!("expected a refusal Notice, got {other:?}"),
+            }
+        }
+
+        let (_human, h_ui) = try_attach(&ctl_tx).await;
+        h_ui.send(UiEvent::Command {
+            line: "/yolo".into(),
+        })
+        .await
+        .unwrap();
+        match loop_ui_rx.recv().await {
+            Some((_, UiEvent::Command { line })) => assert_eq!(line, "/yolo"),
+            other => panic!("loop expected human /yolo, got {other:?}"),
         }
 
         ctl_tx.send(HostCommand::Quit).unwrap();

@@ -210,6 +210,20 @@ private fun ContextBar(
                     }
                     Spacer(modifier = Modifier.width(6.dp))
                 }
+                if (info.yolo) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.error,
+                        shape = RoundedCornerShape(4.dp),
+                    ) {
+                        Text(
+                            text = "YOLO",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onError,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                }
                 ModelPicker(
                     current = info.model,
                     models = capabilities?.models.orEmpty(),

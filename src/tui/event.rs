@@ -130,6 +130,7 @@ impl App {
                 session_id,
                 session_name,
                 auto,
+                yolo,
             } => {
                 self.model = model;
                 self.cwd_display = cwd;
@@ -137,6 +138,7 @@ impl App {
                 self.session_id = session_id;
                 self.session_name = session_name;
                 self.auto = auto;
+                self.yolo = yolo;
             }
             ControllerEvent::SessionPicker { sessions } => {
                 self.session_picker = Some((sessions, 0));

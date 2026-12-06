@@ -196,7 +196,14 @@ class FramesTest {
         )
         assertEquals(ControllerEvent.SessionInfo("m", "/tmp", null, "id", null, false), bare)
 
-        // An older daemon omits session_name and auto.
+        // The bytes the Rust side pins in session_info_wire_bytes.
+        val yolo = WireJson.decodeFromString(
+            ControllerEvent.serializer(),
+            """{"SessionInfo":{"model":"m","cwd":"/tmp","git_branch":null,"session_id":"id","session_name":null,"auto":false,"yolo":true}}""",
+        )
+        assertEquals(ControllerEvent.SessionInfo("m", "/tmp", null, "id", null, auto = false, yolo = true), yolo)
+
+        // An older daemon omits session_name, auto and yolo.
         val legacy = WireJson.decodeFromString(
             ControllerEvent.serializer(),
             """{"SessionInfo":{"model":"m","cwd":"/tmp","git_branch":null,"session_id":"id"}}""",

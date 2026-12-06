@@ -4,6 +4,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::core::events::AgentEvent;
 use crate::core::host::BrokerHandle;
 use crate::core::peer::{PeerFactory, PeerSet};
+use crate::core::session::SessionMode;
 use crate::llm::{ContentBlock, Message};
 
 use super::{Backend, peer_tools};
@@ -19,7 +20,7 @@ pub(super) async fn dispatch_tools<B: Backend>(
     peers: &mut PeerSet,
     factory: &Option<PeerFactory>,
     self_handle: &BrokerHandle,
-    auto: bool,
+    mode: SessionMode,
 ) -> (Vec<ContentBlock>, bool) {
     let mut tool_results: Vec<ContentBlock> = Vec::new();
     let mut denied = false;
@@ -83,14 +84,14 @@ pub(super) async fn dispatch_tools<B: Backend>(
         }
 
         let needs_permission = if is_peer_tool {
-            peer_tools::requires_permission(name, auto)
+            peer_tools::requires_permission(name, mode)
         } else {
             backend.requires_permission(name)
         };
-        let (content, is_error) = if auto && needs_permission {
+        let (content, is_error) = if mode == SessionMode::Auto && needs_permission {
             (peer_tools::auto_mode_refusal(name), true)
         } else {
-            let allowed = if needs_permission {
+            let allowed = if needs_permission && mode != SessionMode::Yolo {
                 let summary = if is_peer_tool {
                     peer_tools::permission_summary(name, input)
                 } else {

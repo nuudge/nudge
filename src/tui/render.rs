@@ -386,6 +386,15 @@ impl App {
                     .add_modifier(Modifier::BOLD),
             ));
         }
+        if self.yolo {
+            title_spans.push(Span::styled(
+                " YOLO ",
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Red)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
         title_spans.push(Span::raw(format!(
             " nudge · {} · {} · {git_tag} · {} · {}",
             session_label, self.cwd_display, self.model, self.platform

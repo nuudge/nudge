@@ -7,7 +7,7 @@ use super::supervision::CheckIn;
 use super::types::{AgentConfig, Backend};
 use crate::core::events::{AgentEvent, UiEvent};
 use crate::core::peer::{PeerFactory, PeerSet};
-use crate::core::session::Session;
+use crate::core::session::{Session, SessionMode};
 use crate::llm::{ContentBlock, Message, Provider, Request};
 
 // A verdict-less reply is the model not following the instruction, which a fresh
@@ -37,9 +37,10 @@ pub(super) async fn run_steering_turn<P: Provider, B: Backend>(
     peers: &mut PeerSet,
     agent_tx: &mpsc::Sender<AgentEvent>,
     factory: &Option<PeerFactory>,
-    auto: bool,
+    mode: SessionMode,
     checkin: CheckIn,
 ) -> Result<()> {
+    let auto = mode == SessionMode::Auto;
     let name = peers.display_name(checkin.pid);
     let digest = peers.drain_activity(checkin.pid);
 
@@ -69,9 +70,7 @@ pub(super) async fn run_steering_turn<P: Provider, B: Backend>(
     let (mut tools, tool_cache_boundary) = backend.tool_schemas();
     tools.extend(peer_tools::schemas(peers, factory, auto));
     let mut system = backend.system_blocks();
-    if auto {
-        system.push(peer_tools::auto_mode_system_block());
-    }
+    system.extend(peer_tools::mode_system_block(mode));
     let req = Request {
         model: &cfg.model,
         max_tokens: cfg.max_tokens,

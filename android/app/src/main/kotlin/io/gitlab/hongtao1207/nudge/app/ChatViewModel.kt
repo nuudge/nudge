@@ -45,6 +45,7 @@ data class SessionContext(
     val sessionId: String,
     val sessionName: String?,
     val auto: Boolean,
+    val yolo: Boolean,
 )
 
 data class ChatUiState(
@@ -276,6 +277,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                             event.sessionId,
                             event.sessionName,
                             event.auto,
+                            event.yolo,
                         ),
                     )
                 }
