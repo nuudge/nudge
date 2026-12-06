@@ -132,7 +132,7 @@ async fn run_loop<P: Provider, B: Backend>(
                                 &mut peers,
                                 &agent_tx,
                                 &peer_factory,
-                                mode == SessionMode::Auto,
+                                mode,
                                 checkin,
                             )
                             .await?;
@@ -243,11 +243,7 @@ async fn run_loop<P: Provider, B: Backend>(
             if let Some(text) = peer_tools::roster_system_text(&peers) {
                 system.push(crate::llm::SystemBlock { text, cache: false });
             }
-            match mode {
-                SessionMode::Normal => {}
-                SessionMode::Auto => system.push(peer_tools::auto_mode_system_block()),
-                SessionMode::Yolo => system.push(peer_tools::yolo_mode_system_block()),
-            }
+            system.extend(peer_tools::mode_system_block(mode));
             let req = Request {
                 model: &cfg.model,
                 max_tokens: cfg.max_tokens,

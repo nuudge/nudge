@@ -3296,15 +3296,15 @@ async fn yolo_mode_runs_gated_calls_and_spawn_without_asking() {
 }
 
 #[tokio::test]
-async fn yolo_mode_check_in_can_still_escalate() {
+async fn yolo_mode_check_in_carries_the_yolo_block_and_can_escalate() {
     let (session, dir) = mk_session();
-    let provider = ScriptedProvider {
+    let seen_system = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = SystemLogProvider {
         responses: std::sync::Mutex::new(vec![tool_use_response(
             "RespondToPeer",
             serde_json::json!({"verdict": "escalate"}),
         )]),
-        seen_messages: Default::default(),
-        seen_tools: Default::default(),
+        seen_system: seen_system.clone(),
     };
 
     let mut peers = PeerSet::default();
@@ -3338,6 +3338,13 @@ async fn yolo_mode_check_in_can_still_escalate() {
         Some(UiEvent::PermissionResponse { allow, .. }) => assert!(allow),
         other => panic!("expected the human's answer routed to the peer, got {other:?}"),
     }
+    let requests = seen_system.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "only the check-in turn");
+    assert!(
+        requests[0].iter().any(|t| t.contains("Yolo mode is on")),
+        "the check-in turn carries the yolo block: {:?}",
+        requests[0]
+    );
 
     ui_tx.send((None, UiEvent::Quit)).await.unwrap();
     task.await.unwrap().unwrap();

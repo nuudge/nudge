@@ -56,13 +56,18 @@ pub(super) fn auto_mode_refusal(name: &str) -> String {
     )
 }
 
-// Trailing and uncached like the roster block, so toggling auto mode never busts the
+// Trailing and uncached like the roster block, so toggling a mode never busts the
 // cached stable prefix.
-pub(super) fn auto_mode_system_block() -> SystemBlock {
-    SystemBlock {
-        text: AUTO_MODE_TEXT.into(),
+pub(super) fn mode_system_block(mode: SessionMode) -> Option<SystemBlock> {
+    let text = match mode {
+        SessionMode::Normal => return None,
+        SessionMode::Auto => AUTO_MODE_TEXT,
+        SessionMode::Yolo => YOLO_MODE_TEXT,
+    };
+    Some(SystemBlock {
+        text: text.into(),
         cache: false,
-    }
+    })
 }
 
 const AUTO_MODE_TEXT: &str = "## Auto mode is on
@@ -84,14 +89,6 @@ Deciding check-ins with RespondToPeer (approve or deny — there is no escalate 
 - approve: calls that serve the assigned task and stay within the working directory — edits, builds, tests, read-only commands, local git operations such as add, commit, and diff.
 - deny, with a message saying what to do instead: off-task work, retrying an approach that already failed, anything against the project instructions.
 - deny, with a message to skip the step, continue with the rest, and list it under \"Needs you\" in its report: deleting anything the task did not create, git push or history rewrites (reset --hard, rebase, force), writes outside the working directory, installing or upgrading packages, network access to hosts the task doesn't call for, and anything irreversible or that you are unsure about.";
-
-// Trailing and uncached like the auto block.
-pub(super) fn yolo_mode_system_block() -> SystemBlock {
-    SystemBlock {
-        text: YOLO_MODE_TEXT.into(),
-        cache: false,
-    }
-}
 
 const YOLO_MODE_TEXT: &str = "## Yolo mode is on
 
