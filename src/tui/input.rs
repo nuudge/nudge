@@ -547,6 +547,7 @@ mod tests {
             session_id: "s".into(),
             session_name: None,
             auto: false,
+            yolo: false,
             model: "m".into(),
             thinking_display: "".into(),
             pairing_qr: None,
@@ -786,7 +787,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    fn header_after_session_info(auto: bool) -> String {
+    fn header_after_session_info(auto: bool, yolo: bool) -> String {
         let mut app = test_app();
         app.handle_agent_event(crate::core::ControllerEvent::SessionInfo {
             model: "m".into(),
@@ -795,6 +796,7 @@ mod tests {
             session_id: "s".into(),
             session_name: None,
             auto,
+            yolo,
         });
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 10)).unwrap();
@@ -805,11 +807,20 @@ mod tests {
 
     #[test]
     fn header_shows_auto_badge_only_while_auto_is_on() {
-        let on = header_after_session_info(true);
+        let on = header_after_session_info(true, false);
         assert!(on.contains(" owner  AUTO  nudge · s"), "{on}");
-        let off = header_after_session_info(false);
+        let off = header_after_session_info(false, false);
         assert!(!off.contains("AUTO"), "{off}");
         assert!(off.contains(" owner  nudge · s"), "{off}");
+    }
+
+    #[test]
+    fn header_shows_yolo_badge_only_while_yolo_is_on() {
+        let on = header_after_session_info(false, true);
+        assert!(on.contains(" owner  YOLO  nudge · s"), "{on}");
+        assert!(!on.contains("AUTO"), "{on}");
+        let off = header_after_session_info(false, false);
+        assert!(!off.contains("YOLO"), "{off}");
     }
 
     #[tokio::test]

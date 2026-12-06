@@ -101,16 +101,27 @@ request — you get the autonomous experience you wanted — while a call that *
 (the child suddenly wanting to `rm` something, or hit a different host) still escalates to
 you. The child messages you when the condition is met.
 
+## Session modes
+
+To choose between normal, auto and yolo, see [Session modes](../README.md#session-modes) in
+the README. This section covers how they work.
+
+`/auto` and `/yolo` each switch their mode on, or back to normal when it's already on, so
+the two are never on together. The mode survives `--resume`, which restores it and says
+so, and shows as an **AUTO** or red **YOLO** badge in the terminal and phone headers. Only a
+full-access client (your terminal, or a phone paired with full access) can change it; a
+supervising parent, a watch-only client and a peer agent connected with `/connect-peer`
+can't. Both modes need a session that can spawn subagents, and subagents can't spawn, so a
+subagent is always in normal mode: its risky calls check in with its parent, and it
+follows the project's `AGENTS.md` just as the main agent does.
+
 ### Auto mode
 
-Auto mode is for stepping away for hours and coming back to finished work — not to an agent
-stalled on a permission prompt. Other agents ship a global "auto-accept" or "YOLO" mode
-that approves every tool call. nudge's `/auto` keeps judgment switched on instead, by making
-delegation the default. The agent still answers conversation and questions itself (it can
-read and search the code), but anything that changes files or runs commands goes to a
-subagent it supervises. It keeps that one subagent for the whole session, sending each new
-task to it, and dismisses it only when you ask. The supervisor knows your intent, the
-conversation, the child's activity and `AGENTS.md`, and it decides every check-in itself:
+The agent still answers conversation and questions itself (it can read and search the
+code), but anything that changes files or runs commands goes to a subagent it supervises.
+It keeps that one subagent for the whole session and dismisses it only when you ask. The
+supervisor knows your intent, the conversation, the child's activity and `AGENTS.md`, and
+it decides every check-in itself:
 
 - **approve** — calls that serve the task within the working directory: edits, builds,
   tests, local git operations;
@@ -120,17 +131,19 @@ conversation, the child's activity and `AGENTS.md`, and it decides every check-i
   task doesn't call for. The child carries on with the rest, and the final report ends with
   a **Needs you** list of everything skipped.
 
-Nothing waits on you while auto mode is on. There is no escalation to your prompt; a
-check-in the supervisor fails to decide is skipped and reported the same way; spawning and
-dismissing subagents need no approval; and the main agent's own shell and file-writing
-tools are refused with a reminder to delegate. The guarantee is that nothing irreversible
-happens without you — you read about it in the report and do it yourself.
+There is no escalation to your prompt: a check-in the supervisor fails to decide is skipped
+and reported the same way, and spawning and dismissing need no approval. Every risky call
+of the main agent's own (shell, file writes, MCP actions that aren't read-only, loading an
+MCP server) comes back refused with a reminder to delegate. Steps the supervisor sets aside
+are listed in the report for you to do yourself.
 
-`/auto` toggles; it stays on until you turn it off — including across `--resume`, which
-restores it and says so — and with it off everything behaves as described above. Only a
-client that may answer permission prompts can turn it on — a peer agent connected with
-`/connect-peer` cannot. Subagents follow the project's `AGENTS.md` just as the main agent
-does.
+### Yolo mode
+
+Your agent's own risky calls run without a prompt, including spawning and dismissing
+subagents. The agent is told to do research, code survey, planning and small fixes itself,
+and to hand multi-file or long-running work to a subagent whose check-ins and result it
+reviews, escalating destructive or off-task calls to you. It's also told to ask you in the conversation before
+anything destructive or hard to reverse; that is an instruction, not a gate.
 
 ## The design: an agent is just another client
 

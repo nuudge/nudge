@@ -3,6 +3,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
 use crate::core::identity::{ClientIdentity, ClientKind};
+use crate::core::session::SessionMode;
 
 // Bump only for changes an older binary can't safely ignore: `open` refuses a newer
 // version. Defaulted columns don't count — every query names its columns, so they're
@@ -290,26 +291,32 @@ impl SessionStore {
         Ok(())
     }
 
-    pub fn auto(&self, id: &str) -> Result<bool> {
-        self.conn
+    pub fn mode(&self, id: &str) -> Result<SessionMode> {
+        let (auto, yolo): (bool, bool) = self
+            .conn
             .query_row(
-                "SELECT auto FROM sessions WHERE id = ?1",
+                "SELECT auto, yolo FROM sessions WHERE id = ?1",
                 params![id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .with_context(|| format!("reading auto mode of session {id}"))
+            .with_context(|| format!("reading mode of session {id}"))?;
+        Ok(match (auto, yolo) {
+            (true, _) => SessionMode::Auto,
+            (false, true) => SessionMode::Yolo,
+            (false, false) => SessionMode::Normal,
+        })
     }
 
-    pub fn set_auto(&self, id: &str, on: bool) -> Result<()> {
+    pub fn set_mode(&self, id: &str, mode: SessionMode) -> Result<()> {
         let n = self
             .conn
             .execute(
-                "UPDATE sessions SET auto = ?2 WHERE id = ?1",
-                params![id, on],
+                "UPDATE sessions SET auto = ?2, yolo = ?3 WHERE id = ?1",
+                params![id, mode == SessionMode::Auto, mode == SessionMode::Yolo],
             )
-            .with_context(|| format!("saving auto mode of session {id}"))?;
+            .with_context(|| format!("saving mode of session {id}"))?;
         if n == 0 {
-            bail!("cannot save auto mode: no session {id} in the store");
+            bail!("cannot save mode: no session {id} in the store");
         }
         Ok(())
     }
@@ -693,7 +700,10 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
 
 // SCHEMA carries these too, for fresh databases.
 fn add_missing_columns(conn: &Connection) -> Result<()> {
-    const ADDED: &[(&str, &str)] = &[("auto", "INTEGER NOT NULL DEFAULT 0")];
+    const ADDED: &[(&str, &str)] = &[
+        ("auto", "INTEGER NOT NULL DEFAULT 0"),
+        ("yolo", "INTEGER NOT NULL DEFAULT 0"),
+    ];
     let mut stmt = conn
         .prepare("SELECT name FROM pragma_table_info('sessions')")
         .context("reading sessions columns")?;
@@ -727,7 +737,8 @@ CREATE TABLE sessions (
     state         TEXT NOT NULL DEFAULT 'running',
     spawned_by    TEXT REFERENCES sessions(id),
     spawn_task    TEXT,
-    auto          INTEGER NOT NULL DEFAULT 0
+    auto          INTEGER NOT NULL DEFAULT 0,
+    yolo          INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX sessions_cwd ON sessions(cwd, last_activity DESC);
 CREATE INDEX sessions_name ON sessions(name) WHERE name IS NOT NULL;
@@ -795,27 +806,29 @@ mod tests {
     }
 
     #[test]
-    fn auto_defaults_off_and_round_trips() {
+    fn mode_defaults_normal_and_round_trips() {
         let s = store();
         s.insert_session("a", "/proj", None, None).unwrap();
-        assert!(!s.auto("a").unwrap());
-        s.set_auto("a", true).unwrap();
-        assert!(s.auto("a").unwrap());
-        assert!(s.set_auto("missing", true).is_err());
+        assert_eq!(s.mode("a").unwrap(), SessionMode::Normal);
+        for mode in [SessionMode::Auto, SessionMode::Yolo, SessionMode::Normal] {
+            s.set_mode("a", mode).unwrap();
+            assert_eq!(s.mode("a").unwrap(), mode);
+        }
+        assert!(s.set_mode("missing", SessionMode::Yolo).is_err());
     }
 
     // Older binaries must still open it, so the schema version stays put.
     #[test]
-    fn open_adds_the_auto_column_to_an_older_database() {
+    fn open_adds_the_mode_columns_to_an_older_database() {
         let path = temp_db();
         {
             let conn = Connection::open(&path).unwrap();
-            let without_auto = SCHEMA.replace(
-                "spawn_task    TEXT,\n    auto          INTEGER NOT NULL DEFAULT 0",
+            let without_modes = SCHEMA.replace(
+                "spawn_task    TEXT,\n    auto          INTEGER NOT NULL DEFAULT 0,\n    yolo          INTEGER NOT NULL DEFAULT 0",
                 "spawn_task    TEXT",
             );
-            assert_ne!(without_auto, SCHEMA, "the replace must strip the column");
-            conn.execute_batch(&without_auto).unwrap();
+            assert_ne!(without_modes, SCHEMA, "the replace must strip the columns");
+            conn.execute_batch(&without_modes).unwrap();
             conn.execute(
                 "INSERT INTO meta (key, value) VALUES ('schema_version', '1')",
                 [],
@@ -828,9 +841,9 @@ mod tests {
             .unwrap();
         }
         let s = SessionStore::open(&path).unwrap();
-        assert!(!s.auto("old").unwrap());
-        s.set_auto("old", true).unwrap();
-        assert!(s.auto("old").unwrap());
+        assert_eq!(s.mode("old").unwrap(), SessionMode::Normal);
+        s.set_mode("old", SessionMode::Yolo).unwrap();
+        assert_eq!(s.mode("old").unwrap(), SessionMode::Yolo);
         let version: String = s
             .conn
             .query_row(
@@ -841,7 +854,35 @@ mod tests {
             .unwrap();
         assert_eq!(version, "1");
         drop(s);
-        SessionStore::open(&path).expect("reopening after the column exists is a no-op");
+        SessionStore::open(&path).expect("reopening after the columns exist is a no-op");
+        std::fs::remove_file(&path).ok();
+    }
+
+    // A database that only gained `auto` gets `yolo` added on open.
+    #[test]
+    fn open_adds_the_yolo_column_to_a_database_with_only_auto() {
+        let path = temp_db();
+        {
+            let conn = Connection::open(&path).unwrap();
+            let without_yolo = SCHEMA.replace(
+                "auto          INTEGER NOT NULL DEFAULT 0,\n    yolo          INTEGER NOT NULL DEFAULT 0",
+                "auto          INTEGER NOT NULL DEFAULT 0",
+            );
+            assert_ne!(without_yolo, SCHEMA, "the replace must strip the column");
+            conn.execute_batch(&without_yolo).unwrap();
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', '1')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, cwd, created, last_activity, auto) VALUES ('old', '/p', 't', 't', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let s = SessionStore::open(&path).unwrap();
+        assert_eq!(s.mode("old").unwrap(), SessionMode::Auto);
         std::fs::remove_file(&path).ok();
     }
 

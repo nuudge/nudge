@@ -79,6 +79,7 @@ sealed class ControllerEvent {
         // Defaulted so an older daemon without these fields still decodes.
         @SerialName("session_name") val sessionName: String? = null,
         val auto: Boolean = false,
+        val yolo: Boolean = false,
     ) : ControllerEvent()
 
     // `peers` is defaulted so an older daemon without it still decodes.
