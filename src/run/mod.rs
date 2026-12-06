@@ -99,6 +99,7 @@ pub async fn host(cli: Cli) -> Result<()> {
         user_name: who.name.clone(),
         models: owned_models(MODELS),
         input_mode,
+        splash: cli.resume.is_none(),
     };
     let cfg = AgentConfig {
         model: config.model.clone(),
