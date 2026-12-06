@@ -199,37 +199,35 @@ impl App {
                 })
                 .collect()
         };
+        let indent = || Span::raw(" ".repeat(INDENT));
         let below = |out: &mut Vec<Line<'static>>| {
-            out.extend(fit(width).into_iter().map(|s| centered(vec![s], width)));
+            let items = fit(width.saturating_sub(INDENT));
+            out.extend(items.into_iter().map(|s| Line::from(vec![indent(), s])));
         };
 
         let logo_width = LOGO[0].chars().count();
         let mut out = Vec::new();
-        let mut logo_pad = 0;
-        if width < logo_width {
-            out.push(centered(vec![Span::styled("nudge", accent)], width));
+        if width < INDENT + logo_width {
+            out.push(Line::from(vec![indent(), Span::styled("nudge", accent)]));
             below(&mut out);
         } else {
             let logo = LOGO.iter().map(|row| {
+                let mut spans = vec![indent()];
                 if *TRUECOLOR {
-                    row.chars()
-                        .enumerate()
-                        .map(|(i, c)| {
-                            let t = i as f32 / (logo_width - 1) as f32;
-                            Span::styled(c.to_string(), Style::default().fg(gradient(t)))
-                        })
-                        .collect()
+                    spans.extend(row.chars().enumerate().map(|(i, c)| {
+                        let t = i as f32 / (logo_width - 1) as f32;
+                        Span::styled(c.to_string(), Style::default().fg(gradient(t)))
+                    }));
                 } else {
-                    vec![Span::styled(*row, Style::default().fg(Color::Cyan))]
+                    spans.push(Span::styled(*row, Style::default().fg(Color::Cyan)));
                 }
+                spans
             });
-            if width >= logo_width + INFO_GAP + 12 {
+            let side_room = width - INDENT - logo_width;
+            if side_room >= INFO_GAP + 12 {
                 let longest = info.iter().map(|(s, ..)| s.chars().count()).max();
-                let col = longest.unwrap_or(0).min(width - logo_width - INFO_GAP);
-                let items = fit(col);
-                logo_pad = (width - logo_width - INFO_GAP - col) / 2;
+                let items = fit(longest.unwrap_or(0).min(side_room - INFO_GAP));
                 for (i, mut spans) in logo.enumerate() {
-                    spans.insert(0, Span::raw(" ".repeat(logo_pad)));
                     if let Some(item) = i.checked_sub(1).and_then(|i| items.get(i)) {
                         spans.push(Span::raw(" ".repeat(INFO_GAP)));
                         spans.push(item.clone());
@@ -237,8 +235,7 @@ impl App {
                     out.push(Line::from(spans));
                 }
             } else {
-                logo_pad = (width - logo_width) / 2;
-                out.extend(logo.map(|spans| centered(spans, width)));
+                out.extend(logo.map(Line::from));
                 below(&mut out);
             }
         }
@@ -254,11 +251,10 @@ impl App {
             .map(|(key, what)| format!("{key:<key_width$}{what}"))
             .collect();
         let tips_width = tips.iter().map(|t| t.chars().count()).max().unwrap_or(0);
-        if width >= tips_width {
+        if INDENT + tips_width <= width {
             out.push(Line::from(""));
-            let indent = " ".repeat(logo_pad.min(width - tips_width));
             for tip in tips {
-                out.push(Line::from(Span::styled(format!("{indent}{tip}"), muted)));
+                out.push(Line::from(vec![indent(), Span::styled(tip, muted)]));
             }
         }
         out.push(Line::from(""));
@@ -690,6 +686,7 @@ const LOGO: [&str; 5] = [
     "                        ▄▄▄▄█▀        ",
 ];
 
+const INDENT: usize = 2;
 const INFO_GAP: usize = 3;
 
 const TIPS: [(&str, &str); 5] = [
@@ -731,12 +728,6 @@ fn truncate_chars_left(s: &str, max: usize) -> String {
     }
 }
 
-fn centered(mut spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
-    let used: usize = spans.iter().map(Span::width).sum();
-    spans.insert(0, Span::raw(" ".repeat(width.saturating_sub(used) / 2)));
-    Line::from(spans)
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::app::UiConfig;
@@ -759,6 +750,7 @@ mod tests {
             user_name: "u".into(),
             models: Vec::new(),
             input_mode: crate::config::InputMode::Standard,
+            yolo: false,
             splash,
         });
         app.cwd_display = "~/proj".into();
@@ -795,44 +787,35 @@ mod tests {
     #[test]
     fn wide_log_shows_the_info_beside_the_logo_and_the_tips() {
         let rows = log_rows(&mut app(true), 100);
-        let pad = " ".repeat((100 - 38 - 3 - 8) / 2);
         let info = ["", VERSION, "claude-x", "~/proj", "main"];
         for (row, (logo, item)) in rows.iter().zip(LOGO.iter().zip(info)) {
             let gap = if item.is_empty() { "" } else { "   " };
-            assert_eq!(*row, format!("{pad}{logo}{gap}{item}").trim_end());
+            assert_eq!(*row, format!("  {logo}{gap}{item}").trim_end());
         }
         assert!(rows[5].is_empty(), "{rows:#?}");
-        assert_eq!(
-            rows[6],
-            format!("{pad}/connect-peer  connect to another agent session")
-        );
-        assert_eq!(rows[7], format!("{pad}/yolo · /auto  switch session mode"));
-        assert!(rows[10].contains("/background"), "{rows:#?}");
+        assert_eq!(rows[6], "  /connect-peer  connect to another agent session");
+        assert_eq!(rows[7], "  /yolo · /auto  switch session mode");
+        assert_eq!(rows[10], "  /background    continue on your phone");
     }
 
     #[test]
     fn long_cwd_keeps_its_tail_and_long_model_its_head() {
         let rows = log_rows(&mut long_app(), 100);
-        assert!(
-            rows[2].ends_with("   claude-sonnet-4-5-20250929"),
-            "{rows:#?}"
+        assert_eq!(
+            rows[2],
+            format!("  {}   claude-sonnet-4-5-20250929", LOGO[2])
         );
-        let pad = " ".repeat((100 - 38 - 3 - 46) / 2);
         assert_eq!(
             rows[3],
             format!(
-                "{pad}{}   ~/knowledge_base/LLMwiki-ai_agents/repos/nudge",
+                "  {}   ~/knowledge_base/LLMwiki-ai_agents/repos/nudge",
                 LOGO[3]
             )
         );
-        assert!(
-            rows[6].starts_with(&format!("{pad}/connect-peer")),
-            "{rows:#?}"
-        );
 
         let rows = log_rows(&mut long_app(), 60);
-        assert!(rows[2].ends_with("   claude-sonnet-4-5-…"), "{rows:#?}");
-        assert!(rows[3].ends_with("   …agents/repos/nudge"), "{rows:#?}");
+        assert_eq!(rows[2], format!("  {}   claude-sonnet-4-…", LOGO[2]));
+        assert_eq!(rows[3], format!("  {}   …ents/repos/nudge", LOGO[3]));
     }
 
     #[test]
@@ -844,27 +827,32 @@ mod tests {
     #[test]
     fn mid_width_log_puts_the_info_below_the_logo_and_drops_the_tips() {
         let rows = log_rows(&mut app(true), 45);
-        let pad = " ".repeat((45 - 38) / 2);
         for (row, logo) in rows.iter().zip(LOGO) {
-            assert_eq!(*row, format!("{pad}{logo}").trim_end());
+            assert_eq!(*row, format!("  {logo}").trim_end());
         }
-        let items: Vec<&str> = rows[5..9].iter().map(|r| r.trim_start()).collect();
-        assert_eq!(items, [VERSION, "claude-x", "~/proj", "main"]);
+        assert_eq!(
+            rows[5..9],
+            [
+                format!("  {VERSION}"),
+                "  claude-x".into(),
+                "  ~/proj".into(),
+                "  main".into()
+            ]
+        );
         assert!(rows[9..].iter().all(|r| r.is_empty()), "{rows:#?}");
     }
 
     #[test]
     fn narrow_log_falls_back_to_a_one_line_name() {
         let rows = log_rows(&mut long_app(), 30);
-        let items: Vec<&str> = rows[..5].iter().map(|r| r.trim_start()).collect();
         assert_eq!(
-            items,
+            rows[..5],
             [
-                "nudge",
-                VERSION,
-                "claude-sonnet-4-5-20250929",
-                "…LLMwiki-ai_agents/repos/nudge",
-                "feat/yolo-mode"
+                "  nudge".to_string(),
+                format!("  {VERSION}"),
+                "  claude-sonnet-4-5-20250929".into(),
+                "  …Mwiki-ai_agents/repos/nudge".into(),
+                "  feat/yolo-mode".into(),
             ]
         );
         assert!(rows[5..].iter().all(|r| r.is_empty()), "{rows:#?}");
@@ -873,7 +861,7 @@ mod tests {
     #[test]
     fn splash_never_wraps() {
         let app = long_app();
-        for width in [30, 45, 50, 52, 53, 60, 100, 160] {
+        for width in [30, 39, 40, 45, 52, 53, 54, 55, 60, 100, 160] {
             let lines = app.render_log(width);
             assert!(lines.iter().all(|l| l.width() <= width), "{width}");
             let rows = Paragraph::new(lines.clone())
