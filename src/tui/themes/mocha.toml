@@ -24,9 +24,6 @@ bold = true
 fg = "#f5c2e7"
 bold = true
 
-[assistant]  # the reply marker
-fg = "#cba6f7"
-
 [thinking]
 fg = "#9399b2"
 italic = true

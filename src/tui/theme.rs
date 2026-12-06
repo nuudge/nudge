@@ -43,7 +43,6 @@ roles!(
     sender_supervisor,
     sender_supervised,
     sender_peer,
-    assistant,
     thinking,
     pending,
     success,
@@ -313,7 +312,7 @@ mod tests {
         let builtin = Theme::builtin(true);
         let t = with("[sender_supervisor]\nfg = \"green\"\n", true).unwrap();
         assert_eq!(t.sender_supervisor, Style::default().fg(Color::Green));
-        assert_eq!(t.assistant, builtin.assistant);
+        assert_eq!(t.thinking, builtin.thinking);
         assert_eq!(t.gradient, builtin.gradient);
     }
 

@@ -11,7 +11,7 @@ use super::input::wrap_input;
 use super::markdown;
 use super::text::{
     centered_rect, emit_collapsed_result, emit_expanded_result, emit_expanded_thinking,
-    emit_prefixed, emit_prefixed_lines, first_content_line, sanitize_span_text, truncate_chars,
+    first_content_line, sanitize_span_text, truncate_chars,
 };
 use super::theme::TRUECOLOR;
 use super::{MAX_INPUT_LINES, SPINNER_FRAMES};
@@ -28,24 +28,25 @@ impl App {
             match entry {
                 LogEntry::Blank => out.push(Line::from("")),
                 LogEntry::User { text, sender, role } => {
-                    // An empty sender (an unattributed replayed entry) renders as an own
-                    // turn rather than a stray " > ".
-                    let prefix = if sender.is_empty() || *sender == self.self_name {
-                        "> ".to_string()
-                    } else {
-                        format!("{sender} > ")
-                    };
                     let style = match role {
                         SenderRole::Supervisor => self.theme.sender_supervisor,
                         SenderRole::Supervised => self.theme.sender_supervised,
                         SenderRole::Peer => self.theme.sender_peer,
                     };
-                    emit_prefixed(&mut out, text, &prefix, style);
+                    let bar = || Span::styled("▌ ", style);
+                    let mut lines = text.lines();
+                    let mut first = vec![bar()];
+                    // An empty sender (an unattributed replayed entry) reads as an own turn.
+                    if !sender.is_empty() && *sender != self.self_name {
+                        first.push(Span::styled(format!("{sender}: "), style));
+                    }
+                    first.push(Span::raw(sanitize_span_text(lines.next().unwrap_or(""))));
+                    out.push(Line::from(first));
+                    for line in lines {
+                        out.push(Line::from(vec![bar(), Span::raw(sanitize_span_text(line))]));
+                    }
                 }
-                LogEntry::Assistant(text) => {
-                    let body = markdown::render(text, &self.theme);
-                    emit_prefixed_lines(&mut out, body, "* ", self.theme.assistant)
-                }
+                LogEntry::Assistant(text) => out.extend(markdown::render(text, &self.theme)),
                 LogEntry::Thinking(text) => {
                     let style = self.theme.thinking;
                     if self.expanded {
@@ -128,9 +129,7 @@ impl App {
                     cache_read,
                 } => {
                     out.push(Line::from(Span::styled(
-                        format!(
-                            "[usage] in={in_tokens} out={out_tokens} cache_write={cache_write} cache_read={cache_read}"
-                        ),
+                        usage_line(*in_tokens, *out_tokens, *cache_write, *cache_read),
                         self.theme.muted,
                     )));
                 }
@@ -148,19 +147,19 @@ impl App {
                 }
                 LogEntry::Info(text) => {
                     out.push(Line::from(Span::styled(
-                        format!("[info] {}", sanitize_span_text(text)),
+                        format!("ℹ {}", sanitize_span_text(text)),
                         self.theme.muted,
                     )));
                 }
                 LogEntry::Warn(text) => {
                     out.push(Line::from(Span::styled(
-                        format!("[warn] {}", sanitize_span_text(text)),
+                        format!("⚠ {}", sanitize_span_text(text)),
                         self.theme.warn,
                     )));
                 }
                 LogEntry::Error(text) => {
                     out.push(Line::from(Span::styled(
-                        format!("[error] {}", sanitize_span_text(text)),
+                        format!("✗ {}", sanitize_span_text(text)),
                         self.theme.error,
                     )));
                 }
@@ -644,6 +643,33 @@ impl App {
     }
 }
 
+// `↑1.2k ↓340 · cache 12k`: cache parts only when non-zero.
+fn usage_line(in_tokens: u64, out_tokens: u64, cache_write: u64, cache_read: u64) -> String {
+    let mut line = format!("↑{} ↓{}", tokens(in_tokens), tokens(out_tokens));
+    if cache_read > 0 {
+        line.push_str(&format!(" · cache {}", tokens(cache_read)));
+    }
+    if cache_write > 0 {
+        line.push_str(&format!(" · cache write {}", tokens(cache_write)));
+    }
+    line
+}
+
+fn tokens(n: u64) -> String {
+    let scaled = |n: u64, unit: u64, suffix: &str| {
+        if n < 10 * unit {
+            format!("{:.1}{suffix}", n as f64 / unit as f64).replace(".0", "")
+        } else {
+            format!("{}{suffix}", n / unit)
+        }
+    };
+    match n {
+        ..1_000 => n.to_string(),
+        1_000..1_000_000 => scaled(n, 1_000, "k"),
+        _ => scaled(n, 1_000_000, "M"),
+    }
+}
+
 // Free rather than a method: the vim branch holds `self.vim` mutably.
 fn focused_input(theme: &super::theme::Theme) -> Block<'static> {
     Block::bordered()
@@ -793,12 +819,12 @@ mod tests {
     }
 
     #[test]
-    fn the_sender_prefix_is_styled_by_role_and_the_text_is_not() {
+    fn the_sender_bar_and_name_take_the_role_color_and_the_text_does_not() {
         let mut app = app(false);
         let entries = [
-            ("u", SenderRole::Supervisor, "> "),
-            ("kid", SenderRole::Supervised, "kid > "),
-            ("other", SenderRole::Peer, "other > "),
+            ("u", SenderRole::Supervisor, "▌ "),
+            ("kid", SenderRole::Supervised, "▌ kid: "),
+            ("other", SenderRole::Peer, "▌ other: "),
         ];
         for (sender, role, _) in entries {
             app.push(LogEntry::User {
@@ -821,6 +847,9 @@ mod tests {
             let y = row as u16 + 1;
             assert_eq!(buf[(0, y)].fg, style.fg.unwrap(), "{prefix}");
             assert!(buf[(0, y)].modifier.contains(Modifier::BOLD), "{prefix}");
+            if prefix.ends_with(": ") {
+                assert_eq!(buf[(2, y)].fg, style.fg.unwrap(), "{prefix} name");
+            }
             let x = prefix.chars().count() as u16;
             assert_eq!(buf[(x, y)].symbol(), "h");
             assert_eq!(buf[(x, y)].fg, Color::Reset, "{prefix} text");
@@ -846,6 +875,47 @@ mod tests {
             .position(|w| w.concat() == needle)
             .unwrap_or_else(|| panic!("{needle:?} not on row {y}: {}", row.concat()));
         &buf[(x as u16, y)]
+    }
+
+    #[test]
+    fn usage_is_compact_and_shows_cache_only_when_used() {
+        assert_eq!(usage_line(12, 340, 0, 0), "↑12 ↓340");
+        assert_eq!(usage_line(1_234, 999, 0, 12_345), "↑1.2k ↓999 · cache 12k");
+        assert_eq!(
+            usage_line(1_000, 2_150_000, 3_000, 0),
+            "↑1k ↓2.1M · cache write 3k"
+        );
+        assert_eq!(tokens(9_999), "10k");
+        assert_eq!(tokens(15_000_000), "15M");
+    }
+
+    #[test]
+    fn log_glyphs_are_single_width() {
+        use unicode_width::UnicodeWidthStr;
+        for glyph in ["ℹ", "⚠", "✗", "▌", "↑", "↓", "·"] {
+            assert_eq!(glyph.width(), 1, "{glyph}");
+        }
+    }
+
+    #[test]
+    fn collapsed_lines_never_wrap() {
+        let mut app = app(false);
+        let long = "word ".repeat(40);
+        app.push(LogEntry::Thinking(long.clone()));
+        app.push(LogEntry::ToolCall {
+            id: "t".into(),
+            name: "Bash".into(),
+            summary: long.clone(),
+            result: Some(super::super::app::ToolOutcome {
+                content: format!("{long}\nsecond line"),
+                is_error: false,
+            }),
+        });
+        for width in [40, 80, 120] {
+            for line in app.render_log(width) {
+                assert!(line.width() <= width, "{width}: {line:?}");
+            }
+        }
     }
 
     #[test]

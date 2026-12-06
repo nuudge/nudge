@@ -897,7 +897,7 @@ mod tests {
             let last = row.chars().last().unwrap();
             assert!(first != '│' && last != '│', "{row}");
         }
-        assert!(rows[1].starts_with("[info]"), "{}", rows[1]);
+        assert!(rows[1].starts_with("ℹ "), "{}", rows[1]);
         // The unbroken run wraps onto its own rows, filling every column.
         assert_eq!(rows[2], "x".repeat(80));
     }

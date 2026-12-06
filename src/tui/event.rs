@@ -101,6 +101,9 @@ impl App {
             }
             ControllerEvent::TurnComplete => {
                 self.status.clear();
+                if !matches!(self.log.last(), None | Some(LogEntry::Blank)) {
+                    self.push(LogEntry::Blank);
+                }
             }
             ControllerEvent::MaxIterations => {
                 self.push(LogEntry::Warn("hit MAX_ITERATIONS".into()));
