@@ -65,14 +65,14 @@ terminal and phone headers shows when it's on, and it survives `--resume`.
 
 Under the hood it's the same one connection again: supervision is the parent attached to its
 child, answering its permission prompts the way you would from your phone.
-→ [Auto mode](docs/subagents.md#auto-mode), and
+→ [Session modes](docs/subagents.md#session-modes), and
 [the case study that started it](https://blog.nuudge.workers.dev/i-didnt-build-an-auto-mode/)
 
 Sitting right there and just want speed? `/yolo` is the explicit no-gates choice: your
 agent's own tool calls stop asking. Its safety comes from delegation instead: the agent
 plans with you and hands execution to a subagent whose check-ins it reviews, escalating the
 scary ones to you. A red **YOLO** badge shows when it's on; `/auto` and `/yolo` are never on
-together. → [Yolo mode](docs/subagents.md#yolo-mode)
+together. → [Which mode to use](docs/subagents.md#session-modes)
 
 ## One connection, every direction
 
