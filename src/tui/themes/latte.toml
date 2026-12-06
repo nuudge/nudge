@@ -21,7 +21,7 @@ fg = "#179299"
 bold = true
 
 [sender_peer]  # any other agent
-fg = "#fe640b"
+fg = "#ea76cb"
 bold = true
 
 [assistant]  # the reply marker
@@ -59,7 +59,7 @@ fg = "#7287fd"
 bold = true
 
 [md_marker]  # list and task markers
-fg = "#179299"
+fg = "#04a5e5"
 
 [md_quote]
 fg = "#8c8fa1"

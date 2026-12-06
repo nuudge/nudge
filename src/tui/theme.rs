@@ -292,17 +292,17 @@ mod tests {
 
         let latte = Theme::builtin(false);
         assert_eq!(latte.muted, Style::default().fg(rgb(0x8c8fa1)));
-        assert_eq!(latte.md_marker, Style::default().fg(rgb(0x179299)));
+        assert_eq!(latte.md_marker, Style::default().fg(rgb(0x04a5e5)));
         assert_eq!(latte.badge_owner.fg, Some(rgb(0xeff1f5)));
         assert_eq!(latte.badge_owner.bg, Some(rgb(0x40a02b)));
 
         let bold = |hex| Style::default().fg(rgb(hex)).add_modifier(Modifier::BOLD);
         assert_eq!(mocha.sender_supervisor, bold(0x89b4fa));
         assert_eq!(mocha.sender_supervised, bold(0x94e2d5));
-        assert_eq!(mocha.sender_peer, bold(0xfab387));
+        assert_eq!(mocha.sender_peer, bold(0xf5c2e7));
         assert_eq!(latte.sender_supervisor, bold(0x1e66f5));
         assert_eq!(latte.sender_supervised, bold(0x179299));
-        assert_eq!(latte.sender_peer, bold(0xfe640b));
+        assert_eq!(latte.sender_peer, bold(0xea76cb));
     }
 
     #[test]

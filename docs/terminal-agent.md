@@ -199,7 +199,7 @@ a bad color, stops nudge at startup with an error naming the file and the key.
 A message's sender prefix is colored by how the sender relates to the session you're viewing:
 `sender_supervisor` for you, any other human, or the agent supervising the session (blue);
 `sender_supervised` for an agent the session supervises (teal); and `sender_peer` for any
-other agent (peach). Messages logged before these roles existed are shown by sender kind on
+other agent (pink). Messages logged before these roles existed are shown by sender kind on
 `--resume`: humans as supervisors, agents as peers.
 
 When `COLORTERM` isn't `truecolor` or `24bit`, every `#rrggbb` color is shown as the nearest
