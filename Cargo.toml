@@ -50,7 +50,7 @@ clap = { workspace = true }
 # the unicode terminal QR, so drop them to keep the dependency tree lean.
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 base64 = "0.23"
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std"] }
 edtui = { version = "0.11.10", default-features = false }
