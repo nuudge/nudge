@@ -211,7 +211,7 @@ async fn park_or_pair(
                     _ => break Err("it dropped while parked"),
                 },
                 _ = ping.tick() => {
-                    if !send_within(&mut ws, Message::Ping(Vec::new()), idle_timeout).await {
+                    if !send_within(&mut ws, Message::Ping(Vec::new().into()), idle_timeout).await {
                         break Err("a ping to it failed");
                     }
                 }
@@ -280,8 +280,8 @@ async fn pipe(a: Ws, early: Vec<Message>, b: Ws, idle_timeout: Duration) -> Resu
                 }
             }
             _ = ping.tick() => {
-                if !send_within(&mut a_tx, Message::Ping(Vec::new()), idle_timeout).await
-                    || !send_within(&mut b_tx, Message::Ping(Vec::new()), idle_timeout).await
+                if !send_within(&mut a_tx, Message::Ping(Vec::new().into()), idle_timeout).await
+                    || !send_within(&mut b_tx, Message::Ping(Vec::new().into()), idle_timeout).await
                 {
                     break;
                 }
@@ -349,7 +349,7 @@ mod tests {
     }
 
     fn bin(bytes: &[u8]) -> Message {
-        Message::Binary(bytes.to_vec())
+        Message::Binary(bytes.to_vec().into())
     }
 
     // Reading past the relay's pings also answers them, keeping this leg alive.
@@ -538,13 +538,15 @@ mod tests {
         let mut a = dial(port, "room/host").await;
         let mut b = dial(port, "room/client").await;
 
-        a.send(Message::Ping(b"probe".to_vec())).await.unwrap();
+        a.send(Message::Ping(b"probe".to_vec().into()))
+            .await
+            .unwrap();
         let pong = timeout(Duration::from_secs(2), a.next())
             .await
             .expect("no pong from the relay hop")
             .unwrap()
             .unwrap();
-        assert_eq!(pong, Message::Pong(b"probe".to_vec()));
+        assert_eq!(pong, Message::Pong(b"probe".to_vec().into()));
         assert!(
             timeout(Duration::from_millis(300), b.next()).await.is_err(),
             "the ping crossed the pair"

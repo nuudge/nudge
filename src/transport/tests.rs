@@ -472,14 +472,14 @@ async fn spawn_capturing_relay() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<Ve
             tokio::select! {
                 m = r1.next() => match m {
                     Some(Ok(msg)) => {
-                        if let Message::Binary(b) = &msg { sink.lock().unwrap().push(b.clone()); }
+                        if let Message::Binary(b) = &msg { sink.lock().unwrap().push(b.to_vec()); }
                         if t2.send(msg).await.is_err() { break }
                     }
                     _ => break,
                 },
                 m = r2.next() => match m {
                     Some(Ok(msg)) => {
-                        if let Message::Binary(b) = &msg { sink.lock().unwrap().push(b.clone()); }
+                        if let Message::Binary(b) = &msg { sink.lock().unwrap().push(b.to_vec()); }
                         if t1.send(msg).await.is_err() { break }
                     }
                     _ => break,

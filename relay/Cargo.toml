@@ -15,7 +15,7 @@ path = "src/main.rs"
 # off the agent's heavy tree (ratatui, rmcp, reqwest/rustls, dryoc, …). Plaintext
 # ws:// only, so tokio-tungstenite needs no TLS feature.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
-tokio-tungstenite = { workspace = true }   # inherits "0.24", no TLS features
+tokio-tungstenite = { workspace = true }   # inherits "0.30", no TLS features
 futures = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
