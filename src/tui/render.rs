@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::coding::tools;
-use crate::core::HandoffStatus;
+use crate::core::{HandoffStatus, SenderRole};
 
 use super::app::{App, LogEntry, Mode, PairScope};
 use super::input::wrap_input;
@@ -27,7 +27,7 @@ impl App {
         for entry in &self.log {
             match entry {
                 LogEntry::Blank => out.push(Line::from("")),
-                LogEntry::User { text, sender } => {
+                LogEntry::User { text, sender, role } => {
                     // An empty sender (an unattributed replayed entry) renders as an own
                     // turn rather than a stray " > ".
                     let prefix = if sender.is_empty() || *sender == self.self_name {
@@ -35,7 +35,12 @@ impl App {
                     } else {
                         format!("{sender} > ")
                     };
-                    emit_prefixed(&mut out, text, &prefix, self.theme.user);
+                    let style = match role {
+                        SenderRole::Supervisor => self.theme.sender_supervisor,
+                        SenderRole::Supervised => self.theme.sender_supervised,
+                        SenderRole::Peer => self.theme.sender_peer,
+                    };
+                    emit_prefixed(&mut out, text, &prefix, style);
                 }
                 LogEntry::Assistant(text) => {
                     let body = markdown::render(text, &self.theme);
@@ -761,6 +766,41 @@ mod tests {
         let rows = log_rows(&mut long_app(), 60);
         assert_eq!(rows[2], format!("  {}   claude-sonnet-4-…", LOGO[2]));
         assert_eq!(rows[3], format!("  {}   …ents/repos/nudge", LOGO[3]));
+    }
+
+    #[test]
+    fn the_sender_prefix_is_styled_by_role_and_the_text_is_not() {
+        let mut app = app(false);
+        let entries = [
+            ("u", SenderRole::Supervisor, "> "),
+            ("kid", SenderRole::Supervised, "kid > "),
+            ("other", SenderRole::Peer, "other > "),
+        ];
+        for (sender, role, _) in entries {
+            app.push(LogEntry::User {
+                text: "hi".into(),
+                sender: sender.into(),
+                role,
+            });
+        }
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let theme = super::super::theme::Theme::builtin(true);
+        let styles = [
+            theme.sender_supervisor,
+            theme.sender_supervised,
+            theme.sender_peer,
+        ];
+        for (row, ((_, _, prefix), style)) in entries.iter().zip(styles).enumerate() {
+            let y = row as u16 + 1;
+            assert_eq!(buf[(0, y)].fg, style.fg.unwrap(), "{prefix}");
+            assert!(buf[(0, y)].modifier.contains(Modifier::BOLD), "{prefix}");
+            let x = prefix.chars().count() as u16;
+            assert_eq!(buf[(x, y)].symbol(), "h");
+            assert_eq!(buf[(x, y)].fg, Color::Reset, "{prefix} text");
+        }
     }
 
     #[test]

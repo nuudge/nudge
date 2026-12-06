@@ -12,8 +12,8 @@ use super::agent::{
     AgentConfig, AgentIo, Backend, LoopInput, pre_approves_permissions, requests_session_picker,
     run_agent,
 };
-use super::events::{AgentEvent, ControllerEvent, UiEvent};
-use super::identity::{ClientIdentity, ClientKind};
+use super::events::{AgentEvent, ControllerEvent, SenderRole, UiEvent};
+use super::identity::{Author, ClientIdentity, ClientKind};
 use super::peer::PeerWiring;
 use super::profile::{ClientProfile, CommandScope};
 use super::session::Session;
@@ -57,6 +57,16 @@ struct ControllerChannels {
     who: ClientIdentity,
     // Assigned by provenance at attach, never claimed by the client.
     profile: ClientProfile,
+    role: SenderRole,
+}
+
+impl ControllerChannels {
+    fn author(&self) -> Author {
+        Author {
+            who: self.who.clone(),
+            role: self.role,
+        }
+    }
 }
 
 enum HostCommand {
@@ -67,6 +77,8 @@ enum HostCommand {
         event_tx: mpsc::UnboundedSender<ControllerEvent>,
         who: ClientIdentity,
         profile: ClientProfile,
+        // `None` derives it from `who` and `profile`; only a return edge knows better.
+        role: Option<SenderRole>,
         replay: bool,
         ack: oneshot::Sender<ClientProfile>,
     },
@@ -236,6 +248,7 @@ impl BrokerHandle {
         &self,
         who: ClientIdentity,
         profile: ClientProfile,
+        role: Option<SenderRole>,
         replay: bool,
     ) -> Option<Controller> {
         self.request_attach(|ui_rx, event_tx, ack| HostCommand::Attach {
@@ -243,6 +256,7 @@ impl BrokerHandle {
             event_tx,
             who,
             profile,
+            role,
             replay,
             ack,
         })
@@ -255,7 +269,7 @@ impl BrokerHandle {
         who: ClientIdentity,
         profile: ClientProfile,
     ) -> Option<Controller> {
-        self.attach_inner(who, profile, true).await
+        self.attach_inner(who, profile, None, true).await
     }
 
     // For an agent peer: history is useless to its model and floods its clients, so it
@@ -264,8 +278,9 @@ impl BrokerHandle {
         &self,
         who: ClientIdentity,
         profile: ClientProfile,
+        role: SenderRole,
     ) -> Option<Controller> {
-        self.attach_inner(who, profile, false).await
+        self.attach_inner(who, profile, Some(role), false).await
     }
 
     // `true` = granted `supervisor`; otherwise `agent_peer`. The broker decides.
@@ -290,6 +305,14 @@ impl BrokerHandle {
 
 // Derived from the *claimed* kind, so no security decision may depend on it; real
 // provenance is assigned via `attach_as`.
+fn derived_role(who: &ClientIdentity, profile: &ClientProfile) -> SenderRole {
+    if who.kind == ClientKind::Human || profile.is_supervisor() {
+        SenderRole::Supervisor
+    } else {
+        SenderRole::Peer
+    }
+}
+
 fn default_profile(who: &ClientIdentity) -> ClientProfile {
     match who.kind {
         ClientKind::Human => ClientProfile::human(),
@@ -300,7 +323,7 @@ fn default_profile(who: &ClientIdentity) -> ClientProfile {
 impl SessionHandle for BrokerHandle {
     async fn attach(&self, who: ClientIdentity) -> Option<Controller> {
         let profile = default_profile(&who);
-        self.attach_inner(who, profile, true).await
+        self.attach_inner(who, profile, None, true).await
     }
 
     // Detach is drop-based: the broker reaps a dropped `Controller` on its next poll.
@@ -514,9 +537,9 @@ async fn broker(
     loop {
         tokio::select! {
             cmd = ctl_rx.recv() => {
-                let (ui_rx, event_tx, who, profile, replay, ack) = match cmd {
-                    Some(HostCommand::Attach { ui_rx, event_tx, who, profile, replay, ack }) => {
-                        (ui_rx, event_tx, who, profile, replay, ack)
+                let (ui_rx, event_tx, who, profile, role, replay, ack) = match cmd {
+                    Some(HostCommand::Attach { ui_rx, event_tx, who, profile, role, replay, ack }) => {
+                        (ui_rx, event_tx, who, profile, role, replay, ack)
                     }
                     Some(HostCommand::Answerers { reply }) => {
                         let _ = reply.send(answerers.subscribe());
@@ -528,7 +551,7 @@ async fn broker(
                         } else {
                             ClientProfile::supervisor()
                         };
-                        (ui_rx, event_tx, who, profile, false, ack)
+                        (ui_rx, event_tx, who, profile, None, false, ack)
                     }
                     Some(HostCommand::Quit) | None => {
                         info!("session shutting down");
@@ -555,15 +578,17 @@ async fn broker(
                 }
                 let id = next_id;
                 next_id += 1;
+                let role = role.unwrap_or_else(|| derived_role(&who, &profile));
                 info!(
                     client = %who.name,
                     kind = ?who.kind,
                     session = who.session_id.as_deref().map(tracing::field::display),
                     grant = profile.grant_name(),
+                    ?role,
                     replay,
                     "controller attached"
                 );
-                attached.insert(id, ControllerChannels { ui_rx, event_tx, who, profile: profile.clone() });
+                attached.insert(id, ControllerChannels { ui_rx, event_tx, who, profile: profile.clone(), role });
                 let _ = ack.send(profile);
             }
             ev = loop_agent_rx.recv() => {
@@ -632,12 +657,15 @@ async fn broker(
                                 refuse(c, "this client is watch-only and cannot send messages");
                             }
                         } else {
-                            let who = attached.get(&id).map(|c| c.who.clone());
-                            let sender = who.as_ref().map(|w| w.name.clone()).unwrap_or_default();
+                            let author = attached.get(&id).map(ControllerChannels::author);
+                            let (sender, role) = author
+                                .as_ref()
+                                .map(|a| (a.who.name.clone(), a.role))
+                                .unwrap_or_default();
                             let _ = loop_ui_tx
-                                .send((who, UiEvent::UserMessage { text: text.clone() }))
+                                .send((author, UiEvent::UserMessage { text: text.clone() }))
                                 .await;
-                            let echo = ControllerEvent::UserMessage { text, sender };
+                            let echo = ControllerEvent::UserMessage { text, sender, role };
                             buffer.push(echo.clone());
                             fan_out(&mut attached, &echo);
                         }
@@ -650,9 +678,9 @@ async fn broker(
                             .map(|c| verb_allowed(&c.profile, &UiEvent::Quit))
                             .unwrap_or(false);
                         if allowed {
-                            let who = attached.get(&id).map(|c| c.who.clone());
-                            info!(by = who.as_ref().map(|w| tracing::field::display(&w.name)), "quit requested");
-                            let _ = loop_ui_tx.send((who, UiEvent::Quit)).await;
+                            let author = attached.get(&id).map(ControllerChannels::author);
+                            info!(by = author.as_ref().map(|a| tracing::field::display(&a.who.name)), "quit requested");
+                            let _ = loop_ui_tx.send((author, UiEvent::Quit)).await;
                         } else if let Some(c) = attached.get(&id) {
                             refuse(c, "quit is not permitted for agent clients");
                         }
@@ -663,9 +691,9 @@ async fn broker(
                             .map(|c| verb_allowed(&c.profile, &UiEvent::Command { line: line.clone() }))
                             .unwrap_or(false);
                         if allowed {
-                            let who = attached.get(&id).map(|c| c.who.clone());
+                            let author = attached.get(&id).map(ControllerChannels::author);
                             let picker = requests_session_picker(&line);
-                            if loop_ui_tx.send((who, UiEvent::Command { line })).await.is_ok()
+                            if loop_ui_tx.send((author, UiEvent::Command { line })).await.is_ok()
                                 && picker
                             {
                                 picker_requesters.push_back(id);
@@ -902,6 +930,7 @@ mod tests {
                 event_tx,
                 who,
                 profile,
+                role: None,
                 replay: true,
                 ack: ack_tx,
             })
@@ -939,6 +968,7 @@ mod tests {
                 event_tx,
                 who,
                 profile,
+                role: None,
                 replay: true,
                 ack: ack_tx,
             })
@@ -970,6 +1000,7 @@ mod tests {
                 event_tx,
                 who,
                 profile,
+                role: None,
                 replay: true,
                 ack: ack_tx,
             })
@@ -1541,17 +1572,20 @@ mod tests {
             .await
             .unwrap();
         match loop_ui_rx.recv().await {
-            Some((who, UiEvent::UserMessage { text })) => {
+            Some((author, UiEvent::UserMessage { text })) => {
                 assert_eq!(text, "hi");
-                assert_eq!(who.expect("loop forward carries the sender").name, "alice");
+                let author = author.expect("loop forward carries the sender");
+                assert_eq!(author.who.name, "alice");
+                assert_eq!(author.role, SenderRole::Supervisor);
             }
             other => panic!("expected UserMessage forwarded to loop, got {other:?}"),
         }
         for (who, ev) in [("A", a.recv().await), ("B", b.recv().await)] {
             match ev {
-                Some(ControllerEvent::UserMessage { text, sender }) => {
+                Some(ControllerEvent::UserMessage { text, sender, role }) => {
                     assert_eq!(text, "hi");
                     assert_eq!(sender, "alice");
+                    assert_eq!(role, SenderRole::Supervisor);
                 }
                 other => panic!("{who} expected attributed echo, got {other:?}"),
             }
@@ -1796,10 +1830,12 @@ mod tests {
             ControllerEvent::UserMessage {
                 text: "hi".into(),
                 sender: "alice".into(),
+                role: SenderRole::Supervisor,
             },
             ControllerEvent::UserMessage {
                 text: "yo".into(),
                 sender: "bob".into(),
+                role: SenderRole::Supervisor,
             },
         ];
         let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
@@ -1928,12 +1964,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_broker_assigns_each_sender_its_role() {
+        use crate::core::peer::PeerRegistration;
+
+        let mut bb = spawn_bare_broker(Vec::new());
+        // First, while nothing answers prompts, so it is granted supervision.
+        let (supervisor, granted) = bb.handle.attach_peer(agent("parent")).await.unwrap();
+        assert!(granted);
+        let (dialer, granted) = bb.handle.attach_peer(agent("dialer")).await.unwrap();
+        assert!(!granted);
+        let human = bb.handle.attach(ClientIdentity::human("h")).await.unwrap();
+        let child = bb
+            .handle
+            .attach_live(
+                agent("child"),
+                PeerRegistration::back_profile(true),
+                PeerRegistration::back_role(true),
+            )
+            .await
+            .unwrap();
+        let plain = bb.handle.attach(agent("plain")).await.unwrap();
+        let mut observer = bb
+            .handle
+            .attach_as(ClientIdentity::human("w"), ClientProfile::watch_only())
+            .await
+            .unwrap();
+
+        for (ctrl, name, want) in [
+            (&supervisor, "parent", SenderRole::Supervisor),
+            (&dialer, "dialer", SenderRole::Peer),
+            (&human, "h", SenderRole::Supervisor),
+            (&child, "child", SenderRole::Supervised),
+            (&plain, "plain", SenderRole::Peer),
+        ] {
+            ctrl.ui_tx
+                .send(UiEvent::UserMessage { text: name.into() })
+                .await
+                .unwrap();
+            match bb.loop_ui_rx.recv().await {
+                Some((Some(author), UiEvent::UserMessage { .. })) => {
+                    assert_eq!(author.who.name, name);
+                    assert_eq!(author.role, want, "{name} to the loop");
+                }
+                other => panic!("expected {name}'s message, got {other:?}"),
+            }
+            match observer.events.recv().await {
+                Some(ControllerEvent::UserMessage { sender, role, .. }) => {
+                    assert_eq!(sender, name);
+                    assert_eq!(role, want, "{name} in the echo");
+                }
+                other => panic!("expected {name}'s echo, got {other:?}"),
+            }
+        }
+        bb.task.abort();
+    }
+
+    #[test]
+    fn a_user_message_without_a_role_reads_as_supervisor() {
+        let ev: ControllerEvent =
+            serde_json::from_str(r#"{"UserMessage":{"text":"hi","sender":"alice"}}"#).unwrap();
+        match ev {
+            ControllerEvent::UserMessage { role, .. } => assert_eq!(role, SenderRole::Supervisor),
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn a_peer_attach_gets_live_events_only_and_a_human_the_replay() {
         let bb = spawn_bare_broker(vec![ControllerEvent::AssistantText { text: "old".into() }]);
         let (mut dialer, _) = bb.handle.attach_peer(agent("a")).await.unwrap();
         let mut back = bb
             .handle
-            .attach_live(agent("b"), ClientProfile::agent())
+            .attach_live(agent("b"), ClientProfile::agent(), SenderRole::Peer)
             .await
             .unwrap();
         let mut human = bb.handle.attach(ClientIdentity::human("h")).await.unwrap();

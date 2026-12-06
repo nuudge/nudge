@@ -1,6 +1,18 @@
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
+// How a message's sender relates to the session it was sent to. Assigned by that
+// session's broker at attach, never claimed by the client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SenderRole {
+    // A human, or the agent supervising this session.
+    #[default]
+    Supervisor,
+    // An agent this session supervises.
+    Supervised,
+    Peer,
+}
+
 // Plain structs (not tuples) so the Kotlin mirror stays a data class.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
@@ -167,11 +179,13 @@ pub enum ControllerEvent {
         content: String,
         is_error: bool,
     },
-    // Broker-injected echo (the loop emits none); `sender` is stamped from the
-    // sending controller's identity.
+    // Broker-injected echo (the loop emits none); `sender` and `role` are stamped from
+    // the sending controller's attach. Old peers omit `role`.
     UserMessage {
         text: String,
         sender: String,
+        #[serde(default)]
+        role: SenderRole,
     },
     TurnComplete,
     MaxIterations,

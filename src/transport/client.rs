@@ -255,7 +255,11 @@ where
 
     // The reverse grant is implied by the user running /connect-peer.
     let ac = match self_broker
-        .attach_live(peer_who.clone(), PeerRegistration::back_profile(supervised))
+        .attach_live(
+            peer_who.clone(),
+            PeerRegistration::back_profile(supervised),
+            PeerRegistration::back_role(supervised),
+        )
         .await
     {
         Some(c) => c,

@@ -524,7 +524,8 @@ fn plural_ies(n: usize) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::identity::{ClientIdentity, ClientKind};
+    use crate::core::SenderRole;
+    use crate::core::identity::{Author, ClientIdentity, ClientKind};
 
     fn store() -> SessionStore {
         SessionStore::open_in_memory().unwrap()
@@ -560,7 +561,10 @@ mod tests {
             "child",
             "user",
             &text_content("user", &long_text),
-            Some(&who("parent-1")),
+            Some(&Author {
+                who: who("parent-1"),
+                role: SenderRole::Supervisor,
+            }),
         )
         .unwrap();
         s.append_message(

@@ -11,8 +11,17 @@
 gradient = ["#209fb5", "#1e66f5", "#8839ef"]
 
 # Conversation log
-[user]  # your messages
+# Sender prefixes, by the sender's relationship to this session
+[sender_supervisor]  # you, any other human, or the agent supervising this session
 fg = "#1e66f5"
+bold = true
+
+[sender_supervised]  # an agent this session supervises
+fg = "#179299"
+bold = true
+
+[sender_peer]  # any other agent
+fg = "#fe640b"
 bold = true
 
 [assistant]  # the reply marker

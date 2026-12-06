@@ -956,6 +956,7 @@ mod tests {
         app.handle_agent_event(crate::core::ControllerEvent::UserMessage {
             text: text.into(),
             sender: sender.into(),
+            role: crate::core::SenderRole::Supervisor,
         });
     }
 

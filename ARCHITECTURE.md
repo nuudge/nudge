@@ -91,7 +91,8 @@ graph LR
   attach-replay) reconstructs the whole transcript from this one stream. The
   broker routes it by the attaching client's `ClientIdentity`: supervision
   `Notice`s are never delivered to agent-kind controllers, and `Quit` is gated to
-  human clients.
+  human clients. Each `UserMessage` echo carries a `SenderRole` (supervisor,
+  supervised or peer) that the broker assigned when the sender attached.
 
 ## How a front-end reaches the session: `SessionHandle`
 

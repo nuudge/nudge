@@ -12,7 +12,7 @@ pub(super) fn conversation_markdown(log: &[LogEntry], self_name: &str) -> Option
     let mut in_tools = false;
     for entry in log {
         let (heading, text) = match entry {
-            LogEntry::User { text, sender } => {
+            LogEntry::User { text, sender, .. } => {
                 let name = if sender.is_empty() { self_name } else { sender };
                 (format!("## {name}"), text)
             }
@@ -149,6 +149,7 @@ mod tests {
         LogEntry::User {
             text: text.into(),
             sender: sender.into(),
+            role: crate::core::SenderRole::Supervisor,
         }
     }
 

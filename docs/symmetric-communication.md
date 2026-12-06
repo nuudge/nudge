@@ -115,7 +115,9 @@ This split is why discussion "just works." When B wants to *address* A, it sends
 `UserMessage` up A's drive channel — the exact path a human's message takes. That already
 folds into the agent's context **and** triggers a turn, so no special "fold the peer's words
 into my transcript and wake me up" machinery is needed; it's the human input path, reused
-unchanged. Supervision stays on the observe channel and never entangles with it.
+unchanged. Supervision stays on the observe channel and never entangles with it. A's
+broker tags the message with B's role relative to A (supervisor, supervised or peer), which
+the TUI uses only to color the sender.
 
 Control is symmetric the same way. A `/…` line rides the drive channel as
 `Command { line }` and is parsed **server-side** — so a phone, an `--attach` TUI, and a peer

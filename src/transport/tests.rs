@@ -13,7 +13,7 @@ use crate::core::BrokerHandle;
 use crate::core::host::spawn_bare_broker;
 use crate::core::peer::{PeerRegistration, PeerSet, Registered};
 use crate::core::{
-    AgentEvent, ClientIdentity, ClientKind, ClientProfile, Controller, ControllerEvent,
+    AgentEvent, ClientIdentity, ClientKind, ClientProfile, Controller, ControllerEvent, SenderRole,
     SessionHandle, UiEvent,
 };
 
@@ -936,9 +936,11 @@ async fn duplex_peer_edge_mutual_drive_and_observe_over_one_socket() {
         .await
         .expect("B loop timeout")
     {
-        Some((who, UiEvent::UserMessage { text })) => {
+        Some((author, UiEvent::UserMessage { text })) => {
             assert_eq!(text, "a-drives");
-            assert_eq!(who.expect("stamped sender").name, "peer-a");
+            let author = author.expect("stamped sender");
+            assert_eq!(author.who.name, "peer-a");
+            assert_eq!(author.role, SenderRole::Supervisor, "B's supervisor");
         }
         other => panic!("B's loop expected A's drive, got {other:?}"),
     }
@@ -973,9 +975,15 @@ async fn duplex_peer_edge_mutual_drive_and_observe_over_one_socket() {
         .await
         .expect("A loop timeout")
     {
-        Some((who, UiEvent::UserMessage { text })) => {
+        Some((author, UiEvent::UserMessage { text })) => {
             assert_eq!(text, "b-drives");
-            assert_eq!(who.expect("stamped sender").name, "peer-b");
+            let author = author.expect("stamped sender");
+            assert_eq!(author.who.name, "peer-b");
+            assert_eq!(
+                author.role,
+                SenderRole::Supervised,
+                "A's child, over the return edge"
+            );
         }
         other => panic!("A's loop expected B's drive, got {other:?}"),
     }
