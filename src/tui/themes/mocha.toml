@@ -90,6 +90,27 @@ fg = "#f2cdcd"
 fg = "#cdd6f4"
 bold = true
 
+# Vim mode pills in the input title, following the lualine Catppuccin convention
+[vim_normal]
+fg = "#11111b"
+bg = "#89b4fa"
+bold = true
+
+[vim_insert]
+fg = "#11111b"
+bg = "#a6e3a1"
+bold = true
+
+[vim_visual]
+fg = "#11111b"
+bg = "#cba6f7"
+bold = true
+
+[vim_search]
+fg = "#11111b"
+bg = "#fab387"
+bold = true
+
 # Mode tags on the right of the status row
 [pill]
 fg = "#a6adc8"

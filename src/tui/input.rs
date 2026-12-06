@@ -1237,14 +1237,14 @@ mod tests {
         let mut app = vim_app();
         app.vim.as_mut().unwrap().set_text("a\nb\nc");
         let rows = render_rows(&mut app, 20);
-        assert!(rows[15].contains("-- INSERT --"), "{}", rows[15]);
+        assert!(rows[15].contains(" INSERT  Esc normal"), "{}", rows[15]);
         assert!(rows[16].starts_with("│a"), "{}", rows[16]);
         assert!(rows[18].starts_with("│c"), "{}", rows[18]);
 
         let (tx, _rx) = mpsc::channel(4);
         app.handle_key(press(KeyCode::Esc), &tx);
         let rows = render_rows(&mut app, 20);
-        assert!(rows[15].contains("-- NORMAL --"), "{}", rows[15]);
+        assert!(rows[15].contains(" NORMAL  Enter send"), "{}", rows[15]);
     }
 
     #[test]

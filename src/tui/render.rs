@@ -612,7 +612,7 @@ impl App {
                 allow_area,
             );
         } else if let Some(vim) = self.vim.as_mut() {
-            let block = focused_input(&self.theme).title(vim.title());
+            let block = focused_input(&self.theme).title(vim.title(&self.theme));
             let inner = block.inner(input_area);
             f.render_widget(block, input_area);
             vim.render(inner, f.buffer_mut());

@@ -9,7 +9,10 @@ use edtui::clipboard::ClipboardTrait;
 use edtui::{EditorEventHandler, EditorMode, EditorState, EditorTheme, EditorView, Index2, Lines};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
+
+use super::theme::Theme;
 
 const TAB_WIDTH: usize = 4;
 
@@ -126,15 +129,37 @@ impl Vim {
         None
     }
 
-    pub(super) fn title(&self) -> String {
-        match self.state.mode {
-            EditorMode::Insert => "-- INSERT -- (Esc=normal · Ctrl-C=quit)".into(),
-            EditorMode::Normal => {
-                "-- NORMAL -- (Enter=send · i=insert · k/j=history · Ctrl-E=editor)".into()
-            }
-            EditorMode::Visual => "-- VISUAL -- (y=copy · Esc=normal)".into(),
-            EditorMode::Search => format!("-- SEARCH -- /{}", self.state.search_pattern()),
-        }
+    pub(super) fn title(&self, theme: &Theme) -> Line<'static> {
+        let (name, pill, rest) = match self.state.mode {
+            EditorMode::Normal => (
+                "NORMAL",
+                theme.vim_normal,
+                Span::styled(
+                    "Enter send · i insert · k/j history · Ctrl-E editor",
+                    theme.hint,
+                ),
+            ),
+            EditorMode::Insert => (
+                "INSERT",
+                theme.vim_insert,
+                Span::styled("Esc normal · Ctrl-C quit", theme.hint),
+            ),
+            EditorMode::Visual => (
+                "VISUAL",
+                theme.vim_visual,
+                Span::styled("y copy · Esc normal", theme.hint),
+            ),
+            EditorMode::Search => (
+                "SEARCH",
+                theme.vim_search,
+                Span::raw(format!("/{}", self.state.search_pattern())),
+            ),
+        };
+        Line::from(vec![
+            Span::styled(format!(" {name} "), pill),
+            Span::raw(" "),
+            rest,
+        ])
     }
 
     // Mirrors edtui's char-by-char wrap. The cursor just past a width-filled line sits
@@ -199,6 +224,45 @@ pub(super) fn osc52(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_title_is_a_mode_pill_then_hints() {
+        let theme = Theme::builtin(true);
+        let check = |vim: &Vim, name: &str, pill: Style, rest: &str, rest_style: Style| {
+            let line = vim.title(&theme);
+            assert_eq!(line.spans[0].content, format!(" {name} "));
+            assert_eq!(line.spans[0].style, pill, "{name} pill");
+            assert_eq!(line.spans[2].content, rest);
+            assert_eq!(line.spans[2].style, rest_style, "{name} hints");
+        };
+        let press = |vim: &mut Vim, code| {
+            vim.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        };
+        let mut vim = Vim::new();
+        let hint = theme.hint;
+        check(
+            &vim,
+            "INSERT",
+            theme.vim_insert,
+            "Esc normal · Ctrl-C quit",
+            hint,
+        );
+        press(&mut vim, KeyCode::Esc);
+        let normal = "Enter send · i insert · k/j history · Ctrl-E editor";
+        check(&vim, "NORMAL", theme.vim_normal, normal, hint);
+        press(&mut vim, KeyCode::Char('v'));
+        check(
+            &vim,
+            "VISUAL",
+            theme.vim_visual,
+            "y copy · Esc normal",
+            hint,
+        );
+        press(&mut vim, KeyCode::Esc);
+        press(&mut vim, KeyCode::Char('/'));
+        press(&mut vim, KeyCode::Char('x'));
+        check(&vim, "SEARCH", theme.vim_search, "/x", Style::default());
+    }
 
     #[test]
     fn osc52_wraps_base64_in_the_set_clipboard_sequence() {
