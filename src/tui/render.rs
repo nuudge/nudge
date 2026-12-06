@@ -33,9 +33,8 @@ impl App {
                         SenderRole::Supervised => self.theme.sender_supervised,
                         SenderRole::Peer => self.theme.sender_peer,
                     };
-                    let bar = || Span::styled("▌ ", style);
                     let mut lines = text.lines();
-                    let mut first = vec![bar()];
+                    let mut first = vec![Span::styled("▌ ", style)];
                     // An empty sender (an unattributed replayed entry) reads as an own turn.
                     if !sender.is_empty() && *sender != self.self_name {
                         first.push(Span::styled(format!("{sender}: "), style));
@@ -43,7 +42,7 @@ impl App {
                     first.push(Span::raw(sanitize_span_text(lines.next().unwrap_or(""))));
                     out.push(Line::from(first));
                     for line in lines {
-                        out.push(Line::from(vec![bar(), Span::raw(sanitize_span_text(line))]));
+                        out.push(Line::from(format!("  {}", sanitize_span_text(line))));
                     }
                 }
                 LogEntry::Assistant(text) => out.extend(markdown::render(text, &self.theme)),
@@ -969,6 +968,23 @@ mod tests {
             assert_eq!(buf[(x, y)].symbol(), "h");
             assert_eq!(buf[(x, y)].fg, Color::Reset, "{prefix} text");
         }
+    }
+
+    #[test]
+    fn only_a_messages_first_line_gets_the_bar() {
+        let mut app = app(false);
+        app.push(LogEntry::User {
+            text: "one\ntwo\nthree".into(),
+            sender: "other".into(),
+            role: SenderRole::Peer,
+        });
+        let buf = draw(&mut app, 60, 20);
+        let rows = log_rows(&mut app, 60);
+        let peer = super::super::theme::Theme::builtin(true).sender_peer;
+        assert_eq!(rows[0], "▌ other: one");
+        assert_eq!(buf[(0, 1)].fg, peer.fg.unwrap());
+        assert_eq!(&rows[1..3], ["  two", "  three"]);
+        assert!(!rows[1..3].iter().any(|r| r.contains('▌')));
     }
 
     fn draw(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
