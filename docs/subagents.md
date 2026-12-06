@@ -103,22 +103,8 @@ you. The child messages you when the condition is met.
 
 ## Session modes
 
-A session is in one of three modes. Pick by where you'll be while the agent works:
-
-- **Normal** (the default): you're watching and want to approve each risky step. Every
-  gated call (shell commands, file writes, spawning or dismissing a subagent) waits for
-  your `y`.
-- **Auto** (`/auto`): you're stepping away. The agent delegates all execution to a
-  supervised subagent and nothing waits on you; risky steps are set aside for you.
-- **Yolo** (`/yolo`): you're here and want speed. The agent's own calls stop asking, and it
-  delegates larger work to a supervised subagent that can still escalate to you.
-
-| | normal | auto | yolo |
-|---|---|---|---|
-| your agent's own gated calls | ask you | refused; it delegates | run without asking |
-| subagent check-ins | parent decides; may escalate to you | parent approves or denies; risky steps skipped and reported | parent decides; may escalate to you |
-| prompts you see | every gated call, plus escalations | none | escalations only |
-| use it when | you want to approve each step | you're away for a while | you're present and the prompts are friction |
+To choose between normal, auto and yolo, see [Session modes](../README.md#session-modes) in
+the README. This section covers how they work.
 
 `/auto` and `/yolo` each switch their mode on, or back to normal when it's already on, so
 the two are never on together. The mode survives `--resume`, which restores it and says
@@ -130,14 +116,11 @@ parent, and they follow the project's `AGENTS.md` just as the main agent does.
 
 ### Auto mode
 
-Other agents' auto mode is a global auto-accept that approves every tool call. nudge's
-`/auto` keeps judgment switched on by making delegation the default, so you come back to
-finished work rather than an agent stalled on a prompt. The agent still answers
-conversation and questions itself (it can read and search the code), but anything that
-changes files or runs commands goes to a subagent it supervises. It keeps that one subagent
-for the whole session and dismisses it only when you ask. The supervisor knows your
-intent, the conversation, the child's activity and `AGENTS.md`, and it decides every
-check-in itself:
+The agent still answers conversation and questions itself (it can read and search the
+code), but anything that changes files or runs commands goes to a subagent it supervises.
+It keeps that one subagent for the whole session and dismisses it only when you ask. The
+supervisor knows your intent, the conversation, the child's activity and `AGENTS.md`, and
+it decides every check-in itself:
 
 - **approve** — calls that serve the task within the working directory: edits, builds,
   tests, local git operations;
@@ -148,19 +131,17 @@ check-in itself:
   a **Needs you** list of everything skipped.
 
 There is no escalation to your prompt: a check-in the supervisor fails to decide is skipped
-and reported the same way, spawning and dismissing need no approval, and the main agent's
-own shell and file-writing tools are refused with a reminder to delegate. Nothing
+and reported the same way, and spawning and dismissing need no approval. The main agent's
+own shell and file-writing calls come back with a reminder to delegate. Nothing
 irreversible happens without you; you read about it in the report and do it yourself.
 
 ### Yolo mode
 
-`/yolo` turns off permission prompts for your agent's own tool calls, including spawning
-and dismissing subagents. Executing work without gates is riskier than having it
-supervised, so the safety moves into delegation: the agent does research, code survey,
-planning and small fixes itself, and hands multi-file or long-running work to a subagent
-whose check-ins and result it reviews, escalating destructive or off-task calls to you.
-Its own destructive or hard-to-reverse actions still need your say-so: it asks in the
-conversation first.
+Spawning and dismissing subagents run without a prompt too. The agent is told to do
+research, code survey, planning and small fixes itself, and to hand multi-file or
+long-running work to a subagent whose check-ins and result it reviews, escalating
+destructive or off-task calls to you. Its own destructive or hard-to-reverse actions still
+need your say-so: it asks in the conversation first.
 
 ## The design: an agent is just another client
 

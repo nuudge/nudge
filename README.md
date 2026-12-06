@@ -42,37 +42,48 @@ different direction.
 
 <p align="center"><em>One session, two clients — your laptop and your phone see the same stream, and either can drive.</em></p>
 
-## Auto mode, with a supervisor
+## Session modes
+
+Pick a mode by where you'll be while the agent works:
+
+- **Normal** (the default): you're watching, and you approve each gated call.
+- **Auto** (`/auto`): you're stepping away. Execution goes to a supervised subagent and
+  nothing waits on you.
+- **Yolo** (`/yolo`): you're here and want speed. Your agent's own calls stop asking, and
+  larger work goes to a supervised subagent.
+
+| | normal | auto | yolo |
+|---|---|---|---|
+| your agent's own gated calls | ask you | refused; it delegates | run without asking |
+| subagent check-ins | parent decides; may escalate to you | parent approves or denies; risky steps skipped and reported | parent decides; may escalate to you |
+| prompts you see | every gated call, plus escalations | none | escalations only |
+| use it when | you want to approve each step | you're away for a while | you're present and the prompts are friction |
+
+### Auto mode, with a supervisor
 
 Most agents' auto mode is a blanket yes: every tool call approved, judgment switched off.
-nudge's `/auto` keeps the judgment and moves it. Turn it on and walk away: your agent hands
-the work to a subagent and supervises it, deciding every tool call the subagent asks
-permission for with your intent, the whole conversation, the subagent's recent activity and
-your project's `AGENTS.md` in view.
+nudge's `/auto` keeps the judgment and moves it. Your agent hands the work to a subagent and
+decides each call it asks permission for, with your intent, the whole conversation, the
+subagent's recent activity and your project's `AGENTS.md` in view:
 
-- **Routine calls are approved**: edits, builds, tests and local git inside the working
-  directory.
-- **Wrong turns are denied with a correction**, which the subagent picks up as its next
+- **Routine calls are approved**: edits, builds, tests, local git in the working directory.
+- **Wrong turns are denied with a correction**, which becomes the subagent's next
   instruction.
-- **Risky steps are skipped, not stalled**: a push, a history rewrite, deleting what the
-  task didn't create, writes outside the repo, installs. The subagent carries on with the
-  rest, and the final report ends with a **Needs you** list.
+- **Risky steps are skipped, not stalled**: pushes, history rewrites, deletions, writes
+  outside the repo, installs. The final report lists them under **Needs you**.
 
-Nothing waits on you, so you never come back to an agent frozen on a permission prompt, and
-nothing irreversible happens without you. The agent still answers questions and quick
-look-ups itself, and it keeps one subagent for the whole session. An **AUTO** badge in the
-terminal and phone headers shows when it's on, and it survives `--resume`.
+You never come back to an agent frozen on a permission prompt, and nothing irreversible
+happens without you. Under the hood it's the same one connection again: supervision is the
+parent attached to its child, answering its permission prompts the way you would from your
+phone. → [The case study that started it](https://blog.nuudge.workers.dev/i-didnt-build-an-auto-mode/)
 
-Under the hood it's the same one connection again: supervision is the parent attached to its
-child, answering its permission prompts the way you would from your phone.
-→ [Session modes](docs/subagents.md#session-modes), and
-[the case study that started it](https://blog.nuudge.workers.dev/i-didnt-build-an-auto-mode/)
+### Yolo mode
 
-Sitting right there and just want speed? `/yolo` is the explicit no-gates choice: your
-agent's own tool calls stop asking. Its safety comes from delegation instead: the agent
+`/yolo` is the explicit no-gates choice. Its safety comes from delegation instead: the agent
 plans with you and hands execution to a subagent whose check-ins it reviews, escalating the
-scary ones to you. A red **YOLO** badge shows when it's on; `/auto` and `/yolo` are never on
-together. → [Which mode to use](docs/subagents.md#session-modes)
+scary ones to you.
+
+`/auto` and `/yolo` are never on together. → [How the modes work](docs/subagents.md#session-modes)
 
 ## One connection, every direction
 
