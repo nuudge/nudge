@@ -938,6 +938,12 @@ mod tests {
             assert!(text.contains(key), "{key} missing:\n{text}");
         }
 
+        assert_eq!(
+            text.matches("│/model ").count(),
+            1,
+            "the catalog's /model folds into the local one:\n{text}"
+        );
+
         app.handle_key(press(KeyCode::Char('q')), &tx);
         assert!(app.help_open, "only Esc closes it");
         app.handle_key(press(KeyCode::Esc), &tx);

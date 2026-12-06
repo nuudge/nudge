@@ -341,9 +341,13 @@ impl App {
         let catalog = self
             .commands
             .iter()
-            .map(|c| match c.usage.split_once(" — ") {
-                Some((usage, what)) => (usage.to_string(), what.to_string()),
-                None => (c.usage.clone(), String::new()),
+            .filter(|c| !LOCAL_COMMANDS.iter().any(|(name, _)| *name == c.name))
+            .map(|c| {
+                let what = c
+                    .usage
+                    .split_once(" — ")
+                    .map_or(&*c.usage, |(_, what)| what);
+                (c.name.clone(), what.to_string())
             });
         let commands: Vec<(String, String)> = LOCAL_COMMANDS
             .iter()
@@ -663,9 +667,11 @@ impl App {
         }
 
         if self.help_open {
-            let popup = centered_rect(70, 90, f.area());
+            let popup = centered_rect(90, 90, f.area());
             f.render_widget(Clear, popup);
-            let para = Paragraph::new(self.help_lines()).block(self.panel("Help"));
+            let para = Paragraph::new(self.help_lines())
+                .wrap(Wrap { trim: false })
+                .block(self.panel("Help"));
             f.render_widget(para, popup);
         }
 
@@ -772,7 +778,10 @@ const TIPS: [(&str, &str); 6] = [
 
 // Handled by the TUI itself; everything else in /help comes from the daemon's catalog.
 const LOCAL_COMMANDS: [(&str, &str); 5] = [
-    ("/model", "pick a model from a list"),
+    (
+        "/model",
+        "pick a model from a list; /model <id> switches directly",
+    ),
     (
         "/background, /bg",
         "detach this terminal and continue on your phone",
