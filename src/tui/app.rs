@@ -1,5 +1,5 @@
 use crate::config::InputMode;
-use crate::core::{HandoffStatus, SessionChoice};
+use crate::core::{HandoffStatus, SenderRole, SessionChoice};
 
 use super::theme::Theme;
 use super::vim::Vim;
@@ -10,6 +10,7 @@ pub(super) enum LogEntry {
     User {
         text: String,
         sender: String,
+        role: SenderRole,
     },
     Assistant(String),
     Thinking(String),

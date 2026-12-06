@@ -5,9 +5,9 @@ use tokio::sync::mpsc;
 
 use super::supervision::peer_notice;
 use super::{AgentConfig, AgentIo, Backend, LoopInput, run_agent};
-use crate::core::events::{AgentEvent, ControllerEvent, UiEvent};
+use crate::core::events::{AgentEvent, ControllerEvent, SenderRole, UiEvent};
 use crate::core::host::Controller;
-use crate::core::identity::{ClientIdentity, ClientKind};
+use crate::core::identity::{Author, ClientIdentity, ClientKind};
 use crate::core::peer::{PeerFactory, PeerRegistration, PeerSet, SpawnRequest};
 use crate::core::session::{Session, SessionMode};
 use crate::core::store::{SessionState, SessionStore};
@@ -187,6 +187,15 @@ fn mk_session() -> (Session, PathBuf) {
     let store = SessionStore::open(&dir.join("nudge.db")).unwrap();
     let session = Session::create(dir.clone(), store).unwrap();
     (session, dir)
+}
+
+// The role the broker would derive for this identity.
+fn author(who: ClientIdentity) -> Author {
+    let role = match who.kind {
+        ClientKind::Human => SenderRole::Supervisor,
+        ClientKind::Agent => SenderRole::Peer,
+    };
+    Author { who, role }
 }
 
 fn agent_who(name: &str) -> ClientIdentity {
@@ -1300,7 +1309,7 @@ async fn peer_message_is_attributed_in_the_transcript() {
 
     ui_tx
         .send((
-            Some(agent_who("child-1")),
+            Some(author(agent_who("child-1"))),
             UiEvent::UserMessage {
                 text: "task done".into(),
             },
@@ -1352,7 +1361,7 @@ async fn human_message_stays_bare_in_the_transcript() {
 
     ui_tx
         .send((
-            Some(ClientIdentity::human("alice")),
+            Some(author(ClientIdentity::human("alice"))),
             UiEvent::UserMessage { text: "hi".into() },
         ))
         .await
@@ -1863,6 +1872,7 @@ fn resume_messages_applies_attribution_from_persisted_sender() {
     let entries = vec![
         LoggedMessage {
             message: user("do it"),
+            sender_role: None,
             sender: Some(ClientIdentity {
                 kind: ClientKind::Agent,
                 name: "child-x".into(),
@@ -1872,10 +1882,12 @@ fn resume_messages_applies_attribution_from_persisted_sender() {
         },
         LoggedMessage {
             message: user("hello"),
+            sender_role: None,
             sender: Some(ClientIdentity::human("alice")),
         },
         LoggedMessage {
             message: user("[message from peer old]\nlegacy"),
+            sender_role: None,
             sender: None,
         },
     ];
@@ -1895,10 +1907,12 @@ fn resume_messages_applies_attribution_from_persisted_sender() {
     let solo = vec![
         LoggedMessage {
             message: user("just me"),
+            sender_role: None,
             sender: Some(ClientIdentity::human("alice")),
         },
         LoggedMessage {
             message: user("still me"),
+            sender_role: None,
             sender: Some(ClientIdentity::human("alice")),
         },
     ];
@@ -2387,13 +2401,16 @@ async fn consecutive_same_sender_messages_coalesce_into_one_turn() {
     let who = agent_who("child-1");
     ui_tx
         .send((
-            Some(who.clone()),
+            Some(author(who.clone())),
             UiEvent::UserMessage { text: "one".into() },
         ))
         .await
         .unwrap();
     ui_tx
-        .send((Some(who), UiEvent::UserMessage { text: "two".into() }))
+        .send((
+            Some(author(who)),
+            UiEvent::UserMessage { text: "two".into() },
+        ))
         .await
         .unwrap();
 
@@ -2446,7 +2463,7 @@ async fn different_sender_messages_are_not_coalesced() {
 
     ui_tx
         .send((
-            Some(agent_who("alice")),
+            Some(author(agent_who("alice"))),
             UiEvent::UserMessage {
                 text: "from-a".into(),
             },
@@ -2455,7 +2472,7 @@ async fn different_sender_messages_are_not_coalesced() {
         .unwrap();
     ui_tx
         .send((
-            Some(agent_who("bob")),
+            Some(author(agent_who("bob"))),
             UiEvent::UserMessage {
                 text: "from-b".into(),
             },
@@ -4210,7 +4227,7 @@ async fn an_edge_queued_with_the_task_is_usable_from_the_first_request() {
             .unwrap();
         ui_tx
             .send((
-                Some(agent_who("parent")),
+                Some(author(agent_who("parent"))),
                 UiEvent::UserMessage {
                     text: "task".into(),
                 },

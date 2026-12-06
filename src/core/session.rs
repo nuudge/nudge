@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-use crate::core::identity::ClientIdentity;
+use crate::core::events::SenderRole;
+use crate::core::identity::{Author, ClientIdentity};
 use crate::core::store::{SessionState, SessionStore};
 use crate::llm::{ContentBlock, Message};
 
@@ -21,7 +22,7 @@ pub struct Session {
     store: SessionStore,
     // The in-flight turn's entries, flushed on `commit` or dropped on `rollback`, so the
     // store only ever holds the committed prefix the live model kept.
-    staged: Vec<(Message, Option<ClientIdentity>)>,
+    staged: Vec<(Message, Option<Author>)>,
 }
 
 // Stored text is clean: attribution (peer prefix, UI stamp) is derived from `sender`
@@ -29,6 +30,8 @@ pub struct Session {
 pub struct LoggedMessage {
     pub message: Message,
     pub sender: Option<ClientIdentity>,
+    // `None` for messages logged before roles were recorded.
+    pub sender_role: Option<SenderRole>,
 }
 
 pub struct Resumed {
@@ -75,6 +78,7 @@ impl Session {
             entries.push(LoggedMessage {
                 message,
                 sender: msg_row.sender,
+                sender_role: msg_row.sender_role,
             });
         }
 
@@ -105,6 +109,7 @@ impl Session {
             entries.push(LoggedMessage {
                 message,
                 sender: None,
+                sender_role: None,
             });
         }
 
@@ -136,14 +141,14 @@ impl Session {
 
     // `message` must be the clean, unattributed form (see `LoggedMessage`). Serialized
     // once and stored byte-exact, which the floating cache breakpoint depends on.
-    pub fn log_from(&mut self, message: &Message, sender: Option<&ClientIdentity>) -> Result<i64> {
+    pub fn log_from(&mut self, message: &Message, sender: Option<&Author>) -> Result<i64> {
         let content = serde_json::to_string(message).context("serializing message")?;
         self.store
             .append_message(&self.id, &message.role, &content, sender)
     }
 
     // `message` must be the clean, unattributed form (see `LoggedMessage`).
-    pub fn stage(&mut self, message: &Message, sender: Option<&ClientIdentity>) {
+    pub fn stage(&mut self, message: &Message, sender: Option<&Author>) {
         self.staged.push((message.clone(), sender.cloned()));
     }
 
@@ -273,7 +278,11 @@ mod tests {
             session_id: None,
             task: None,
         };
-        s.log_from(&text_msg("user", "clean text"), Some(&who))
+        let author = Author {
+            who,
+            role: SenderRole::Supervised,
+        };
+        s.log_from(&text_msg("user", "clean text"), Some(&author))
             .unwrap();
         s.log_from(&text_msg("assistant", "ok"), None).unwrap();
 
@@ -289,6 +298,7 @@ mod tests {
             .expect("sender persisted");
         assert_eq!(sender.name, "child-abc");
         assert_eq!(sender.kind, ClientKind::Agent);
+        assert_eq!(resumed.entries[0].sender_role, Some(SenderRole::Supervised));
         assert!(resumed.entries[1].sender.is_none());
 
         std::fs::remove_file(&db).ok();

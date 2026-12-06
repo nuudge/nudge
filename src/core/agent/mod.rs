@@ -2,7 +2,7 @@ use anyhow::Result;
 
 use super::events::{AgentEvent, UiEvent};
 use crate::core::host::BrokerHandle;
-use crate::core::identity::ClientIdentity;
+use crate::core::identity::Author;
 use crate::core::peer::{
     PeerDialer, PeerFactory, PeerRegistration, PeerSet, Registered, SessionLister,
 };
@@ -191,10 +191,10 @@ async fn run_loop<P: Provider, B: Backend>(
 
         // The log stores clean text + sender; only the model-facing copy is attributed.
         tracing::info!(
-            sender = who.as_ref().map_or("-", |w| w.name.as_str()),
+            sender = who.as_ref().map_or("-", |a| a.who.name.as_str()),
             sender_session = who
                 .as_ref()
-                .and_then(|w| w.session_id.as_deref())
+                .and_then(|a| a.who.session_id.as_deref())
                 .map(tracing::field::display),
             "turn started"
         );
@@ -204,7 +204,7 @@ async fn run_loop<P: Provider, B: Backend>(
         });
         session.stage(messages.last().unwrap(), who.as_ref());
         attribute_message(
-            who.as_ref(),
+            who.as_ref().map(|a| &a.who),
             messages.last_mut().unwrap(),
             multi_driver.load(std::sync::atomic::Ordering::Relaxed),
         );
@@ -447,7 +447,7 @@ async fn run_loop<P: Provider, B: Backend>(
             messages.push(assistant_msg);
 
             // After a denial, wait for guidance and send it in the same tool_results turn.
-            let mut guidance_sender: Option<ClientIdentity> = None;
+            let mut guidance_sender: Option<Author> = None;
             if denied {
                 let _ = agent_tx.send(AgentEvent::TurnComplete).await;
                 emit_session_info_if_changed(
@@ -508,7 +508,7 @@ async fn run_loop<P: Provider, B: Backend>(
             };
             session.stage(&user_msg, guidance_sender.as_ref());
             attribute_message(
-                guidance_sender.as_ref(),
+                guidance_sender.as_ref().map(|a| &a.who),
                 &mut user_msg,
                 multi_driver.load(std::sync::atomic::Ordering::Relaxed),
             );
@@ -566,9 +566,9 @@ async fn run_loop<P: Provider, B: Backend>(
 }
 
 // Two unstamped (None) senders count as the same.
-fn same_sender(a: &Option<ClientIdentity>, b: &Option<ClientIdentity>) -> bool {
+fn same_sender(a: &Option<Author>, b: &Option<Author>) -> bool {
     match (a, b) {
-        (Some(x), Some(y)) => x.name == y.name,
+        (Some(x), Some(y)) => x.who.name == y.who.name,
         (None, None) => true,
         _ => false,
     }

@@ -2,7 +2,8 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
-use crate::core::identity::{ClientIdentity, ClientKind};
+use crate::core::events::SenderRole;
+use crate::core::identity::{Author, ClientIdentity, ClientKind};
 use crate::core::session::SessionMode;
 
 // Bump only for changes an older binary can't safely ignore: `open` refuses a newer
@@ -60,6 +61,7 @@ pub struct MessageRow {
     pub timestamp: String,
     pub content: String,
     pub sender: Option<ClientIdentity>,
+    pub sender_role: Option<SenderRole>,
 }
 
 #[derive(Debug, Clone)]
@@ -338,7 +340,7 @@ impl SessionStore {
         session_id: &str,
         role: &str,
         content_json: &str,
-        sender: Option<&ClientIdentity>,
+        sender: Option<&Author>,
     ) -> Result<i64> {
         let now = now();
         let tx = self
@@ -355,18 +357,19 @@ impl SessionStore {
         tx.execute(
             "INSERT INTO messages
                (session_id, ordinal, timestamp, role, content,
-                sender_kind, sender_name, sender_session_id, sender_task)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                sender_kind, sender_name, sender_session_id, sender_task, sender_role)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 session_id,
                 ordinal,
                 now,
                 role,
                 content_json,
-                sender.map(|s| kind_str(&s.kind)),
-                sender.map(|s| s.name.as_str()),
-                sender.and_then(|s| s.session_id.as_deref()),
-                sender.and_then(|s| s.task.as_deref()),
+                sender.map(|s| kind_str(&s.who.kind)),
+                sender.map(|s| s.who.name.as_str()),
+                sender.and_then(|s| s.who.session_id.as_deref()),
+                sender.and_then(|s| s.who.task.as_deref()),
+                sender.map(|s| role_str(s.role)),
             ],
         )
         .with_context(|| format!("appending message to session {session_id}"))?;
@@ -384,7 +387,7 @@ impl SessionStore {
             .conn
             .prepare(
                 "SELECT ordinal, timestamp, content,
-                        sender_kind, sender_name, sender_session_id, sender_task
+                        sender_kind, sender_name, sender_session_id, sender_task, sender_role
                  FROM messages
                  WHERE session_id = ?1 AND superseded = 0
                  ORDER BY ordinal",
@@ -409,7 +412,7 @@ impl SessionStore {
             .conn
             .prepare(
                 "SELECT ordinal, timestamp, content,
-                        sender_kind, sender_name, sender_session_id, sender_task,
+                        sender_kind, sender_name, sender_session_id, sender_task, sender_role,
                         role, superseded
                  FROM messages
                  WHERE session_id = ?1 AND (?3 OR superseded = 0)
@@ -420,8 +423,8 @@ impl SessionStore {
             .query_map(params![session_id, limit, include_superseded], |r| {
                 Ok(InspectRow {
                     row: message_row(r)?,
-                    role: r.get(7)?,
-                    superseded: r.get::<_, i64>(8)? != 0,
+                    role: r.get(8)?,
+                    superseded: r.get::<_, i64>(9)? != 0,
                 })
             })
             .context("querying transcript tail")?
@@ -443,7 +446,7 @@ impl SessionStore {
             .conn
             .prepare(
                 "SELECT ordinal, timestamp, content,
-                        sender_kind, sender_name, sender_session_id, sender_task,
+                        sender_kind, sender_name, sender_session_id, sender_task, sender_role,
                         role, superseded
                  FROM messages
                  WHERE session_id = ?1 AND ordinal >= ?2 AND (?4 OR superseded = 0)
@@ -454,8 +457,8 @@ impl SessionStore {
             .query_map(params![session_id, start, limit, include_superseded], |r| {
                 Ok(InspectRow {
                     row: message_row(r)?,
-                    role: r.get(7)?,
-                    superseded: r.get::<_, i64>(8)? != 0,
+                    role: r.get(8)?,
+                    superseded: r.get::<_, i64>(9)? != 0,
                 })
             })
             .context("querying transcript window")?
@@ -652,6 +655,14 @@ fn kind_str(kind: &ClientKind) -> &'static str {
     }
 }
 
+fn role_str(role: SenderRole) -> &'static str {
+    match role {
+        SenderRole::Supervisor => "supervisor",
+        SenderRole::Supervised => "supervised",
+        SenderRole::Peer => "peer",
+    }
+}
+
 fn session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
     let state: String = r.get(6)?;
     Ok(SessionRow {
@@ -690,32 +701,46 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
             task: r.get(6)?,
         }),
     };
+    let sender_role = match r.get::<_, Option<String>>(7)?.as_deref() {
+        None => None,
+        Some("supervisor") => Some(SenderRole::Supervisor),
+        Some("supervised") => Some(SenderRole::Supervised),
+        Some("peer") => Some(SenderRole::Peer),
+        Some(other) => {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                7,
+                rusqlite::types::Type::Text,
+                anyhow::anyhow!("unknown sender role in store: {other:?}").into(),
+            ));
+        }
+    };
     Ok(MessageRow {
         ordinal: r.get(0)?,
         timestamp: r.get(1)?,
         content: r.get(2)?,
         sender,
+        sender_role,
     })
 }
 
 // SCHEMA carries these too, for fresh databases.
 fn add_missing_columns(conn: &Connection) -> Result<()> {
-    const ADDED: &[(&str, &str)] = &[
-        ("auto", "INTEGER NOT NULL DEFAULT 0"),
-        ("yolo", "INTEGER NOT NULL DEFAULT 0"),
+    const ADDED: &[(&str, &str, &str)] = &[
+        ("sessions", "auto", "INTEGER NOT NULL DEFAULT 0"),
+        ("sessions", "yolo", "INTEGER NOT NULL DEFAULT 0"),
+        ("messages", "sender_role", "TEXT"),
     ];
-    let mut stmt = conn
-        .prepare("SELECT name FROM pragma_table_info('sessions')")
-        .context("reading sessions columns")?;
-    let existing: Vec<String> = stmt
-        .query_map([], |r| r.get(0))
-        .context("reading sessions columns")?
-        .collect::<rusqlite::Result<_>>()
-        .context("reading sessions columns")?;
-    for (name, decl) in ADDED {
-        if !existing.iter().any(|c| c == name) {
-            conn.execute_batch(&format!("ALTER TABLE sessions ADD COLUMN {name} {decl}"))
-                .with_context(|| format!("adding sessions.{name}"))?;
+    for (table, name, decl) in ADDED {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                params![table, name],
+                |r| r.get(0),
+            )
+            .with_context(|| format!("reading {table} columns"))?;
+        if !exists {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {decl}"))
+                .with_context(|| format!("adding {table}.{name}"))?;
         }
     }
     Ok(())
@@ -753,6 +778,7 @@ CREATE TABLE messages (
     sender_name       TEXT,
     sender_session_id TEXT,
     sender_task       TEXT,
+    sender_role       TEXT,
     superseded        INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session_id, ordinal)
 );
@@ -855,6 +881,38 @@ mod tests {
         assert_eq!(version, "1");
         drop(s);
         SessionStore::open(&path).expect("reopening after the columns exist is a no-op");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn open_adds_sender_role_and_old_rows_read_as_unknown() {
+        let path = temp_db();
+        {
+            let conn = Connection::open(&path).unwrap();
+            let without_role = SCHEMA.replace("    sender_role       TEXT,\n", "");
+            assert_ne!(without_role, SCHEMA, "the replace must strip the column");
+            conn.execute_batch(&without_role).unwrap();
+            conn.execute_batch(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', '1');
+                 INSERT INTO sessions (id, cwd, created, last_activity) VALUES ('old', '/p', 't', 't');
+                 INSERT INTO messages (session_id, ordinal, timestamp, role, content, sender_kind, sender_name)
+                 VALUES ('old', 0, 't', 'user', '{}', 'agent', 'child');",
+            )
+            .unwrap();
+        }
+        let mut s = SessionStore::open(&path).unwrap();
+        let author = Author {
+            who: ClientIdentity::human("alice"),
+            role: SenderRole::Supervisor,
+        };
+        s.append_message("old", "user", "{}", Some(&author))
+            .unwrap();
+        let rows = s.load_transcript("old").unwrap();
+        assert_eq!(rows[0].sender.as_ref().unwrap().name, "child");
+        assert_eq!(rows[0].sender_role, None);
+        assert_eq!(rows[1].sender_role, Some(SenderRole::Supervisor));
+        drop(s);
+        SessionStore::open(&path).expect("reopening after the column exists is a no-op");
         std::fs::remove_file(&path).ok();
     }
 
@@ -973,7 +1031,14 @@ mod tests {
             session_id: Some("child-session".into()),
             task: Some("do a thing".into()),
         };
-        assert_eq!(s.append_message("a", "user", "{}", Some(&who)).unwrap(), 0);
+        let author = Author {
+            who,
+            role: SenderRole::Supervised,
+        };
+        assert_eq!(
+            s.append_message("a", "user", "{}", Some(&author)).unwrap(),
+            0
+        );
         assert_eq!(s.append_message("a", "assistant", "{}", None).unwrap(), 1);
 
         let rows = s.load_transcript("a").unwrap();
@@ -982,7 +1047,9 @@ mod tests {
         assert_eq!(sender.name, "child-abc");
         assert_eq!(sender.session_id.as_deref(), Some("child-session"));
         assert_eq!(sender.task.as_deref(), Some("do a thing"));
+        assert_eq!(rows[0].sender_role, Some(SenderRole::Supervised));
         assert!(rows[1].sender.is_none());
+        assert_eq!(rows[1].sender_role, None);
     }
 
     #[test]

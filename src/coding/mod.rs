@@ -2,10 +2,10 @@ use anyhow::{Context, Result};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 
-use crate::core::ControllerEvent;
 use crate::core::reference::{self, Candidate};
 use crate::core::session::{LoggedMessage, Resumed, Session};
 use crate::core::store::{SessionRow, SessionStore};
+use crate::core::{ClientKind, ControllerEvent, SenderRole};
 use crate::llm::{
     CODE_EXECUTION_NOTICE, ContentBlock, WEB_FETCH_TOOL, WEB_SEARCH_TOOL, merge_text_runs,
     ran_code_execution, web_fetch_result, web_fetch_url, web_search_query, web_search_results,
@@ -49,6 +49,12 @@ pub fn replay_events(entries: &[LoggedMessage], dropped: usize) -> Vec<Controlle
                                     .as_ref()
                                     .map(|w| w.name.clone())
                                     .unwrap_or_default(),
+                                role: entry.sender_role.unwrap_or(
+                                    match entry.sender.as_ref().map(|w| &w.kind) {
+                                        Some(ClientKind::Agent) => SenderRole::Peer,
+                                        _ => SenderRole::Supervisor,
+                                    },
+                                ),
                             });
                         }
                         ContentBlock::ToolResult {
@@ -340,37 +346,54 @@ mod tests {
     use crate::llm::Message;
 
     #[test]
-    fn replay_seeds_sender_from_entry_metadata() {
+    fn replay_seeds_sender_and_role_from_entry_metadata() {
         let user = |text: &str| Message {
             role: "user".into(),
             content: vec![ContentBlock::Text { text: text.into() }],
         };
+        let agent = ClientIdentity {
+            kind: crate::core::ClientKind::Agent,
+            name: "child".into(),
+            session_id: None,
+            task: None,
+        };
+        let entry = |text: &str, sender: Option<ClientIdentity>, sender_role| LoggedMessage {
+            message: user(text),
+            sender,
+            sender_role,
+        };
         let entries = vec![
-            LoggedMessage {
-                message: user("hi"),
-                sender: Some(ClientIdentity::human("alice")),
-            },
-            LoggedMessage {
-                message: user("legacy"),
-                sender: None,
-            },
+            entry(
+                "hi",
+                Some(ClientIdentity::human("alice")),
+                Some(SenderRole::Supervisor),
+            ),
+            entry("done", Some(agent.clone()), Some(SenderRole::Supervised)),
+            entry("old human", Some(ClientIdentity::human("bob")), None),
+            entry("old agent", Some(agent), None),
+            entry("legacy", None, None),
         ];
 
         let events = replay_events(&entries, 0);
-        match &events[0] {
-            ControllerEvent::UserMessage { text, sender } => {
-                assert_eq!(text, "hi");
-                assert_eq!(sender, "alice");
-            }
-            other => panic!("expected attributed UserMessage, got {other:?}"),
-        }
-        match &events[1] {
-            ControllerEvent::UserMessage { text, sender } => {
-                assert_eq!(text, "legacy");
-                assert_eq!(sender, "");
-            }
-            other => panic!("expected unattributed UserMessage, got {other:?}"),
-        }
+        let got: Vec<(&str, &str, SenderRole)> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                ControllerEvent::UserMessage { text, sender, role } => {
+                    Some((text.as_str(), sender.as_str(), *role))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("hi", "alice", SenderRole::Supervisor),
+                ("done", "child", SenderRole::Supervised),
+                ("old human", "bob", SenderRole::Supervisor),
+                ("old agent", "child", SenderRole::Peer),
+                ("legacy", "", SenderRole::Supervisor),
+            ]
+        );
         assert!(matches!(events.last(), Some(ControllerEvent::TurnComplete)));
     }
 
@@ -400,6 +423,7 @@ mod tests {
                 ],
             },
             sender: None,
+            sender_role: None,
         }];
 
         let events: Vec<String> = replay_events(&entries, 0)
@@ -462,6 +486,7 @@ mod tests {
                 content,
             },
             sender: None,
+            sender_role: None,
         }];
 
         let events: Vec<String> = replay_events(&entries, 0)

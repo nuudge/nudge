@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 
 use crate::core::events::{AgentEvent, McpServerInfo, ModelInfo, UiEvent};
 use crate::core::host::BrokerHandle;
-use crate::core::identity::ClientIdentity;
+use crate::core::identity::Author;
 use crate::core::peer::{PeerDialer, PeerFactory, PeerRegistration, PeerSet, SessionLister};
 use crate::llm::SystemBlock;
 
@@ -54,7 +54,7 @@ pub trait Backend {
 
 // The broker stamps the identity from its registry (a client never claims its own), so
 // the loop can trust it. `None` marks broker-internal sends such as the final Quit.
-pub type LoopInput = (Option<ClientIdentity>, UiEvent);
+pub type LoopInput = (Option<Author>, UiEvent);
 
 // `peers` are agents this loop is a client of; `peer_register_rx` delivers ones added at
 // runtime (e.g. a spawned child).

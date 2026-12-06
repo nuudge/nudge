@@ -40,7 +40,9 @@ macro_rules! roles {
 }
 
 roles!(
-    user,
+    sender_supervisor,
+    sender_supervised,
+    sender_peer,
     assistant,
     thinking,
     pending,
@@ -265,7 +267,7 @@ mod tests {
     fn builtins_use_the_catppuccin_palette() {
         let mocha = Theme::builtin(true);
         assert_eq!(
-            mocha.user,
+            mocha.sender_supervisor,
             Style::default()
                 .fg(rgb(0x89b4fa))
                 .add_modifier(Modifier::BOLD)
@@ -290,29 +292,36 @@ mod tests {
 
         let latte = Theme::builtin(false);
         assert_eq!(latte.muted, Style::default().fg(rgb(0x8c8fa1)));
-        assert_eq!(latte.md_marker, Style::default().fg(rgb(0x179299)));
+        assert_eq!(latte.md_marker, Style::default().fg(rgb(0x04a5e5)));
         assert_eq!(latte.badge_owner.fg, Some(rgb(0xeff1f5)));
         assert_eq!(latte.badge_owner.bg, Some(rgb(0x40a02b)));
+
+        let bold = |hex| Style::default().fg(rgb(hex)).add_modifier(Modifier::BOLD);
+        assert_eq!(mocha.sender_supervisor, bold(0x89b4fa));
+        assert_eq!(mocha.sender_supervised, bold(0x94e2d5));
+        assert_eq!(mocha.sender_peer, bold(0xf5c2e7));
+        assert_eq!(latte.sender_supervisor, bold(0x1e66f5));
+        assert_eq!(latte.sender_supervised, bold(0x179299));
+        assert_eq!(latte.sender_peer, bold(0xea76cb));
     }
 
     #[test]
     fn a_user_role_replaces_only_that_role_entirely() {
         let builtin = Theme::builtin(true);
-        let t = with("[user]\nfg = \"green\"\n", true).unwrap();
-        assert_eq!(t.user, Style::default().fg(Color::Green));
+        let t = with("[sender_supervisor]\nfg = \"green\"\n", true).unwrap();
+        assert_eq!(t.sender_supervisor, Style::default().fg(Color::Green));
         assert_eq!(t.assistant, builtin.assistant);
         assert_eq!(t.gradient, builtin.gradient);
     }
 
     #[test]
     fn the_mode_section_beats_top_level_and_the_other_mode_is_ignored() {
-        let user =
-            "[user]\nfg = \"green\"\n[dark.user]\nfg = \"red\"\n[light.muted]\nfg = \"blue\"\n";
+        let user = "[sender_supervisor]\nfg = \"green\"\n[dark.sender_supervisor]\nfg = \"red\"\n[light.muted]\nfg = \"blue\"\n";
         let dark = with(user, true).unwrap();
-        assert_eq!(dark.user, Style::default().fg(Color::Red));
+        assert_eq!(dark.sender_supervisor, Style::default().fg(Color::Red));
         assert_eq!(dark.muted, Theme::builtin(true).muted);
         let light = with(user, false).unwrap();
-        assert_eq!(light.user, Style::default().fg(Color::Green));
+        assert_eq!(light.sender_supervisor, Style::default().fg(Color::Green));
         assert_eq!(light.muted, Style::default().fg(Color::Blue));
 
         let t = with("dark.gradient = [\"#000000\", \"#ffffff\"]\n", true).unwrap();
@@ -339,16 +348,22 @@ mod tests {
     fn errors_name_the_offending_key() {
         let err = |toml: &str| format!("{:#}", with(toml, true).unwrap_err());
         assert!(err("[usr]\nfg = \"red\"\n").contains("unknown role `usr`"));
-        assert!(err("[user]\ncolour = \"red\"\n").contains("unknown key `user.colour`"));
-        let bad_color = err("[user]\nfg = \"purpel\"\n");
         assert!(
-            bad_color.contains("`user.fg`") && bad_color.contains("purpel"),
+            err("[sender_supervisor]\ncolour = \"red\"\n")
+                .contains("unknown key `sender_supervisor.colour`")
+        );
+        let bad_color = err("[sender_supervisor]\nfg = \"purpel\"\n");
+        assert!(
+            bad_color.contains("`sender_supervisor.fg`") && bad_color.contains("purpel"),
             "{bad_color}"
         );
-        assert!(err("[user]\nfg = 300\n").contains("`user.fg`"));
-        assert!(err("[user]\nbold = \"yes\"\n").contains("`user.bold`"));
+        assert!(err("[sender_supervisor]\nfg = 300\n").contains("`sender_supervisor.fg`"));
+        assert!(err("[sender_supervisor]\nbold = \"yes\"\n").contains("`sender_supervisor.bold`"));
         assert!(err("[dark.usr]\nfg = \"red\"\n").contains("unknown role `dark.usr`"));
-        assert!(err("[light.user]\nfg = \"purpel\"\n").contains("`light.user.fg`"));
+        assert!(
+            err("[light.sender_supervisor]\nfg = \"purpel\"\n")
+                .contains("`light.sender_supervisor.fg`")
+        );
     }
 
     #[test]
@@ -378,7 +393,11 @@ mod tests {
         let mut t = Theme::builtin(true);
         let gradient = t.gradient.clone();
         t.downgrade_to_256();
-        assert!(matches!(t.user.fg, Some(Color::Indexed(_))), "{:?}", t.user);
+        assert!(
+            matches!(t.sender_supervisor.fg, Some(Color::Indexed(_))),
+            "{:?}",
+            t.sender_supervisor
+        );
         assert!(matches!(t.badge_owner.bg, Some(Color::Indexed(_))));
         assert_eq!(t.gradient, gradient);
     }

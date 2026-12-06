@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 
-use super::events::{ControllerEvent, UiEvent};
+use super::events::{ControllerEvent, SenderRole, UiEvent};
 use super::host::{BrokerHandle, Controller};
 use super::identity::ClientIdentity;
 use super::profile::ClientProfile;
@@ -121,6 +121,16 @@ impl PeerRegistration {
             ClientProfile::agent_peer()
         } else {
             ClientProfile::agent()
+        }
+    }
+
+    // B's messages to A over the return edge. Only this side knows B is supervised: the
+    // profile alone can't tell a child from a plain peer.
+    pub fn back_role(supervised: bool) -> SenderRole {
+        if supervised {
+            SenderRole::Supervised
+        } else {
+            SenderRole::Peer
         }
     }
 }

@@ -57,7 +57,7 @@ impl App {
                 });
                 self.auto_scroll = true;
             }
-            ControllerEvent::UserMessage { text, sender } => {
+            ControllerEvent::UserMessage { text, sender, role } => {
                 // Rendered from the broker's echo, so live input and replay share one path;
                 // history takes messages from the same path, so each lands exactly once.
                 if sender == self.self_name {
@@ -67,7 +67,7 @@ impl App {
                         self.push_history(text.clone());
                     }
                 }
-                self.push(LogEntry::User { text, sender });
+                self.push(LogEntry::User { text, sender, role });
                 self.push(LogEntry::Blank);
                 self.auto_scroll = true;
             }

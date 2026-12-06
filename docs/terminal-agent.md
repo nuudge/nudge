@@ -179,7 +179,7 @@ both modes; roles under `dark.` or `light.` apply in that mode only and win over
 level:
 
 ```toml
-[user]          # your messages, in both modes
+[sender_peer]   # messages from other agents, in both modes
 fg = "#e5c07b"
 bold = true
 
@@ -195,6 +195,12 @@ roles you don't set keep their defaults. A role takes `fg` and `bg` colors and `
 [`src/tui/themes/mocha.toml`](../src/tui/themes/mocha.toml) is the full role list, and
 [`latte.toml`](../src/tui/themes/latte.toml) sets the same roles. An unknown role or key, or
 a bad color, stops nudge at startup with an error naming the file and the key.
+
+A message's sender prefix is colored by how the sender relates to the session you're viewing:
+`sender_supervisor` for you, any other human, or the agent supervising the session (blue);
+`sender_supervised` for an agent the session supervises (teal); and `sender_peer` for any
+other agent (pink). Messages logged before these roles existed are shown by sender kind on
+`--resume`: humans as supervisors, agents as peers.
 
 When `COLORTERM` isn't `truecolor` or `24bit`, every `#rrggbb` color is shown as the nearest
 of the terminal's 256 colors, and the logo is drawn in one color instead of a gradient.
