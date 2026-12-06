@@ -560,6 +560,7 @@ mod tests {
             user_name: "u".into(),
             models: Vec::new(),
             input_mode: crate::config::InputMode::Standard,
+            splash: false,
         })
     }
 

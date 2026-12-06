@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use ratatui::layout::{Constraint, Direction, Layout, Position};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -18,7 +20,11 @@ use super::{MAX_INPUT_LINES, SPINNER_FRAMES};
 impl App {
     // `width` is the log viewport's inner width — collapsed lines truncate to it.
     fn render_log(&self, width: usize) -> Vec<Line<'static>> {
-        let mut out = Vec::new();
+        let mut out = if self.splash {
+            self.splash_lines(width)
+        } else {
+            Vec::new()
+        };
         for entry in &self.log {
             match entry {
                 LogEntry::Blank => out.push(Line::from("")),
@@ -164,6 +170,94 @@ impl App {
                 }
             }
         }
+        out
+    }
+
+    fn splash_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let muted = Style::default().fg(Color::DarkGray);
+        let accent = Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD);
+        let info: Vec<(&str, Style, bool)> = [
+            (concat!("v", env!("CARGO_PKG_VERSION")), accent, false),
+            (self.model.as_str(), muted, false),
+            (self.cwd_display.as_str(), muted, true),
+            (self.git_branch.as_deref().unwrap_or(""), muted, false),
+        ]
+        .into_iter()
+        .filter(|(s, ..)| !s.is_empty())
+        .collect();
+        let fit = |max: usize| -> Vec<Span<'static>> {
+            info.iter()
+                .map(|&(s, style, keep_tail)| {
+                    let s = if keep_tail {
+                        truncate_chars_left(s, max)
+                    } else {
+                        truncate_chars(s, max)
+                    };
+                    Span::styled(s, style)
+                })
+                .collect()
+        };
+        let indent = || Span::raw(" ".repeat(INDENT));
+        let below = |out: &mut Vec<Line<'static>>| {
+            let items = fit(width.saturating_sub(INDENT));
+            out.extend(items.into_iter().map(|s| Line::from(vec![indent(), s])));
+        };
+
+        let logo_width = LOGO[0].chars().count();
+        let mut out = Vec::new();
+        if width < INDENT + logo_width {
+            out.push(Line::from(vec![indent(), Span::styled("nudge", accent)]));
+            below(&mut out);
+        } else {
+            let logo = LOGO.iter().map(|row| {
+                let mut spans = vec![indent()];
+                if *TRUECOLOR {
+                    spans.extend(row.chars().enumerate().map(|(i, c)| {
+                        let t = i as f32 / (logo_width - 1) as f32;
+                        Span::styled(c.to_string(), Style::default().fg(gradient(t)))
+                    }));
+                } else {
+                    spans.push(Span::styled(*row, Style::default().fg(Color::Cyan)));
+                }
+                spans
+            });
+            let side_room = width - INDENT - logo_width;
+            if side_room >= INFO_GAP + 12 {
+                let longest = info.iter().map(|(s, ..)| s.chars().count()).max();
+                let items = fit(longest.unwrap_or(0).min(side_room - INFO_GAP));
+                for (i, mut spans) in logo.enumerate() {
+                    if let Some(item) = i.checked_sub(1).and_then(|i| items.get(i)) {
+                        spans.push(Span::raw(" ".repeat(INFO_GAP)));
+                        spans.push(item.clone());
+                    }
+                    out.push(Line::from(spans));
+                }
+            } else {
+                out.extend(logo.map(Line::from));
+                below(&mut out);
+            }
+        }
+
+        let key_width = TIPS
+            .iter()
+            .map(|(k, _)| k.chars().count())
+            .max()
+            .unwrap_or(0)
+            + 2;
+        let tips: Vec<String> = TIPS
+            .iter()
+            .map(|(key, what)| format!("{key:<key_width$}{what}"))
+            .collect();
+        let tips_width = tips.iter().map(|t| t.chars().count()).max().unwrap_or(0);
+        if INDENT + tips_width <= width {
+            out.push(Line::from(""));
+            for tip in tips {
+                out.push(Line::from(vec![indent(), Span::styled(tip, muted)]));
+            }
+        }
+        out.push(Line::from(""));
         out
     }
 
@@ -581,5 +675,199 @@ fn ago(secs: i64) -> String {
         60..3600 => format!("{}m ago", secs / 60),
         3600..86400 => format!("{}h ago", secs / 3600),
         _ => format!("{}d ago", secs / 86400),
+    }
+}
+
+const LOGO: [&str; 5] = [
+    "                    ██                ",
+    "██▀▀█▄  ██  ██  ▄█▀▀██  ▄█▀▀██  ▄█▀▀█▄",
+    "██  ██  ██  ██  ██  ██  ██  ██  ██▀▀▀▀",
+    "██  ██  ▀█▄▄██  ▀█▄▄██  ▀█▄▄██  ▀█▄▄▄▄",
+    "                        ▄▄▄▄█▀        ",
+];
+
+const INDENT: usize = 2;
+const INFO_GAP: usize = 3;
+
+const TIPS: [(&str, &str); 5] = [
+    ("/connect-peer", "connect to another agent session"),
+    ("/yolo · /auto", "switch session mode"),
+    ("/model", "switch model"),
+    ("Ctrl-G", "open the conversation in your editor"),
+    ("/background", "continue on your phone"),
+];
+
+static TRUECOLOR: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit"));
+
+// Cyan → blue → magenta.
+fn gradient(t: f32) -> Color {
+    const STOPS: [(f32, f32, f32); 3] = [
+        (0.0, 215.0, 255.0),
+        (95.0, 135.0, 255.0),
+        (215.0, 95.0, 255.0),
+    ];
+    let x = t.clamp(0.0, 1.0) * (STOPS.len() - 1) as f32;
+    let i = (x as usize).min(STOPS.len() - 2);
+    let f = x - i as f32;
+    let (a, b) = (STOPS[i], STOPS[i + 1]);
+    let mix = |p: f32, q: f32| (p + (q - p) * f) as u8;
+    Color::Rgb(mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+fn truncate_chars_left(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        s.to_string()
+    } else if max == 0 {
+        String::new()
+    } else {
+        std::iter::once('…')
+            .chain(s.chars().skip(n + 1 - max))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::app::UiConfig;
+    use super::*;
+
+    fn app(splash: bool) -> App {
+        let mut app = App::new(UiConfig {
+            session_id: "s".into(),
+            session_name: None,
+            auto: false,
+            model: "claude-x".into(),
+            thinking_display: "".into(),
+            pairing_qr: None,
+            pairing_code: None,
+            pairing_qr_watch: None,
+            pairing_code_watch: None,
+            pairing_qr_agent: None,
+            pairing_code_agent: None,
+            is_owner: true,
+            user_name: "u".into(),
+            models: Vec::new(),
+            input_mode: crate::config::InputMode::Standard,
+            yolo: false,
+            splash,
+        });
+        app.cwd_display = "~/proj".into();
+        app.git_branch = Some("main".into());
+        app
+    }
+
+    fn log_rows(app: &mut App, width: u16) -> Vec<String> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 20)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        (1..14)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
+    fn long_app() -> App {
+        let mut app = app(true);
+        app.model = "claude-sonnet-4-5-20250929".into();
+        app.cwd_display = "~/knowledge_base/LLMwiki-ai_agents/repos/nudge".into();
+        app.git_branch = Some("feat/yolo-mode".into());
+        app
+    }
+
+    #[test]
+    fn wide_log_shows_the_info_beside_the_logo_and_the_tips() {
+        let rows = log_rows(&mut app(true), 100);
+        let info = ["", VERSION, "claude-x", "~/proj", "main"];
+        for (row, (logo, item)) in rows.iter().zip(LOGO.iter().zip(info)) {
+            let gap = if item.is_empty() { "" } else { "   " };
+            assert_eq!(*row, format!("  {logo}{gap}{item}").trim_end());
+        }
+        assert!(rows[5].is_empty(), "{rows:#?}");
+        assert_eq!(rows[6], "  /connect-peer  connect to another agent session");
+        assert_eq!(rows[7], "  /yolo · /auto  switch session mode");
+        assert_eq!(rows[10], "  /background    continue on your phone");
+    }
+
+    #[test]
+    fn long_cwd_keeps_its_tail_and_long_model_its_head() {
+        let rows = log_rows(&mut long_app(), 100);
+        assert_eq!(
+            rows[2],
+            format!("  {}   claude-sonnet-4-5-20250929", LOGO[2])
+        );
+        assert_eq!(
+            rows[3],
+            format!(
+                "  {}   ~/knowledge_base/LLMwiki-ai_agents/repos/nudge",
+                LOGO[3]
+            )
+        );
+
+        let rows = log_rows(&mut long_app(), 60);
+        assert_eq!(rows[2], format!("  {}   claude-sonnet-4-…", LOGO[2]));
+        assert_eq!(rows[3], format!("  {}   …ents/repos/nudge", LOGO[3]));
+    }
+
+    #[test]
+    fn no_splash_leaves_the_log_empty() {
+        let rows = log_rows(&mut app(false), 100);
+        assert!(rows.iter().all(|r| r.is_empty()), "{rows:#?}");
+    }
+
+    #[test]
+    fn mid_width_log_puts_the_info_below_the_logo_and_drops_the_tips() {
+        let rows = log_rows(&mut app(true), 45);
+        for (row, logo) in rows.iter().zip(LOGO) {
+            assert_eq!(*row, format!("  {logo}").trim_end());
+        }
+        assert_eq!(
+            rows[5..9],
+            [
+                format!("  {VERSION}"),
+                "  claude-x".into(),
+                "  ~/proj".into(),
+                "  main".into()
+            ]
+        );
+        assert!(rows[9..].iter().all(|r| r.is_empty()), "{rows:#?}");
+    }
+
+    #[test]
+    fn narrow_log_falls_back_to_a_one_line_name() {
+        let rows = log_rows(&mut long_app(), 30);
+        assert_eq!(
+            rows[..5],
+            [
+                "  nudge".to_string(),
+                format!("  {VERSION}"),
+                "  claude-sonnet-4-5-20250929".into(),
+                "  …Mwiki-ai_agents/repos/nudge".into(),
+                "  feat/yolo-mode".into(),
+            ]
+        );
+        assert!(rows[5..].iter().all(|r| r.is_empty()), "{rows:#?}");
+    }
+
+    #[test]
+    fn splash_never_wraps() {
+        let app = long_app();
+        for width in [30, 39, 40, 45, 52, 53, 54, 55, 60, 100, 160] {
+            let lines = app.render_log(width);
+            assert!(lines.iter().all(|l| l.width() <= width), "{width}");
+            let rows = Paragraph::new(lines.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(width as u16);
+            assert_eq!(rows, lines.len(), "{width}");
+        }
     }
 }

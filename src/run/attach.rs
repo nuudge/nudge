@@ -35,6 +35,7 @@ pub async fn run(target: &str, cli: &Cli) -> Result<()> {
         // Filled from the host's Capabilities event so a guest shows the host's models.
         models: Vec::new(),
         input_mode: crate::config::input_mode()?,
+        splash: false,
     };
     // `connect` rather than the silent `SessionHandle::attach`: this runs before the
     // TUI owns the screen, so a connection failure can surface its cause here.

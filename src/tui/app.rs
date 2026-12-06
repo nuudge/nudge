@@ -107,6 +107,7 @@ pub(super) struct App {
     // Cosmetic only: the broker is multi-attach, so a guest can't reclaim anything.
     pub(super) is_owner: bool,
     pub(super) self_name: String,
+    pub(super) splash: bool,
     pub(super) quit: bool,
 }
 
@@ -128,6 +129,7 @@ pub struct UiConfig {
     pub user_name: String,
     pub models: Vec<(String, String)>,
     pub input_mode: InputMode,
+    pub splash: bool,
 }
 
 // Full is always minted when any pairing is; watch/agent may be absent.
@@ -192,6 +194,7 @@ impl App {
             handoff_status: None,
             is_owner: cfg.is_owner,
             self_name: cfg.user_name,
+            splash: cfg.splash,
             quit: false,
         }
     }
