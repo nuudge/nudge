@@ -1,5 +1,5 @@
-use crate::config::InputMode;
 use crate::core::events::CommandInfo;
+use crate::core::store::InputMode;
 use crate::core::{HandoffStatus, SenderRole, SessionChoice};
 
 use super::theme::Theme;
@@ -70,6 +70,7 @@ pub(super) struct App {
     pub(super) replay_skip: usize,
     // Some in vim input mode, where the editor state replaces `input` and `cursor`.
     pub(super) vim: Option<Vim>,
+    pub(super) save_input_mode: fn(InputMode) -> anyhow::Result<()>,
     // Empty = idle; non-empty drives the spinner.
     pub(super) status: String,
     pub(super) session_id: String,
@@ -136,6 +137,7 @@ pub struct UiConfig {
     pub user_name: String,
     pub models: Vec<(String, String)>,
     pub input_mode: InputMode,
+    pub save_input_mode: fn(InputMode) -> anyhow::Result<()>,
     pub splash: bool,
     pub theme: Theme,
 }
@@ -170,6 +172,7 @@ impl App {
             history_draft: String::new(),
             replay_skip: 0,
             vim: (cfg.input_mode == InputMode::Vim).then(Vim::new),
+            save_input_mode: cfg.save_input_mode,
             status: String::new(),
             session_id: cfg.session_id,
             session_name: cfg.session_name,

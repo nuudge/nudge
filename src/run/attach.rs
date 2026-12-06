@@ -34,7 +34,8 @@ pub async fn run(target: &str, cli: &Cli) -> Result<()> {
         user_name: who.name.clone(),
         // Filled from the host's Capabilities event so a guest shows the host's models.
         models: Vec::new(),
-        input_mode: crate::config::input_mode()?,
+        input_mode: coding::input_mode()?,
+        save_input_mode: coding::set_input_mode,
         splash: false,
         theme: tui::Theme::load(crate::config::theme_mode()?)?,
     };

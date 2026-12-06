@@ -780,7 +780,7 @@ const TIPS: [(&str, &str); 6] = [
 ];
 
 // Handled by the TUI itself; everything else in /help comes from the daemon's catalog.
-const LOCAL_COMMANDS: [(&str, &str); 5] = [
+const LOCAL_COMMANDS: [(&str, &str); 6] = [
     (
         "/model",
         "pick a model from a list; /model <id> switches directly",
@@ -790,6 +790,7 @@ const LOCAL_COMMANDS: [(&str, &str); 5] = [
         "detach this terminal and continue on your phone",
     ),
     ("/view", "open the conversation in your editor"),
+    ("/vim", "switch between vim and standard input (remembered)"),
     ("/help", "this list"),
     ("exit", "quit"),
 ];
@@ -865,7 +866,8 @@ mod tests {
             is_owner: true,
             user_name: "u".into(),
             models: Vec::new(),
-            input_mode: crate::config::InputMode::Standard,
+            input_mode: crate::core::store::InputMode::Standard,
+            save_input_mode: |_| Ok(()),
             yolo: false,
             splash,
             theme: super::super::theme::Theme::builtin(true),

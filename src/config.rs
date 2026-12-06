@@ -104,25 +104,6 @@ fn parse_web_search(raw: Option<&str>) -> Result<bool> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InputMode {
-    Standard,
-    Vim,
-}
-
-/// A free function so the keyless guest `--attach` path resolves it identically.
-pub fn input_mode() -> Result<InputMode> {
-    parse_input_mode(nonempty_var("NUDGE_INPUT").as_deref())
-}
-
-fn parse_input_mode(raw: Option<&str>) -> Result<InputMode> {
-    match raw {
-        None | Some("standard") => Ok(InputMode::Standard),
-        Some("vim") => Ok(InputMode::Vim),
-        Some(other) => bail!("NUDGE_INPUT must be 'standard' or 'vim', got '{other}'"),
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
     Auto,
     Dark,
@@ -223,18 +204,6 @@ mod tests {
         assert!(parse_web_search(Some("on")).unwrap());
         assert!(!parse_web_search(Some("off")).unwrap());
         assert!(parse_web_search(Some("no")).is_err());
-    }
-
-    #[test]
-    fn input_mode_defaults_to_standard_and_names_the_valid_values() {
-        assert_eq!(parse_input_mode(None).unwrap(), InputMode::Standard);
-        assert_eq!(
-            parse_input_mode(Some("standard")).unwrap(),
-            InputMode::Standard
-        );
-        assert_eq!(parse_input_mode(Some("vim")).unwrap(), InputMode::Vim);
-        let err = parse_input_mode(Some("emacs")).unwrap_err().to_string();
-        assert!(err.contains("'standard' or 'vim'"), "{err}");
     }
 
     #[test]
