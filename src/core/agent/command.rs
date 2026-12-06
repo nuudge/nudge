@@ -75,7 +75,7 @@ pub fn command_catalog() -> Vec<CommandInfo> {
         },
         CommandInfo {
             name: "/mcp".into(),
-            usage: "/mcp | /mcp load <name> | /mcp unload <name>".into(),
+            usage: "/mcp [load|unload <name>] — list MCP servers, or load / unload one".into(),
         },
         CommandInfo {
             name: "/peers".into(),

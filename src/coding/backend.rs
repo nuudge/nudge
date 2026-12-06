@@ -141,7 +141,7 @@ impl Backend for CodingBackend {
             McpCommand::List => {
                 format!("[mcp] servers:\n{}", self.mcp.status_lines().join("\n"))
             }
-            McpCommand::Usage => "usage: /mcp | /mcp load <name> | /mcp unload <name>".into(),
+            McpCommand::Usage => "usage: /mcp [load|unload <name>]".into(),
         }
     }
 
