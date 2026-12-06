@@ -85,6 +85,18 @@ fg = "#eff1f5"
 bg = "#d20f39"
 bold = true
 
+# Header segments
+[header_branch]
+fg = "#dd7878"
+
+[header_model]
+fg = "#4c4f69"
+bold = true
+
+# Unfocused borders: the log's top rule, popups and the background panel
+[border]
+fg = "#acb0be"
+
 # Startup splash; `logo` colors the logo when there's no truecolor
 [accent]
 fg = "#8839ef"

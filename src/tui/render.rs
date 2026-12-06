@@ -1,7 +1,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Position};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
 use crate::coding::tools;
 use crate::core::{HandoffStatus, SenderRole};
@@ -338,6 +338,46 @@ impl App {
         }
     }
 
+    fn panel<'a>(&self, title: impl Into<Line<'a>>) -> Block<'a> {
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(self.theme.border)
+            .title(title)
+    }
+
+    fn header(&self) -> Line<'static> {
+        // Leading badge so the role survives title clipping on narrow terminals.
+        let (badge, badge_style) = if self.is_owner {
+            (" owner ", self.theme.badge_owner)
+        } else {
+            (" guest ", self.theme.badge_guest)
+        };
+        let mut spans = vec![Span::styled(badge, badge_style)];
+        if self.auto {
+            spans.push(Span::styled(" AUTO ", self.theme.badge_auto));
+        }
+        if self.yolo {
+            spans.push(Span::styled(" YOLO ", self.theme.badge_yolo));
+        }
+        let git = match &self.git_branch {
+            Some(branch) => Span::styled(format!("git:{branch}"), self.theme.header_branch),
+            None => Span::styled("no git", self.theme.muted),
+        };
+        let session_label = self.session_name.as_deref().unwrap_or(&self.session_id);
+        spans.extend([
+            Span::raw(" "),
+            Span::styled("nudge", self.theme.accent),
+            Span::raw(format!(" · {session_label} · ")),
+            Span::styled(self.cwd_display.clone(), self.theme.muted),
+            Span::raw(" · "),
+            git,
+            Span::raw(" · "),
+            Span::styled(self.model.clone(), self.theme.header_model),
+            Span::raw(format!(" · {}", self.platform)),
+        ]);
+        Line::from(spans)
+    }
+
     pub(super) fn render(&mut self, f: &mut ratatui::Frame) {
         // Grow the input box up to MAX_INPUT_LINES post-wrap rows, then scroll inside it.
         let input_inner_width = f.area().width.saturating_sub(2).max(1) as usize;
@@ -433,31 +473,13 @@ impl App {
             self.auto_scroll = true;
         }
 
-        let git_tag = match &self.git_branch {
-            Some(branch) => format!("git:{branch}"),
-            None => "no git".into(),
-        };
-        // Leading badge so the role survives title clipping on narrow terminals.
-        let (badge, badge_style) = if self.is_owner {
-            (" owner ", self.theme.badge_owner)
-        } else {
-            (" guest ", self.theme.badge_guest)
-        };
-        let session_label = self.session_name.as_deref().unwrap_or(&self.session_id);
-        let mut title_spans = vec![Span::styled(badge, badge_style)];
-        if self.auto {
-            title_spans.push(Span::styled(" AUTO ", self.theme.badge_auto));
-        }
-        if self.yolo {
-            title_spans.push(Span::styled(" YOLO ", self.theme.badge_yolo));
-        }
-        title_spans.push(Span::raw(format!(
-            " nudge · {} · {} · {git_tag} · {} · {}",
-            session_label, self.cwd_display, self.model, self.platform
-        )));
-        let title = Line::from(title_spans);
         let log = log_paragraph
-            .block(Block::default().borders(Borders::TOP).title(title))
+            .block(
+                Block::default()
+                    .borders(Borders::TOP)
+                    .border_style(self.theme.border)
+                    .title(self.header()),
+            )
             .scroll((self.scroll, 0));
         f.render_widget(log, log_area);
 
@@ -496,16 +518,12 @@ impl App {
 
         if show_qr {
             let body = self.pair_panel_body(input_area.width.saturating_sub(2) as usize);
-            let panel = Paragraph::new(body).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("pair a device"),
-            );
+            let panel = Paragraph::new(body).block(self.panel("pair a device"));
             f.render_widget(panel, input_area);
         } else if self.mode == Mode::Background {
             let banner = Paragraph::new(self.background_banner_body())
                 .wrap(Wrap { trim: true })
-                .block(Block::default().borders(Borders::ALL).title("paused"));
+                .block(self.panel("paused"));
             f.render_widget(banner, input_area);
         } else if let (Some((body, rows)), Some(p)) = (prompt, self.pending.as_mut()) {
             let max_scroll = rows.saturating_sub(input_area.height.saturating_sub(3));
@@ -515,7 +533,13 @@ impl App {
             } else {
                 "permission"
             };
-            let block = Block::default().borders(Borders::ALL).title(title);
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(self.theme.warn)
+                .title(Span::styled(
+                    title,
+                    self.theme.warn.add_modifier(Modifier::BOLD),
+                ));
             let [body_area, allow_area] =
                 Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
                     .areas(block.inner(input_area));
@@ -529,7 +553,7 @@ impl App {
                 allow_area,
             );
         } else if let Some(vim) = self.vim.as_mut() {
-            let block = Block::default().borders(Borders::ALL).title(vim.title());
+            let block = focused_input(&self.theme).title(vim.title());
             let inner = block.inner(input_area);
             f.render_widget(block, input_area);
             vim.render(inner, f.buffer_mut());
@@ -539,11 +563,9 @@ impl App {
             let input_body: Vec<Line> = input_rows.into_iter().map(Line::from).collect();
             let input = Paragraph::new(input_body)
                 .scroll((input_scroll, 0))
-                .block(
-                    Block::default().borders(Borders::ALL).title(
-                        "message (Enter=send · Shift+Enter or \\<Enter>=newline · Ctrl-U/K/W=delete · Ctrl-O=expand · /background · Ctrl-C=quit)",
-                    ),
-                );
+                .block(focused_input(&self.theme).title(
+                    "message (Enter=send · Shift+Enter or \\<Enter>=newline · Ctrl-U/K/W=delete · Ctrl-O=expand · /background · Ctrl-C=quit)",
+                ));
             f.render_widget(input, input_area);
 
             let cursor_row_vis = (cursor_row as u16).saturating_sub(input_scroll);
@@ -580,8 +602,7 @@ impl App {
                 "↑/↓ move · Enter select · Esc cancel",
                 self.theme.muted,
             )));
-            let para = Paragraph::new(body)
-                .block(Block::default().borders(Borders::ALL).title("Select model"));
+            let para = Paragraph::new(body).block(self.panel("Select model"));
             f.render_widget(para, popup);
         }
 
@@ -617,14 +638,17 @@ impl App {
                 "↑/↓ move · Enter connect · Esc cancel",
                 self.theme.muted,
             )));
-            let para = Paragraph::new(body).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Connect a peer session"),
-            );
+            let para = Paragraph::new(body).block(self.panel("Connect a peer session"));
             f.render_widget(para, popup);
         }
     }
+}
+
+// Free rather than a method: the vim branch holds `self.vim` mutably.
+fn focused_input(theme: &super::theme::Theme) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme.accent)
 }
 
 fn ago(secs: i64) -> String {
@@ -801,6 +825,45 @@ mod tests {
             assert_eq!(buf[(x, y)].symbol(), "h");
             assert_eq!(buf[(x, y)].fg, Color::Reset, "{prefix} text");
         }
+    }
+
+    fn draw(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    // The first cell of `needle` on row `y`; every glyph on these rows is single-width.
+    fn cell_of<'a>(
+        buf: &'a ratatui::buffer::Buffer,
+        y: u16,
+        needle: &str,
+    ) -> &'a ratatui::buffer::Cell {
+        let row: Vec<&str> = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+        let x = row
+            .windows(needle.chars().count())
+            .position(|w| w.concat() == needle)
+            .unwrap_or_else(|| panic!("{needle:?} not on row {y}: {}", row.concat()));
+        &buf[(x as u16, y)]
+    }
+
+    #[test]
+    fn header_segments_take_their_roles() {
+        let mut app = app(false);
+        let buf = draw(&mut app, 100, 10);
+        let theme = super::super::theme::Theme::builtin(true);
+        for (needle, style) in [
+            ("nudge", theme.accent),
+            ("~/proj", theme.muted),
+            ("git:main", theme.header_branch),
+            ("claude-x", theme.header_model),
+        ] {
+            let cell = cell_of(&buf, 0, needle);
+            assert_eq!(cell.fg, style.fg.unwrap(), "{needle}");
+            assert_eq!(cell.modifier, style.add_modifier, "{needle}");
+        }
+        assert_eq!(cell_of(&buf, 0, "─").fg, theme.border.fg.unwrap());
     }
 
     #[test]
