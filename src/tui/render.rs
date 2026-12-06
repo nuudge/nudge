@@ -530,38 +530,46 @@ impl App {
             .scroll((self.scroll, 0));
         f.render_widget(log, log_area);
 
-        let mut status_text = if self.status.is_empty() {
-            String::new()
-        } else {
+        let mut status = Vec::new();
+        if !self.status.is_empty() {
             let frame = SPINNER_FRAMES[self.spinner_frame % SPINNER_FRAMES.len()];
-            format!("{frame} {}…", self.status)
-        };
+            status.push(Span::styled(frame.to_string(), self.theme.accent));
+            status.push(Span::raw(format!(" {}…", self.status)));
+        }
         if !self.auto_scroll && max_scroll > 0 {
-            if !status_text.is_empty() {
-                status_text.push_str("  ");
+            if !status.is_empty() {
+                status.push(Span::raw("  "));
             }
             // In vim mode End belongs to the editor; paging to the bottom resumes following.
-            status_text.push_str(if self.vim.is_some() {
+            status.push(Span::raw(if self.vim.is_some() {
                 "(scrolled — PgDn to follow)"
             } else {
                 "(scrolled — End to follow)"
-            });
+            }));
         }
         // Mode tags right-aligned on the status row; dropped when the left side needs the room.
-        let mut mode_tags = format!("thinking: {}", self.thinking_display);
+        let mut pills = vec![format!(" thinking: {} ", self.thinking_display)];
         if self.expanded {
-            mode_tags.push_str(" · expanded");
+            pills.push(" expanded ".into());
         }
+        let left_width: usize = status.iter().map(Span::width).sum();
+        let right_width = pills.iter().map(|p| p.chars().count() + 1).sum::<usize>() - 1;
         let status_width = status_area.width as usize;
-        let left_len = status_text.chars().count();
-        let right_len = mode_tags.chars().count();
-        if left_len + right_len + 2 <= status_width {
-            let pad = status_width - left_len - right_len;
-            status_text.push_str(&" ".repeat(pad));
-            status_text.push_str(&mode_tags);
+        if left_width + right_width + 2 <= status_width {
+            status.push(Span::raw(
+                " ".repeat(status_width - left_width - right_width),
+            ));
+            for (i, pill) in pills.into_iter().enumerate() {
+                if i > 0 {
+                    status.push(Span::raw(" "));
+                }
+                status.push(Span::styled(pill, self.theme.pill));
+            }
         }
-        let status = Paragraph::new(status_text).style(self.theme.muted);
-        f.render_widget(status, status_area);
+        f.render_widget(
+            Paragraph::new(Line::from(status)).style(self.theme.muted),
+            status_area,
+        );
 
         if show_qr {
             let body = self.pair_panel_body(input_area.width.saturating_sub(2) as usize);
@@ -1014,6 +1022,28 @@ mod tests {
                 assert!(line.width() <= width, "{width}: {line:?}");
             }
         }
+    }
+
+    #[test]
+    fn status_row_has_an_accent_spinner_and_right_aligned_pills() {
+        let mut app = app(false);
+        app.status = "thinking".into();
+        app.thinking_display = "summarized".into();
+        app.expanded = true;
+        let buf = draw(&mut app, 80, 10);
+        let theme = super::super::theme::Theme::builtin(true);
+        // 10 rows: the input box takes the last 3, the status row sits just above it.
+        let y = 6;
+        assert_eq!(buf[(0, y)].fg, theme.accent.fg.unwrap(), "spinner");
+        for pill in ["thinking: summarized", "expanded"] {
+            let cell = cell_of(&buf, y, pill);
+            assert_eq!(
+                (cell.fg, cell.bg),
+                (theme.pill.fg.unwrap(), theme.pill.bg.unwrap())
+            );
+        }
+        assert_eq!(buf[(79, y)].bg, theme.pill.bg.unwrap(), "flush right");
+        assert_eq!(buf[(40, y)].bg, Color::Reset, "padding is not a pill");
     }
 
     #[test]

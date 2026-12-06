@@ -90,6 +90,11 @@ fg = "#dd7878"
 fg = "#4c4f69"
 bold = true
 
+# Mode tags on the right of the status row
+[pill]
+fg = "#6c6f85"
+bg = "#ccd0da"
+
 # Unfocused borders: the log's top rule, popups and the background panel
 [border]
 fg = "#acb0be"

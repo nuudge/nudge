@@ -61,6 +61,7 @@ roles!(
     header_branch,
     header_model,
     border,
+    pill,
     accent,
     logo,
     selection,
