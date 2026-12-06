@@ -1,4 +1,5 @@
 use crate::config::InputMode;
+use crate::core::events::CommandInfo;
 use crate::core::{HandoffStatus, SenderRole, SessionChoice};
 
 use super::theme::Theme;
@@ -89,6 +90,9 @@ pub(super) struct App {
     // (display label, API model id)
     pub(super) models: Vec<(String, String)>,
     pub(super) model_picker: Option<usize>,
+    // The daemon's slash commands, for /help; a guest gets the host's.
+    pub(super) commands: Vec<CommandInfo>,
+    pub(super) help_open: bool,
     // (rows, selected); opened by the daemon's reply to a bare /connect-peer.
     pub(super) session_picker: Option<(Vec<SessionChoice>, usize)>,
     pub(super) mode: Mode,
@@ -183,6 +187,8 @@ impl App {
             pending: None,
             models: cfg.models,
             model_picker: None,
+            commands: Vec::new(),
+            help_open: false,
             session_picker: None,
             mode: Mode::Foreground,
             pending_transition: None,

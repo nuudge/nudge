@@ -24,9 +24,6 @@ bold = true
 fg = "#f5c2e7"
 bold = true
 
-[assistant]  # the reply marker
-fg = "#cba6f7"
-
 [thinking]
 fg = "#9399b2"
 italic = true
@@ -84,6 +81,44 @@ bold = true
 fg = "#11111b"
 bg = "#f38ba8"
 bold = true
+
+# Header segments
+[header_branch]
+fg = "#f2cdcd"
+
+[header_model]
+fg = "#cdd6f4"
+bold = true
+
+# Vim mode pills in the input title, following the lualine Catppuccin convention
+[vim_normal]
+fg = "#11111b"
+bg = "#89b4fa"
+bold = true
+
+[vim_insert]
+fg = "#11111b"
+bg = "#a6e3a1"
+bold = true
+
+[vim_visual]
+fg = "#11111b"
+bg = "#cba6f7"
+bold = true
+
+[vim_search]
+fg = "#11111b"
+bg = "#fab387"
+bold = true
+
+# Mode tags on the right of the status row
+[pill]
+fg = "#a6adc8"
+bg = "#313244"
+
+# Unfocused borders: the log's top rule, popups and the background panel
+[border]
+fg = "#585b70"
 
 # Startup splash; `logo` colors the logo when there's no truecolor
 [accent]

@@ -1,7 +1,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Position};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
 use crate::coding::tools;
 use crate::core::{HandoffStatus, SenderRole};
@@ -11,7 +11,7 @@ use super::input::wrap_input;
 use super::markdown;
 use super::text::{
     centered_rect, emit_collapsed_result, emit_expanded_result, emit_expanded_thinking,
-    emit_prefixed, emit_prefixed_lines, first_content_line, sanitize_span_text, truncate_chars,
+    first_content_line, sanitize_span_text, truncate_chars,
 };
 use super::theme::TRUECOLOR;
 use super::{MAX_INPUT_LINES, SPINNER_FRAMES};
@@ -28,6 +28,11 @@ impl App {
             match entry {
                 LogEntry::Blank => out.push(Line::from("")),
                 LogEntry::User { text, sender, role } => {
+                    let style = match role {
+                        SenderRole::Supervisor => self.theme.sender_supervisor,
+                        SenderRole::Supervised => self.theme.sender_supervised,
+                        SenderRole::Peer => self.theme.sender_peer,
+                    };
                     // An empty sender (an unattributed replayed entry) renders as an own
                     // turn rather than a stray " > ".
                     let prefix = if sender.is_empty() || *sender == self.self_name {
@@ -35,17 +40,16 @@ impl App {
                     } else {
                         format!("{sender} > ")
                     };
-                    let style = match role {
-                        SenderRole::Supervisor => self.theme.sender_supervisor,
-                        SenderRole::Supervised => self.theme.sender_supervised,
-                        SenderRole::Peer => self.theme.sender_peer,
-                    };
-                    emit_prefixed(&mut out, text, &prefix, style);
+                    let mut lines = text.lines();
+                    out.push(Line::from(vec![
+                        Span::styled(prefix, style),
+                        Span::raw(sanitize_span_text(lines.next().unwrap_or(""))),
+                    ]));
+                    for line in lines {
+                        out.push(Line::from(format!("  {}", sanitize_span_text(line))));
+                    }
                 }
-                LogEntry::Assistant(text) => {
-                    let body = markdown::render(text, &self.theme);
-                    emit_prefixed_lines(&mut out, body, "* ", self.theme.assistant)
-                }
+                LogEntry::Assistant(text) => out.extend(markdown::render(text, &self.theme)),
                 LogEntry::Thinking(text) => {
                     let style = self.theme.thinking;
                     if self.expanded {
@@ -128,39 +132,37 @@ impl App {
                     cache_read,
                 } => {
                     out.push(Line::from(Span::styled(
-                        format!(
-                            "[usage] in={in_tokens} out={out_tokens} cache_write={cache_write} cache_read={cache_read}"
-                        ),
+                        usage_line(*in_tokens, *out_tokens, *cache_write, *cache_read),
                         self.theme.muted,
                     )));
                 }
                 LogEntry::Allow(name) => {
                     out.push(Line::from(Span::styled(
-                        format!("[allow] {name}"),
+                        format!("✓ {name}"),
                         self.theme.success,
                     )));
                 }
                 LogEntry::Deny(name) => {
                     out.push(Line::from(Span::styled(
-                        format!("[deny] {name}"),
+                        format!("✗ {name}"),
                         self.theme.error,
                     )));
                 }
                 LogEntry::Info(text) => {
                     out.push(Line::from(Span::styled(
-                        format!("[info] {}", sanitize_span_text(text)),
+                        format!("ℹ {}", sanitize_span_text(text)),
                         self.theme.muted,
                     )));
                 }
                 LogEntry::Warn(text) => {
                     out.push(Line::from(Span::styled(
-                        format!("[warn] {}", sanitize_span_text(text)),
+                        format!("⚠ {}", sanitize_span_text(text)),
                         self.theme.warn,
                     )));
                 }
                 LogEntry::Error(text) => {
                     out.push(Line::from(Span::styled(
-                        format!("[error] {}", sanitize_span_text(text)),
+                        format!("✗ {}", sanitize_span_text(text)),
                         self.theme.error,
                     )));
                 }
@@ -338,6 +340,98 @@ impl App {
         }
     }
 
+    fn help_lines(&self) -> Vec<Line<'static>> {
+        let catalog = self
+            .commands
+            .iter()
+            .filter(|c| !LOCAL_COMMANDS.iter().any(|(name, _)| *name == c.name))
+            .map(|c| {
+                let what = c
+                    .usage
+                    .split_once(" — ")
+                    .map_or(&*c.usage, |(_, what)| what);
+                (c.name.clone(), what.to_string())
+            });
+        let commands: Vec<(String, String)> = LOCAL_COMMANDS
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .chain(catalog)
+            .collect();
+        let editing = if self.vim.is_some() {
+            &VIM_KEYS[..]
+        } else {
+            &EDITING_KEYS[..]
+        };
+        let keys: Vec<(String, String)> = editing
+            .iter()
+            .chain(&KEYS)
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let width = commands
+            .iter()
+            .chain(&keys)
+            .map(|(k, _)| k.chars().count())
+            .max()
+            .unwrap_or(0)
+            + 2;
+        let mut out = Vec::new();
+        for (heading, rows) in [("Commands", commands), ("Keys", keys)] {
+            if !out.is_empty() {
+                out.push(Line::from(""));
+            }
+            out.push(Line::from(Span::styled(heading, self.theme.accent)));
+            for (key, what) in rows {
+                out.push(Line::from(vec![
+                    Span::styled(format!("{key:<width$}"), self.theme.keys),
+                    Span::styled(what, self.theme.hint),
+                ]));
+            }
+        }
+        out.push(Line::from(""));
+        out.push(Line::from(Span::styled("Esc close", self.theme.muted)));
+        out
+    }
+
+    fn panel<'a>(&self, title: impl Into<Line<'a>>) -> Block<'a> {
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(self.theme.border)
+            .title(title)
+    }
+
+    fn header(&self) -> Line<'static> {
+        // Leading badge so the role survives title clipping on narrow terminals.
+        let (badge, badge_style) = if self.is_owner {
+            (" owner ", self.theme.badge_owner)
+        } else {
+            (" guest ", self.theme.badge_guest)
+        };
+        let mut spans = vec![Span::styled(badge, badge_style)];
+        if self.auto {
+            spans.push(Span::styled(" AUTO ", self.theme.badge_auto));
+        }
+        if self.yolo {
+            spans.push(Span::styled(" YOLO ", self.theme.badge_yolo));
+        }
+        let git = match &self.git_branch {
+            Some(branch) => Span::styled(format!("git:{branch}"), self.theme.header_branch),
+            None => Span::styled("no git", self.theme.muted),
+        };
+        let session_label = self.session_name.as_deref().unwrap_or(&self.session_id);
+        spans.extend([
+            Span::raw(" "),
+            Span::styled("nudge", self.theme.accent),
+            Span::raw(format!(" · {session_label} · ")),
+            Span::styled(self.cwd_display.clone(), self.theme.muted),
+            Span::raw(" · "),
+            git,
+            Span::raw(" · "),
+            Span::styled(self.model.clone(), self.theme.header_model),
+            Span::raw(format!(" · {}", self.platform)),
+        ]);
+        Line::from(spans)
+    }
+
     pub(super) fn render(&mut self, f: &mut ratatui::Frame) {
         // Grow the input box up to MAX_INPUT_LINES post-wrap rows, then scroll inside it.
         let input_inner_width = f.area().width.saturating_sub(2).max(1) as usize;
@@ -433,79 +527,65 @@ impl App {
             self.auto_scroll = true;
         }
 
-        let git_tag = match &self.git_branch {
-            Some(branch) => format!("git:{branch}"),
-            None => "no git".into(),
-        };
-        // Leading badge so the role survives title clipping on narrow terminals.
-        let (badge, badge_style) = if self.is_owner {
-            (" owner ", self.theme.badge_owner)
-        } else {
-            (" guest ", self.theme.badge_guest)
-        };
-        let session_label = self.session_name.as_deref().unwrap_or(&self.session_id);
-        let mut title_spans = vec![Span::styled(badge, badge_style)];
-        if self.auto {
-            title_spans.push(Span::styled(" AUTO ", self.theme.badge_auto));
-        }
-        if self.yolo {
-            title_spans.push(Span::styled(" YOLO ", self.theme.badge_yolo));
-        }
-        title_spans.push(Span::raw(format!(
-            " nudge · {} · {} · {git_tag} · {} · {}",
-            session_label, self.cwd_display, self.model, self.platform
-        )));
-        let title = Line::from(title_spans);
         let log = log_paragraph
-            .block(Block::default().borders(Borders::TOP).title(title))
+            .block(
+                Block::default()
+                    .borders(Borders::TOP)
+                    .border_style(self.theme.border)
+                    .title(self.header()),
+            )
             .scroll((self.scroll, 0));
         f.render_widget(log, log_area);
 
-        let mut status_text = if self.status.is_empty() {
-            String::new()
-        } else {
+        let mut status = Vec::new();
+        if !self.status.is_empty() {
             let frame = SPINNER_FRAMES[self.spinner_frame % SPINNER_FRAMES.len()];
-            format!("{frame} {}…", self.status)
-        };
+            status.push(Span::styled(frame.to_string(), self.theme.accent));
+            status.push(Span::raw(format!(" {}…", self.status)));
+        }
         if !self.auto_scroll && max_scroll > 0 {
-            if !status_text.is_empty() {
-                status_text.push_str("  ");
+            if !status.is_empty() {
+                status.push(Span::raw("  "));
             }
             // In vim mode End belongs to the editor; paging to the bottom resumes following.
-            status_text.push_str(if self.vim.is_some() {
+            status.push(Span::raw(if self.vim.is_some() {
                 "(scrolled — PgDn to follow)"
             } else {
                 "(scrolled — End to follow)"
-            });
+            }));
         }
         // Mode tags right-aligned on the status row; dropped when the left side needs the room.
-        let mut mode_tags = format!("thinking: {}", self.thinking_display);
+        let mut pills = vec![format!(" thinking: {} ", self.thinking_display)];
         if self.expanded {
-            mode_tags.push_str(" · expanded");
+            pills.push(" expanded ".into());
         }
+        let left_width: usize = status.iter().map(Span::width).sum();
+        let right_width = pills.iter().map(|p| p.chars().count() + 1).sum::<usize>() - 1;
         let status_width = status_area.width as usize;
-        let left_len = status_text.chars().count();
-        let right_len = mode_tags.chars().count();
-        if left_len + right_len + 2 <= status_width {
-            let pad = status_width - left_len - right_len;
-            status_text.push_str(&" ".repeat(pad));
-            status_text.push_str(&mode_tags);
+        if left_width + right_width + 2 <= status_width {
+            status.push(Span::raw(
+                " ".repeat(status_width - left_width - right_width),
+            ));
+            for (i, pill) in pills.into_iter().enumerate() {
+                if i > 0 {
+                    status.push(Span::raw(" "));
+                }
+                status.push(Span::styled(pill, self.theme.pill));
+            }
         }
-        let status = Paragraph::new(status_text).style(self.theme.muted);
-        f.render_widget(status, status_area);
+        f.render_widget(
+            Paragraph::new(Line::from(status)).style(self.theme.muted),
+            status_area,
+        );
 
         if show_qr {
             let body = self.pair_panel_body(input_area.width.saturating_sub(2) as usize);
-            let panel = Paragraph::new(body).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("pair a device"),
-            );
+            let panel = Paragraph::new(body).block(self.panel("pair a device"));
             f.render_widget(panel, input_area);
         } else if self.mode == Mode::Background {
             let banner = Paragraph::new(self.background_banner_body())
                 .wrap(Wrap { trim: true })
-                .block(Block::default().borders(Borders::ALL).title("paused"));
+                .block(self.panel("paused"));
             f.render_widget(banner, input_area);
         } else if let (Some((body, rows)), Some(p)) = (prompt, self.pending.as_mut()) {
             let max_scroll = rows.saturating_sub(input_area.height.saturating_sub(3));
@@ -515,7 +595,13 @@ impl App {
             } else {
                 "permission"
             };
-            let block = Block::default().borders(Borders::ALL).title(title);
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(self.theme.warn)
+                .title(Span::styled(
+                    title,
+                    self.theme.warn.add_modifier(Modifier::BOLD),
+                ));
             let [body_area, allow_area] =
                 Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
                     .areas(block.inner(input_area));
@@ -529,7 +615,7 @@ impl App {
                 allow_area,
             );
         } else if let Some(vim) = self.vim.as_mut() {
-            let block = Block::default().borders(Borders::ALL).title(vim.title());
+            let block = focused_input(&self.theme).title(vim.title(&self.theme));
             let inner = block.inner(input_area);
             f.render_widget(block, input_area);
             vim.render(inner, f.buffer_mut());
@@ -537,13 +623,12 @@ impl App {
             // Pre-wrapped into rows (see wrap_input) so the Paragraph needs no `Wrap`,
             // keeping the cursor mapping below exact.
             let input_body: Vec<Line> = input_rows.into_iter().map(Line::from).collect();
-            let input = Paragraph::new(input_body)
-                .scroll((input_scroll, 0))
-                .block(
-                    Block::default().borders(Borders::ALL).title(
-                        "message (Enter=send · Shift+Enter or \\<Enter>=newline · Ctrl-U/K/W=delete · Ctrl-O=expand · /background · Ctrl-C=quit)",
-                    ),
-                );
+            let input = Paragraph::new(input_body).scroll((input_scroll, 0)).block(
+                focused_input(&self.theme).title(Line::from(vec![
+                    Span::raw("message "),
+                    Span::styled("Enter send · Shift+Enter newline · /help", self.theme.hint),
+                ])),
+            );
             f.render_widget(input, input_area);
 
             let cursor_row_vis = (cursor_row as u16).saturating_sub(input_scroll);
@@ -580,8 +665,16 @@ impl App {
                 "↑/↓ move · Enter select · Esc cancel",
                 self.theme.muted,
             )));
-            let para = Paragraph::new(body)
-                .block(Block::default().borders(Borders::ALL).title("Select model"));
+            let para = Paragraph::new(body).block(self.panel("Select model"));
+            f.render_widget(para, popup);
+        }
+
+        if self.help_open {
+            let popup = centered_rect(90, 90, f.area());
+            f.render_widget(Clear, popup);
+            let para = Paragraph::new(self.help_lines())
+                .wrap(Wrap { trim: false })
+                .block(self.panel("Help"));
             f.render_widget(para, popup);
         }
 
@@ -617,14 +710,44 @@ impl App {
                 "↑/↓ move · Enter connect · Esc cancel",
                 self.theme.muted,
             )));
-            let para = Paragraph::new(body).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Connect a peer session"),
-            );
+            let para = Paragraph::new(body).block(self.panel("Connect a peer session"));
             f.render_widget(para, popup);
         }
     }
+}
+
+// `↑1.2k ↓340 · cache 12k`: cache parts only when non-zero.
+fn usage_line(in_tokens: u64, out_tokens: u64, cache_write: u64, cache_read: u64) -> String {
+    let mut line = format!("↑{} ↓{}", tokens(in_tokens), tokens(out_tokens));
+    if cache_read > 0 {
+        line.push_str(&format!(" · cache {}", tokens(cache_read)));
+    }
+    if cache_write > 0 {
+        line.push_str(&format!(" · cache write {}", tokens(cache_write)));
+    }
+    line
+}
+
+fn tokens(n: u64) -> String {
+    let scaled = |n: u64, unit: u64, suffix: &str| {
+        if n < 10 * unit {
+            format!("{:.1}{suffix}", n as f64 / unit as f64).replace(".0", "")
+        } else {
+            format!("{}{suffix}", n / unit)
+        }
+    };
+    match n {
+        ..1_000 => n.to_string(),
+        1_000..1_000_000 => scaled(n, 1_000, "k"),
+        _ => scaled(n, 1_000_000, "M"),
+    }
+}
+
+// Free rather than a method: the vim branch holds `self.vim` mutably.
+fn focused_input(theme: &super::theme::Theme) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme.accent)
 }
 
 fn ago(secs: i64) -> String {
@@ -647,12 +770,56 @@ const LOGO: [&str; 5] = [
 const INDENT: usize = 2;
 const INFO_GAP: usize = 3;
 
-const TIPS: [(&str, &str); 5] = [
+const TIPS: [(&str, &str); 6] = [
     ("/connect-peer", "connect to another agent session"),
     ("/yolo · /auto", "switch session mode"),
     ("/model", "switch model"),
     ("Ctrl-G", "open the conversation in your editor"),
     ("/background", "continue on your phone"),
+    ("/help", "all commands and keys"),
+];
+
+// Handled by the TUI itself; everything else in /help comes from the daemon's catalog.
+const LOCAL_COMMANDS: [(&str, &str); 5] = [
+    (
+        "/model",
+        "pick a model from a list; /model <id> switches directly",
+    ),
+    (
+        "/background, /bg",
+        "detach this terminal and continue on your phone",
+    ),
+    ("/view", "open the conversation in your editor"),
+    ("/help", "this list"),
+    ("exit", "quit"),
+];
+
+const KEYS: [(&str, &str); 5] = [
+    ("Ctrl-O", "expand or collapse tool output and thinking"),
+    ("Ctrl-G", "open the conversation in your editor"),
+    ("PgUp / PgDn", "scroll the log (the mouse wheel too)"),
+    ("Ctrl-C", "quit"),
+    ("Ctrl-D", "quit, when the message box is empty"),
+];
+
+const EDITING_KEYS: [(&str, &str); 7] = [
+    ("Enter", "send"),
+    ("Shift+Enter, \\ Enter", "new line"),
+    (
+        "↑ / ↓",
+        "move between lines, then through your message history",
+    ),
+    ("Ctrl-A / Ctrl-E", "go to the start / end of the line"),
+    ("Ctrl-U / Ctrl-K", "delete to the start / end of the line"),
+    ("Ctrl-W", "delete the previous word"),
+    ("Home / End", "scroll to the top / follow the newest output"),
+];
+
+const VIM_KEYS: [(&str, &str); 4] = [
+    ("Esc / i", "normal mode / insert mode"),
+    ("Enter", "new line in insert mode, send in normal mode"),
+    ("k / j", "message history (normal mode, first / last line)"),
+    ("Ctrl-E", "edit the draft in your editor (normal mode)"),
 ];
 
 fn gradient(stops: &[[u8; 3]], t: f32) -> Color {
@@ -746,6 +913,7 @@ mod tests {
         assert_eq!(rows[6], "  /connect-peer  connect to another agent session");
         assert_eq!(rows[7], "  /yolo · /auto  switch session mode");
         assert_eq!(rows[10], "  /background    continue on your phone");
+        assert_eq!(rows[11], "  /help          all commands and keys");
     }
 
     #[test]
@@ -769,7 +937,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sender_prefix_is_styled_by_role_and_the_text_is_not() {
+    fn the_sender_prefix_takes_the_role_color_and_the_text_does_not() {
         let mut app = app(false);
         let entries = [
             ("u", SenderRole::Supervisor, "> "),
@@ -795,12 +963,132 @@ mod tests {
         ];
         for (row, ((_, _, prefix), style)) in entries.iter().zip(styles).enumerate() {
             let y = row as u16 + 1;
-            assert_eq!(buf[(0, y)].fg, style.fg.unwrap(), "{prefix}");
-            assert!(buf[(0, y)].modifier.contains(Modifier::BOLD), "{prefix}");
             let x = prefix.chars().count() as u16;
+            for px in 0..x - 1 {
+                assert_eq!(buf[(px, y)].fg, style.fg.unwrap(), "{prefix} at {px}");
+                assert!(buf[(px, y)].modifier.contains(Modifier::BOLD), "{prefix}");
+            }
             assert_eq!(buf[(x, y)].symbol(), "h");
             assert_eq!(buf[(x, y)].fg, Color::Reset, "{prefix} text");
         }
+    }
+
+    #[test]
+    fn continuation_lines_are_indented_without_the_prefix() {
+        let mut app = app(false);
+        app.push(LogEntry::User {
+            text: "one\ntwo\nthree".into(),
+            sender: "other".into(),
+            role: SenderRole::Peer,
+        });
+        let buf = draw(&mut app, 60, 20);
+        let rows = log_rows(&mut app, 60);
+        let peer = super::super::theme::Theme::builtin(true).sender_peer;
+        assert_eq!(rows[0], "other > one");
+        assert_eq!(buf[(0, 1)].fg, peer.fg.unwrap());
+        assert_eq!(&rows[1..3], ["  two", "  three"]);
+    }
+
+    fn draw(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    // The first cell of `needle` on row `y`; every glyph on these rows is single-width.
+    fn cell_of<'a>(
+        buf: &'a ratatui::buffer::Buffer,
+        y: u16,
+        needle: &str,
+    ) -> &'a ratatui::buffer::Cell {
+        let row: Vec<&str> = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+        let x = row
+            .windows(needle.chars().count())
+            .position(|w| w.concat() == needle)
+            .unwrap_or_else(|| panic!("{needle:?} not on row {y}: {}", row.concat()));
+        &buf[(x as u16, y)]
+    }
+
+    #[test]
+    fn usage_is_compact_and_shows_cache_only_when_used() {
+        assert_eq!(usage_line(12, 340, 0, 0), "↑12 ↓340");
+        assert_eq!(usage_line(1_234, 999, 0, 12_345), "↑1.2k ↓999 · cache 12k");
+        assert_eq!(
+            usage_line(1_000, 2_150_000, 3_000, 0),
+            "↑1k ↓2.1M · cache write 3k"
+        );
+        assert_eq!(tokens(9_999), "10k");
+        assert_eq!(tokens(15_000_000), "15M");
+    }
+
+    #[test]
+    fn log_glyphs_are_single_width() {
+        use unicode_width::UnicodeWidthStr;
+        for glyph in ["ℹ", "⚠", "✗", "✓", "↑", "↓", "·"] {
+            assert_eq!(glyph.width(), 1, "{glyph}");
+        }
+    }
+
+    #[test]
+    fn collapsed_lines_never_wrap() {
+        let mut app = app(false);
+        let long = "word ".repeat(40);
+        app.push(LogEntry::Thinking(long.clone()));
+        app.push(LogEntry::ToolCall {
+            id: "t".into(),
+            name: "Bash".into(),
+            summary: long.clone(),
+            result: Some(super::super::app::ToolOutcome {
+                content: format!("{long}\nsecond line"),
+                is_error: false,
+            }),
+        });
+        for width in [40, 80, 120] {
+            for line in app.render_log(width) {
+                assert!(line.width() <= width, "{width}: {line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn status_row_has_an_accent_spinner_and_right_aligned_pills() {
+        let mut app = app(false);
+        app.status = "thinking".into();
+        app.thinking_display = "summarized".into();
+        app.expanded = true;
+        let buf = draw(&mut app, 80, 10);
+        let theme = super::super::theme::Theme::builtin(true);
+        // 10 rows: the input box takes the last 3, the status row sits just above it.
+        let y = 6;
+        assert_eq!(buf[(0, y)].fg, theme.accent.fg.unwrap(), "spinner");
+        for pill in ["thinking: summarized", "expanded"] {
+            let cell = cell_of(&buf, y, pill);
+            assert_eq!(
+                (cell.fg, cell.bg),
+                (theme.pill.fg.unwrap(), theme.pill.bg.unwrap())
+            );
+        }
+        assert_eq!(buf[(79, y)].bg, theme.pill.bg.unwrap(), "flush right");
+        assert_eq!(buf[(40, y)].bg, Color::Reset, "padding is not a pill");
+    }
+
+    #[test]
+    fn header_segments_take_their_roles() {
+        let mut app = app(false);
+        let buf = draw(&mut app, 100, 10);
+        let theme = super::super::theme::Theme::builtin(true);
+        for (needle, style) in [
+            ("nudge", theme.accent),
+            ("~/proj", theme.muted),
+            ("git:main", theme.header_branch),
+            ("claude-x", theme.header_model),
+        ] {
+            let cell = cell_of(&buf, 0, needle);
+            assert_eq!(cell.fg, style.fg.unwrap(), "{needle}");
+            assert_eq!(cell.modifier, style.add_modifier, "{needle}");
+        }
+        assert_eq!(cell_of(&buf, 0, "─").fg, theme.border.fg.unwrap());
     }
 
     #[test]

@@ -43,7 +43,6 @@ roles!(
     sender_supervisor,
     sender_supervised,
     sender_peer,
-    assistant,
     thinking,
     pending,
     success,
@@ -59,6 +58,14 @@ roles!(
     badge_guest,
     badge_auto,
     badge_yolo,
+    header_branch,
+    header_model,
+    border,
+    pill,
+    vim_normal,
+    vim_insert,
+    vim_visual,
+    vim_search,
     accent,
     logo,
     selection,
@@ -310,7 +317,7 @@ mod tests {
         let builtin = Theme::builtin(true);
         let t = with("[sender_supervisor]\nfg = \"green\"\n", true).unwrap();
         assert_eq!(t.sender_supervisor, Style::default().fg(Color::Green));
-        assert_eq!(t.assistant, builtin.assistant);
+        assert_eq!(t.thinking, builtin.thinking);
         assert_eq!(t.gradient, builtin.gradient);
     }
 

@@ -1,5 +1,5 @@
-//! CommonMark → styled ratatui lines. `render_log` adds the turn prefix, so nothing
-//! here knows about markers or width.
+//! CommonMark → styled ratatui lines. `render_log` shows them as they are and the log
+//! wraps them, so nothing here knows about width.
 
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};

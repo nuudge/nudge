@@ -5,56 +5,6 @@ use ratatui::text::{Line, Span};
 use super::EXPANDED_MAX_LINES;
 use super::theme::Theme;
 
-// Marker on the first line, 2-space continuation indent on the rest.
-pub(super) fn emit_prefixed(
-    out: &mut Vec<Line<'static>>,
-    text: &str,
-    marker: &str,
-    marker_style: Style,
-) {
-    let mut first = true;
-    for line in text.lines() {
-        out.push(Line::from(vec![
-            Span::styled(
-                if first {
-                    marker.to_string()
-                } else {
-                    "  ".to_string()
-                },
-                marker_style,
-            ),
-            Span::raw(sanitize_span_text(line)),
-        ]));
-        first = false;
-    }
-    if first {
-        out.push(Line::from(Span::styled(marker.to_string(), marker_style)));
-    }
-}
-
-// Like emit_prefixed but for already-styled (markdown-rendered) lines.
-pub(super) fn emit_prefixed_lines(
-    out: &mut Vec<Line<'static>>,
-    body: Vec<Line<'static>>,
-    marker: &str,
-    marker_style: Style,
-) {
-    if body.is_empty() {
-        out.push(Line::from(Span::styled(marker.to_string(), marker_style)));
-        return;
-    }
-    for (i, line) in body.into_iter().enumerate() {
-        let lead = if i == 0 {
-            marker.to_string()
-        } else {
-            "  ".to_string()
-        };
-        let mut spans = line.spans;
-        spans.insert(0, Span::styled(lead, marker_style));
-        out.push(Line::from(spans));
-    }
-}
-
 // ratatui copies each char into a cell verbatim, so a literal tab/newline/control
 // char would garble later cells on repaint. All foreign text passes through here.
 pub(super) fn sanitize_span_text(s: &str) -> String {

@@ -101,6 +101,9 @@ impl App {
             }
             ControllerEvent::TurnComplete => {
                 self.status.clear();
+                if !matches!(self.log.last(), None | Some(LogEntry::Blank)) {
+                    self.push(LogEntry::Blank);
+                }
             }
             ControllerEvent::MaxIterations => {
                 self.push(LogEntry::Warn("hit MAX_ITERATIONS".into()));
@@ -144,8 +147,11 @@ impl App {
                 self.session_picker = Some((sessions, 0));
             }
             // The /model picker renders from the daemon's models, not a compiled-in list.
-            ControllerEvent::Capabilities { models, .. } => {
+            ControllerEvent::Capabilities {
+                models, commands, ..
+            } => {
                 self.models = models.into_iter().map(|m| (m.label, m.id)).collect();
+                self.commands = commands;
             }
         }
     }
