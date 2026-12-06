@@ -23,8 +23,9 @@ asks how to proceed).
 `Glob`, `TodoWrite`. Tool names and field shapes are wire-compatible with Claude Code where
 they overlap, so your muscle memory transfers — only the bill changes.
 
-Shell-executing and file-mutating tools prompt before running (unless yolo mode is on);
-read-only tools auto-allow.
+Shell-executing and file-mutating tools prompt before running in normal mode; auto mode
+refuses them and yolo mode runs them unprompted (see [Session modes](../README.md#session-modes)).
+Read-only tools auto-allow.
 See [Security](security.md) for the full permission model and the `Edit`/`CreateNew`
 design.
 
@@ -100,7 +101,7 @@ uses vim's, and the rows below note the other differences.
 | — | `/peers` | list connected peer agents and spawned subagents |
 | — | `/connect-peer [id\|name\|code]` | connect a peer: a local session by id, short id or name, a remote one by pairing code; bare, pick one of this directory's other sessions (`↑` `↓`, `Enter` / `Esc`) — see [Peer agents](peers.md) |
 | — | `/auto` | toggle auto mode, for stepping away: work is delegated to a supervised subagent and nothing waits on you — see [Session modes](../README.md#session-modes) |
-| — | `/yolo` | toggle yolo mode, for when you're present and want speed: your agent's own calls stop asking and execution is delegated — see [Session modes](../README.md#session-modes) |
+| — | `/yolo` | toggle yolo mode, for when you're present and want speed: your agent's own calls stop asking, and it's told to delegate larger work — see [Session modes](../README.md#session-modes) |
 | — | `/background` (alias `/bg`) | detach and run the agent headless; with `NUDGE_RELAY` set, also shows a pairing QR. While backgrounded: `Enter` returns to the foreground, `w` cycles full-access → watch-only → agent-peer, `Ctrl-C` quits |
 | `Ctrl-C` (or `Ctrl-D` on empty input) | — | quit; typing `exit` and `Enter` also quits (answer or close an open prompt or picker first) |
 

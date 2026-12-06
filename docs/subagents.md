@@ -109,10 +109,11 @@ the README. This section covers how they work.
 `/auto` and `/yolo` each switch their mode on, or back to normal when it's already on, so
 the two are never on together. The mode survives `--resume`, which restores it and says
 so, and shows as an **AUTO** or red **YOLO** badge in the terminal and phone headers. Only a
-client that may answer permission prompts can change it: not a supervising parent, and not
-a peer agent connected with `/connect-peer`. Both modes need a session that can spawn
-subagents. Subagents never inherit a mode: their gated calls always check in with their
-parent, and they follow the project's `AGENTS.md` just as the main agent does.
+full-access client (your terminal, or a phone paired with full access) can change it; a
+supervising parent, a watch-only client and a peer agent connected with `/connect-peer`
+can't. Both modes need a session that can spawn subagents, and subagents can't spawn, so a
+subagent is always in normal mode: its risky calls check in with its parent, and it
+follows the project's `AGENTS.md` just as the main agent does.
 
 ### Auto mode
 
@@ -131,17 +132,18 @@ it decides every check-in itself:
   a **Needs you** list of everything skipped.
 
 There is no escalation to your prompt: a check-in the supervisor fails to decide is skipped
-and reported the same way, and spawning and dismissing need no approval. The main agent's
-own shell and file-writing calls come back with a reminder to delegate. Nothing
-irreversible happens without you; you read about it in the report and do it yourself.
+and reported the same way, and spawning and dismissing need no approval. Every risky call
+of the main agent's own (shell, file writes, MCP actions that aren't read-only, loading an
+MCP server) comes back refused with a reminder to delegate. Steps the supervisor sets aside
+are listed in the report for you to do yourself.
 
 ### Yolo mode
 
-Spawning and dismissing subagents run without a prompt too. The agent is told to do
-research, code survey, planning and small fixes itself, and to hand multi-file or
-long-running work to a subagent whose check-ins and result it reviews, escalating
-destructive or off-task calls to you. Its own destructive or hard-to-reverse actions still
-need your say-so: it asks in the conversation first.
+Your agent's own risky calls run without a prompt, including spawning and dismissing
+subagents. The agent is told to do research, code survey, planning and small fixes itself,
+and to hand multi-file or long-running work to a subagent whose check-ins and result it
+reviews, escalating destructive or off-task calls to you. It's also told to ask you in the conversation before
+anything destructive or hard to reverse; that is an instruction, not a gate.
 
 ## The design: an agent is just another client
 

@@ -44,19 +44,23 @@ different direction.
 
 ## Session modes
 
-Pick a mode by where you'll be while the agent works:
+Pick a mode by where you'll be while your agent works:
 
-- **Normal** (the default): you're watching, and you approve each gated call.
+- **Normal** (the default): you're watching, and you approve each risky call before it runs.
 - **Auto** (`/auto`): you're stepping away. Execution goes to a supervised subagent and
   nothing waits on you.
 - **Yolo** (`/yolo`): you're here and want speed. Your agent's own calls stop asking, and
   larger work goes to a supervised subagent.
 
+A risky call is a shell command, a file write, an MCP action that isn't read-only, or
+spawning or dismissing a subagent. A subagent's risky calls go to the agent that spawned
+it, which can pass them up to you.
+
 | | normal | auto | yolo |
 |---|---|---|---|
-| your agent's own gated calls | ask you | refused; it delegates | run without asking |
-| subagent check-ins | parent decides; may escalate to you | parent approves or denies; risky steps skipped and reported | parent decides; may escalate to you |
-| prompts you see | every gated call, plus escalations | none | escalations only |
+| your agent's own risky calls | ask you | refused (except spawning and dismissing subagents); it delegates | run without asking |
+| a subagent's risky calls | your agent decides; may pass them to you | your agent approves or denies; risky steps are skipped and listed for you | your agent decides; may pass them to you |
+| prompts you see | every risky call, plus ones passed up | none | only ones passed up |
 | use it when | you want to approve each step | you're away for a while | you're present and the prompts are friction |
 
 ### Auto mode, with a supervisor
@@ -72,18 +76,19 @@ subagent's recent activity and your project's `AGENTS.md` in view:
 - **Risky steps are skipped, not stalled**: pushes, history rewrites, deletions, writes
   outside the repo, installs. The final report lists them under **Needs you**.
 
-You never come back to an agent frozen on a permission prompt, and nothing irreversible
-happens without you. Under the hood it's the same one connection again: supervision is the
-parent attached to its child, answering its permission prompts the way you would from your
-phone. → [The case study that started it](https://blog.nuudge.workers.dev/i-didnt-build-an-auto-mode/)
+You never come back to an agent frozen on a permission prompt, and your agent is told to set
+aside anything irreversible for you. Under the hood it's the same one connection again:
+supervision is your agent attached to its subagent, answering its permission prompts the way
+you would from your phone. → [The case study that started it](https://blog.nuudge.workers.dev/i-didnt-build-an-auto-mode/)
 
 ### Yolo mode
 
-`/yolo` is the explicit no-gates choice. Its safety comes from delegation instead: the agent
-plans with you and hands execution to a subagent whose check-ins it reviews, escalating the
-scary ones to you.
+`/yolo` is the explicit no-gates choice: your agent's own shell commands, file edits and MCP
+actions run without asking. Its safety comes from delegation, which your agent is told to use
+rather than forced to: it plans with you, does small fixes itself, and hands larger work to a
+subagent whose risky calls it reviews, passing the scary ones up to you.
 
-`/auto` and `/yolo` are never on together. → [How the modes work](docs/subagents.md#session-modes)
+→ [How the modes work](docs/subagents.md#session-modes)
 
 ## One connection, every direction
 
