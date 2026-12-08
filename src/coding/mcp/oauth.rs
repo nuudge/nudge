@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use rmcp::transport::{
     StreamableHttpClientTransport,
     auth::{
-        AuthClient, AuthError, AuthorizationManager, CredentialStore, OAuthClientConfig,
-        OAuthState, OAuthTokenResponse, StoredCredentials,
+        AuthClient, AuthError, AuthorizationManager, AuthorizationRequest, CredentialStore,
+        OAuthClientConfig, OAuthState, OAuthTokenResponse, StoredCredentials,
     },
     streamable_http_client::StreamableHttpClientTransportConfig,
 };
@@ -126,10 +126,11 @@ async fn run_browser_flow(
     scopes: &[String],
     notify: Notify<'_>,
 ) -> Result<()> {
-    let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
-
+    let request = AuthorizationRequest::new(redirect_uri())
+        .with_scopes(scopes)
+        .with_client_name("nudge");
     state
-        .start_authorization(&scope_refs, &redirect_uri(), Some("nudge"))
+        .start_authorization(request)
         .await
         .map_err(|e| anyhow!("oauth start_authorization failed: {e}"))?;
 
@@ -138,9 +139,9 @@ async fn run_browser_flow(
         .await
         .map_err(|e| anyhow!("oauth get_authorization_url failed: {e}"))?;
 
-    let (code, csrf) = prompt_and_capture(name, &auth_url, notify).await?;
+    let cb = prompt_and_capture(name, &auth_url, notify).await?;
     state
-        .handle_callback(&code, &csrf)
+        .handle_callback_with_issuer(&cb.code, &cb.state, cb.iss.as_deref())
         .await
         .map_err(|e| anyhow!("oauth token exchange failed: {e}"))?;
     Ok(())
@@ -160,9 +161,10 @@ async fn pre_registered_transport(
         .await
         .map_err(|e| anyhow!("oauth discovery failed: {e}"))?;
     let metadata = mgr
-        .discover_metadata()
+        .resolve_metadata()
         .await
-        .map_err(|e| anyhow!("oauth metadata discovery failed: {e}"))?;
+        .map_err(|e| anyhow!("oauth metadata discovery failed: {e}"))?
+        .metadata;
     mgr.set_metadata(metadata);
     mgr.set_credential_store(FileCredentialStore::new(token_path(name)?));
 
@@ -183,8 +185,8 @@ async fn pre_registered_transport(
             .get_authorization_url(&scope_refs)
             .await
             .map_err(|e| anyhow!("oauth get_authorization_url failed: {e}"))?;
-        let (code, csrf) = prompt_and_capture(name, &auth_url, notify).await?;
-        mgr.exchange_code_for_token(&code, &csrf)
+        let cb = prompt_and_capture(name, &auth_url, notify).await?;
+        mgr.exchange_code_for_token_with_issuer(&cb.code, &cb.state, cb.iss.as_deref())
             .await
             .map_err(|e| anyhow!("oauth token exchange failed: {e}"))?;
     }
@@ -202,11 +204,7 @@ fn redirect_uri() -> String {
 
 /// Also sent as a `Notice` when `notify` is set, since stderr is hidden behind
 /// the TUI mid-session.
-async fn prompt_and_capture(
-    name: &str,
-    auth_url: &str,
-    notify: Notify<'_>,
-) -> Result<(String, String)> {
+async fn prompt_and_capture(name: &str, auth_url: &str, notify: Notify<'_>) -> Result<Callback> {
     tracing::info!(server = name, "oauth authorization started");
     let msg = format!(
         "[mcp] Authorize access in your browser:\n  {auth_url}\n  (waiting for the redirect on {} ...)",
@@ -225,7 +223,15 @@ async fn prompt_and_capture(
     wait_for_callback(CALLBACK_PORT).await
 }
 
-async fn wait_for_callback(port: u16) -> Result<(String, String)> {
+#[derive(Debug, PartialEq)]
+struct Callback {
+    code: String,
+    state: String,
+    /// RFC 9207 issuer; rmcp requires it when the server's metadata says it sends one.
+    iss: Option<String>,
+}
+
+async fn wait_for_callback(port: u16) -> Result<Callback> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|e| anyhow!("oauth: cannot bind callback port {port}: {e}"))?;
@@ -233,25 +239,7 @@ async fn wait_for_callback(port: u16) -> Result<(String, String)> {
 
     let mut buf = [0u8; 8192];
     let n = stream.read(&mut buf).await?;
-    let request = String::from_utf8_lossy(&buf[..n]);
-    // Request line: `GET /callback?code=...&state=...&iss=... HTTP/1.1`
-    let target = request
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("");
-    let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
-
-    let (mut code, mut csrf) = (None, None);
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            match k {
-                "code" => code = Some(percent_decode(v)),
-                "state" => csrf = Some(percent_decode(v)),
-                _ => {}
-            }
-        }
-    }
+    let callback = parse_callback(&String::from_utf8_lossy(&buf[..n]));
 
     let body = "<!doctype html><html><body style=\"font-family:sans-serif\">\
         <h3>nudge</h3><p>Authorization complete — you can close this tab.</p></body></html>";
@@ -262,10 +250,35 @@ async fn wait_for_callback(port: u16) -> Result<(String, String)> {
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.flush().await;
 
-    Ok((
-        code.ok_or_else(|| anyhow!("oauth callback missing `code`"))?,
-        csrf.ok_or_else(|| anyhow!("oauth callback missing `state`"))?,
-    ))
+    callback
+}
+
+fn parse_callback(request: &str) -> Result<Callback> {
+    // Request line: `GET /callback?code=...&state=...&iss=... HTTP/1.1`
+    let target = request
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("");
+    let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+
+    let (mut code, mut state, mut iss) = (None, None, None);
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "code" => code = Some(percent_decode(v)),
+                "state" => state = Some(percent_decode(v)),
+                "iss" => iss = Some(percent_decode(v)),
+                _ => {}
+            }
+        }
+    }
+
+    Ok(Callback {
+        code: code.ok_or_else(|| anyhow!("oauth callback missing `code`"))?,
+        state: state.ok_or_else(|| anyhow!("oauth callback missing `state`"))?,
+        iss,
+    })
 }
 
 fn percent_decode(s: &str) -> String {
@@ -387,5 +400,41 @@ impl CredentialStore for FileCredentialStore {
     async fn clear(&self) -> std::result::Result<(), AuthError> {
         let _ = std::fs::remove_file(&self.path);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_callback_with_iss() {
+        let req = "GET /callback?code=abc&state=xyz&iss=https%3A%2F%2Fauth.example.com HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        assert_eq!(
+            parse_callback(req).unwrap(),
+            Callback {
+                code: "abc".into(),
+                state: "xyz".into(),
+                iss: Some("https://auth.example.com".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_callback_without_iss() {
+        let req = "GET /callback?state=xyz&code=abc HTTP/1.1\r\n\r\n";
+        assert_eq!(
+            parse_callback(req).unwrap(),
+            Callback {
+                code: "abc".into(),
+                state: "xyz".into(),
+                iss: None,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_callback_missing_code() {
+        assert!(parse_callback("GET /callback?state=xyz HTTP/1.1\r\n\r\n").is_err());
     }
 }

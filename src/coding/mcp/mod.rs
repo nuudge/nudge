@@ -11,7 +11,7 @@ use std::path::Path;
 use anyhow::{Result, anyhow};
 use rmcp::{
     ServiceExt,
-    model::{CallToolRequestParams, Content, Tool},
+    model::{CallToolRequestParams, ContentBlock, Tool},
     service::{RoleClient, RunningService},
     transport::{
         ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess,
@@ -461,7 +461,7 @@ fn tool_to_schema(namespaced: &str, tool: &Tool) -> Value {
     })
 }
 
-fn flatten_content(content: &[Content]) -> String {
+fn flatten_content(content: &[ContentBlock]) -> String {
     content
         .iter()
         .filter_map(|c| c.as_text().map(|t| t.text.clone()))

@@ -244,12 +244,12 @@ where
     async fn send(&mut self, frame: &F) -> Result<()> {
         let bytes = serde_json::to_vec(frame)?;
         let sealed = self.cipher.seal(&bytes);
-        self.sink.send(Message::Binary(sealed)).await?;
+        self.sink.send(Message::Binary(sealed.into())).await?;
         Ok(())
     }
 
     async fn keepalive(&mut self) -> Result<()> {
-        self.sink.send(Message::Ping(Vec::new())).await?;
+        self.sink.send(Message::Ping(Vec::new().into())).await?;
         Ok(())
     }
 }
@@ -319,9 +319,11 @@ mod tests {
         tokio::spawn(async move {
             for _ in 0..3 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                tx.unbounded_send(Ok(Message::Pong(Vec::new()))).unwrap();
+                tx.unbounded_send(Ok(Message::Pong(Vec::new().into())))
+                    .unwrap();
             }
-            tx.unbounded_send(Ok(Message::Binary(sealed))).unwrap();
+            tx.unbounded_send(Ok(Message::Binary(sealed.into())))
+                .unwrap();
             std::future::pending::<()>().await;
         });
 
