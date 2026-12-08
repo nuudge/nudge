@@ -1202,6 +1202,7 @@ mod tests {
             models: vec![ModelInfo {
                 id: "id1".into(),
                 label: "L1".into(),
+                context_window: None,
             }],
             mcp: Vec::new(),
             peers: Vec::new(),

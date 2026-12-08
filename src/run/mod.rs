@@ -116,14 +116,7 @@ pub async fn host(cli: Cli) -> Result<()> {
 
     ui_cfg.models = resolve_models(&provider, MODELS).await;
     let mut cfg = cfg;
-    cfg.models = ui_cfg
-        .models
-        .iter()
-        .map(|(label, id)| core::ModelInfo {
-            id: id.clone(),
-            label: label.clone(),
-        })
-        .collect();
+    cfg.models = ui_cfg.models.clone();
 
     // Failures are skipped; a TUI user also sees them as Notices, since the log is out of view.
     let mut startup_errors = Vec::new();

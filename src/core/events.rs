@@ -14,10 +14,13 @@ pub enum SenderRole {
 }
 
 // Plain structs (not tuples) so the Kotlin mirror stays a data class.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
     pub label: String,
+    // Max input tokens; None when the Models API didn't report it.
+    #[serde(default)]
+    pub context_window: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

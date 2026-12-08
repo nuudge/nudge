@@ -1,4 +1,4 @@
-use crate::core::events::CommandInfo;
+use crate::core::events::{CommandInfo, ModelInfo};
 use crate::core::store::InputMode;
 use crate::core::{HandoffStatus, SenderRole, SessionChoice};
 
@@ -87,9 +87,10 @@ pub(super) struct App {
     pub(super) auto_scroll: bool,
     pub(super) expanded: bool,
     pub(super) spinner_frame: usize,
+    // The latest response's context size, not a sum: each request resends the history.
+    pub(super) context_tokens: u64,
     pub(super) pending: Option<PendingPermission>,
-    // (display label, API model id)
-    pub(super) models: Vec<(String, String)>,
+    pub(super) models: Vec<ModelInfo>,
     pub(super) model_picker: Option<usize>,
     // The daemon's slash commands, for /help; a guest gets the host's.
     pub(super) commands: Vec<CommandInfo>,
@@ -135,7 +136,7 @@ pub struct UiConfig {
     pub pairing_code_agent: Option<String>,
     pub is_owner: bool,
     pub user_name: String,
-    pub models: Vec<(String, String)>,
+    pub models: Vec<ModelInfo>,
     pub input_mode: InputMode,
     pub save_input_mode: fn(InputMode) -> anyhow::Result<()>,
     pub splash: bool,
@@ -187,6 +188,7 @@ impl App {
             auto_scroll: true,
             expanded: false,
             spinner_frame: 0,
+            context_tokens: 0,
             pending: None,
             models: cfg.models,
             model_picker: None,

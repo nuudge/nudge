@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
 use crate::coding::tools;
-use crate::core::{HandoffStatus, SenderRole};
+use crate::core::{HandoffStatus, ModelInfo, SenderRole};
 
 use super::app::{App, LogEntry, Mode, PairScope};
 use super::input::wrap_input;
@@ -554,23 +554,36 @@ impl App {
                 "(scrolled — End to follow)"
             }));
         }
-        // Mode tags right-aligned on the status row; dropped when the left side needs the room.
-        let mut pills = vec![format!(" thinking: {} ", self.thinking_display)];
+        // Mode tags right-aligned on the status row; when the left side needs the room
+        // they drop from the left, so ctx goes last.
+        let mut pills = vec![Span::styled(
+            format!(" thinking: {} ", self.thinking_display),
+            self.theme.pill,
+        )];
         if self.expanded {
-            pills.push(" expanded ".into());
+            pills.push(Span::styled(" expanded ", self.theme.pill));
         }
+        let window = self
+            .models
+            .iter()
+            .find(|m| m.id == self.model)
+            .and_then(|m| m.context_window);
+        pills.push(ctx_pill(self.context_tokens, window, &self.theme));
         let left_width: usize = status.iter().map(Span::width).sum();
-        let right_width = pills.iter().map(|p| p.chars().count() + 1).sum::<usize>() - 1;
         let status_width = status_area.width as usize;
-        if left_width + right_width + 2 <= status_width {
+        let pills_width = |pills: &[Span]| pills.iter().map(|p| p.width() + 1).sum::<usize>() - 1;
+        while !pills.is_empty() && left_width + pills_width(&pills) + 2 > status_width {
+            pills.remove(0);
+        }
+        if !pills.is_empty() {
             status.push(Span::raw(
-                " ".repeat(status_width - left_width - right_width),
+                " ".repeat(status_width - left_width - pills_width(&pills)),
             ));
             for (i, pill) in pills.into_iter().enumerate() {
                 if i > 0 {
                     status.push(Span::raw(" "));
                 }
-                status.push(Span::styled(pill, self.theme.pill));
+                status.push(pill);
             }
         }
         f.render_widget(
@@ -647,7 +660,7 @@ impl App {
             let popup = centered_rect(50, 30, f.area());
             f.render_widget(Clear, popup);
             let mut body = Vec::new();
-            for (i, (label, id)) in self.models.iter().enumerate() {
+            for (i, ModelInfo { label, id, .. }) in self.models.iter().enumerate() {
                 let marker = if i == sel { "❯ " } else { "  " };
                 let current = if *id == self.model { "  (current)" } else { "" };
                 let style = if i == sel {
@@ -741,6 +754,23 @@ fn tokens(n: u64) -> String {
         1_000..1_000_000 => scaled(n, 1_000, "k"),
         _ => scaled(n, 1_000_000, "M"),
     }
+}
+
+// ` ctx ▰▰▰▱▱▱▱▱ 42% `, or ` ctx 84k ` when the model's window is unknown.
+fn ctx_pill(used: u64, window: Option<u64>, theme: &super::theme::Theme) -> Span<'static> {
+    const CELLS: u64 = 8;
+    let Some(window) = window.filter(|w| *w > 0) else {
+        return Span::styled(format!(" ctx {} ", tokens(used)), theme.pill);
+    };
+    let pct = (used * 100 + window / 2) / window;
+    let filled = ((used * CELLS + window / 2) / window).min(CELLS) as usize;
+    let bar = "▰".repeat(filled) + &"▱".repeat(CELLS as usize - filled);
+    let style = match pct {
+        90.. => theme.pill.patch(theme.error),
+        70.. => theme.pill.patch(theme.warn),
+        _ => theme.pill,
+    };
+    Span::styled(format!(" ctx {bar} {pct}% "), style)
 }
 
 // Free rather than a method: the vim branch holds `self.vim` mutably.
@@ -1072,7 +1102,103 @@ mod tests {
             );
         }
         assert_eq!(buf[(79, y)].bg, theme.pill.bg.unwrap(), "flush right");
-        assert_eq!(buf[(40, y)].bg, Color::Reset, "padding is not a pill");
+        assert_eq!(buf[(20, y)].bg, Color::Reset, "padding is not a pill");
+    }
+
+    #[test]
+    fn ctx_pill_shows_an_eight_cell_bar_and_a_rounded_percent() {
+        let theme = super::super::theme::Theme::builtin(true);
+        for (used, text) in [
+            (0, " ctx ▱▱▱▱▱▱▱▱ 0% "),
+            (84_000, " ctx ▰▰▰▱▱▱▱▱ 42% "),
+            (200_000, " ctx ▰▰▰▰▰▰▰▰ 100% "),
+            (210_000, " ctx ▰▰▰▰▰▰▰▰ 105% "),
+        ] {
+            assert_eq!(ctx_pill(used, Some(200_000), &theme).content, text);
+        }
+    }
+
+    #[test]
+    fn ctx_pill_warns_from_70_percent_and_errors_from_90() {
+        let theme = super::super::theme::Theme::builtin(true);
+        let warn = theme.pill.patch(theme.warn);
+        let error = theme.pill.patch(theme.error);
+        for (used, style) in [
+            (138_000, theme.pill),
+            (140_000, warn),
+            (178_000, warn),
+            (180_000, error),
+        ] {
+            assert_eq!(ctx_pill(used, Some(200_000), &theme).style, style, "{used}");
+        }
+        assert_eq!(warn.bg, theme.pill.bg);
+        assert_ne!(warn.fg, theme.pill.fg);
+    }
+
+    #[test]
+    fn context_tokens_track_the_latest_usage_not_a_sum() {
+        let mut app = app(false);
+        for (in_tokens, cache_read) in [(1_000, 0), (200, 1_500)] {
+            app.handle_agent_event(crate::core::ControllerEvent::Usage {
+                in_tokens,
+                out_tokens: 300,
+                cache_write: 10,
+                cache_read,
+            });
+        }
+        assert_eq!(app.context_tokens, 200 + 1_500 + 10 + 300);
+    }
+
+    #[test]
+    fn ctx_pill_without_a_window_shows_the_token_count() {
+        let theme = super::super::theme::Theme::builtin(true);
+        let pill = ctx_pill(84_000, None, &theme);
+        assert_eq!(pill.content, " ctx 84k ");
+        assert_eq!(pill.style, theme.pill);
+    }
+
+    #[test]
+    fn narrow_status_rows_drop_thinking_then_expanded_then_ctx() {
+        let mut app = app(false);
+        app.status = "thinking".into();
+        app.thinking_display = "summarized".into();
+        app.expanded = true;
+        app.models = vec![ModelInfo {
+            id: "claude-x".into(),
+            label: "X".into(),
+            context_window: Some(200_000),
+        }];
+        let row = |app: &mut App, width: u16| {
+            let buf = draw(app, width, 10);
+            (0..width).map(|x| buf[(x, 6)].symbol()).collect::<String>()
+        };
+        assert!(
+            row(&mut app, 80).contains("ctx ▱▱▱▱▱▱▱▱ 0%"),
+            "no usage yet"
+        );
+
+        app.context_tokens = 84_000;
+        // Left side `⠋ thinking…` is 11 wide; pills need 52 with gaps, plus a 2-cell margin.
+        let cases: [(u16, &[&str]); 4] = [
+            (
+                65,
+                &["thinking: summarized", "expanded", "ctx ▰▰▰▱▱▱▱▱ 42%"],
+            ),
+            (64, &["expanded", "ctx ▰▰▰▱▱▱▱▱ 42%"]),
+            (41, &["ctx ▰▰▰▱▱▱▱▱ 42%"]),
+            (30, &[]),
+        ];
+        for (width, shown) in cases {
+            let row = row(&mut app, width);
+            for pill in shown {
+                assert!(row.contains(pill), "{pill} at width {width}: {row}");
+            }
+            for pill in ["thinking:", "expanded", "ctx"] {
+                if !shown.iter().any(|s| s.starts_with(pill)) {
+                    assert!(!row.contains(pill), "{pill} at width {width}: {row}");
+                }
+            }
+        }
     }
 
     #[test]

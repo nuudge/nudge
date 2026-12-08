@@ -1,8 +1,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use tokio::sync::mpsc;
 
-use crate::core::UiEvent;
 use crate::core::store::InputMode;
+use crate::core::{ModelInfo, UiEvent};
 
 use super::app::{App, LogEntry, Mode};
 use super::vim::{Intercept, Vim};
@@ -195,7 +195,7 @@ impl App {
                 }
                 KeyCode::Enter => {
                     self.model_picker = None;
-                    let (label, id) = self.models[sel].clone();
+                    let ModelInfo { label, id, .. } = self.models[sel].clone();
                     if id != self.model {
                         self.model = id.clone();
                         self.push(LogEntry::Info(format!("model set to {label} ({id})")));
@@ -421,7 +421,7 @@ impl App {
                 let current = self
                     .models
                     .iter()
-                    .position(|(_, id)| *id == self.model)
+                    .position(|m| m.id == self.model)
                     .unwrap_or(0);
                 self.model_picker = Some(current);
             }
@@ -1045,7 +1045,11 @@ mod tests {
         let opens: [fn(&mut App); 3] = [
             |app| request_permission(app, "rm -rf target"),
             |app| {
-                app.models = vec![("M".into(), "m".into())];
+                app.models = vec![ModelInfo {
+                    id: "m".into(),
+                    label: "M".into(),
+                    context_window: None,
+                }];
                 app.model_picker = Some(0);
             },
             |app| {

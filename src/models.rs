@@ -1,5 +1,6 @@
 use anyhow::Result;
 
+use crate::core::ModelInfo;
 use crate::llm;
 
 // (display label, API model id). Fallback when the owner's `list_models` call fails.
@@ -13,10 +14,14 @@ pub const MODELS: &[(&str, &str)] = &[
     ("Sonnet 4.6", "claude-sonnet-4-6"),
 ];
 
-pub fn owned_models(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+pub fn owned_models(pairs: &[(&str, &str)]) -> Vec<ModelInfo> {
     pairs
         .iter()
-        .map(|(l, i)| (l.to_string(), i.to_string()))
+        .map(|(l, i)| ModelInfo {
+            id: i.to_string(),
+            label: l.to_string(),
+            context_window: None,
+        })
         .collect()
 }
 
@@ -24,14 +29,21 @@ pub fn owned_models(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
 pub async fn resolve_models(
     provider: &llm::AnthropicProvider,
     fallback: &[(&str, &str)],
-) -> Vec<(String, String)> {
-    pick_models(provider.list_models().await, fallback)
+) -> Vec<ModelInfo> {
+    let fetched = provider.list_models().await.map(|models| {
+        models
+            .into_iter()
+            .map(|(label, id, context_window)| ModelInfo {
+                id,
+                label,
+                context_window,
+            })
+            .collect()
+    });
+    pick_models(fetched, fallback)
 }
 
-fn pick_models(
-    fetched: Result<Vec<(String, String)>>,
-    fallback: &[(&str, &str)],
-) -> Vec<(String, String)> {
+fn pick_models(fetched: Result<Vec<ModelInfo>>, fallback: &[(&str, &str)]) -> Vec<ModelInfo> {
     match fetched {
         Ok(models) if !models.is_empty() => models,
         Ok(_) => owned_models(fallback),
@@ -50,11 +62,12 @@ mod tests {
 
     #[test]
     fn pick_models_prefers_a_nonempty_fetch() {
-        let fetched = Ok(vec![("Fresh".to_string(), "fresh-1".to_string())]);
-        assert_eq!(
-            pick_models(fetched, FALLBACK),
-            vec![("Fresh".to_string(), "fresh-1".to_string())]
-        );
+        let fresh = vec![ModelInfo {
+            id: "fresh-1".into(),
+            label: "Fresh".into(),
+            context_window: Some(200_000),
+        }];
+        assert_eq!(pick_models(Ok(fresh.clone()), FALLBACK), fresh);
     }
 
     #[test]

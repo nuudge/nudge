@@ -11,6 +11,7 @@ impl App {
                 cache_write,
                 cache_read,
             } => {
+                self.context_tokens = in_tokens + cache_read + cache_write + out_tokens;
                 self.push(LogEntry::Usage {
                     in_tokens,
                     out_tokens,
@@ -150,7 +151,7 @@ impl App {
             ControllerEvent::Capabilities {
                 models, commands, ..
             } => {
-                self.models = models.into_iter().map(|m| (m.label, m.id)).collect();
+                self.models = models;
                 self.commands = commands;
             }
         }
