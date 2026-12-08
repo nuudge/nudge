@@ -280,11 +280,6 @@ private fun ContextBar(
 
 @Composable
 private fun ContextLine(usage: ContextUsage) {
-    val accent = when (usage.level) {
-        CtxLevel.Normal -> MaterialTheme.colorScheme.primary
-        CtxLevel.Warn -> MaterialTheme.colorScheme.tertiary
-        CtxLevel.Error -> MaterialTheme.colorScheme.error
-    }
     Row(
         modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -295,10 +290,11 @@ private fun ContextLine(usage: ContextUsage) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.width(8.dp))
-        if (usage.fraction != null) {
+        val fraction = usage.fraction
+        if (fraction != null) {
             LinearProgressIndicator(
-                progress = { usage.fraction },
-                color = accent,
+                progress = { fraction },
+                color = usageColor(fraction),
                 trackColor = MaterialTheme.colorScheme.surface,
                 gapSize = 0.dp,
                 drawStopIndicator = {},
@@ -311,7 +307,7 @@ private fun ContextLine(usage: ContextUsage) {
         Text(
             text = usage.label,
             style = MaterialTheme.typography.labelSmall,
-            color = if (usage.level == CtxLevel.Normal) MaterialTheme.colorScheme.onSurfaceVariant else accent,
+            color = fraction?.let(::usageColor) ?: MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
         )
     }

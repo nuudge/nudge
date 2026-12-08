@@ -1,22 +1,29 @@
 package io.gitlab.hongtao1207.nudge.app
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import java.util.Locale
 
-enum class CtxLevel { Normal, Warn, Error }
+private val Green = Color(0xFF43A047)
+private val Orange = Color(0xFFFB8C00)
+private val Red = Color(0xFFE53935)
+
+// Green to 30%, orange at 70% and red from 90%, the TUI's warn and error thresholds.
+fun usageColor(fraction: Float): Color = when {
+    fraction >= 0.9f -> Red
+    fraction >= 0.7f -> lerp(Orange, Red, (fraction - 0.7f) / 0.2f)
+    fraction > 0.3f -> lerp(Green, Orange, (fraction - 0.3f) / 0.4f)
+    else -> Green
+}
 
 // `fraction` is null when the model's window is unknown, so only a token count shows.
-data class ContextUsage(val fraction: Float?, val label: String, val level: CtxLevel)
+data class ContextUsage(val fraction: Float?, val label: String)
 
 fun contextUsage(used: Long, window: Long?): ContextUsage {
-    if (window == null || window <= 0) return ContextUsage(null, "${tokens(used)} tokens", CtxLevel.Normal)
+    if (window == null || window <= 0) return ContextUsage(null, "${tokens(used)} tokens")
     val pct = (used * 100 + window / 2) / window
-    val level = when {
-        pct >= 90 -> CtxLevel.Error
-        pct >= 70 -> CtxLevel.Warn
-        else -> CtxLevel.Normal
-    }
     val fraction = (used.toFloat() / window).coerceAtMost(1f)
-    return ContextUsage(fraction, "$pct% · ${tokens(used)} of ${tokens(window)}", level)
+    return ContextUsage(fraction, "$pct% · ${tokens(used)} of ${tokens(window)}")
 }
 
 fun tokens(n: Long): String {
