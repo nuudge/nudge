@@ -1150,6 +1150,15 @@ mod tests {
     }
 
     #[test]
+    fn a_resume_count_sets_context_tokens_without_a_log_line() {
+        let mut app = app(false);
+        let before = app.log.len();
+        app.handle_agent_event(crate::core::ControllerEvent::ContextTokens { tokens: 84_000 });
+        assert_eq!(app.context_tokens, 84_000);
+        assert_eq!(app.log.len(), before);
+    }
+
+    #[test]
     fn ctx_pill_without_a_window_shows_the_token_count() {
         let theme = super::super::theme::Theme::builtin(true);
         let pill = ctx_pill(84_000, None, &theme);

@@ -94,6 +94,12 @@ class FramesTest {
             """{"Event":{"seq":6,"event":{"Usage":{"in_tokens":10,"out_tokens":20,"cache_write":1,"cache_read":2}}}}""",
         )
         assertEquals(ServerFrame.Event(6, ControllerEvent.Usage(10, 20, 1, 2)), usage)
+
+        val context = WireJson.decodeFromString(
+            ServerFrame.serializer(),
+            """{"Event":{"seq":7,"event":{"ContextTokens":{"tokens":84000}}}}""",
+        )
+        assertEquals(ServerFrame.Event(7, ControllerEvent.ContextTokens(84000)), context)
     }
 
     @Test

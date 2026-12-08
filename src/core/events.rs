@@ -86,6 +86,10 @@ pub enum AgentEvent {
         cache_write: u64,
         cache_read: u64,
     },
+    // A resumed transcript's size, counted before its first response.
+    ContextTokens {
+        tokens: u64,
+    },
     AssistantText {
         text: String,
     },
@@ -155,6 +159,9 @@ pub enum ControllerEvent {
         out_tokens: u64,
         cache_write: u64,
         cache_read: u64,
+    },
+    ContextTokens {
+        tokens: u64,
     },
     AssistantText {
         text: String,

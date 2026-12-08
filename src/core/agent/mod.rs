@@ -101,6 +101,27 @@ async fn run_loop<P: Provider, B: Backend>(
             })
             .await;
     }
+    // Usage isn't persisted, so a resumed transcript is counted before its first turn.
+    // Newer models reject a trailing assistant turn as prefill (400), so a one-char user
+    // probe closes it, overcounting by a few tokens.
+    if !messages.is_empty() {
+        let mut counted = messages.clone();
+        if counted.last().is_some_and(|m| m.role != "user") {
+            counted.push(Message {
+                role: "user".into(),
+                content: vec![ContentBlock::Text { text: ".".into() }],
+            });
+        }
+        let req = turn_request(&cfg, &backend, &peers, &peer_factory, mode, &counted, None);
+        match provider.count_tokens(&req).await {
+            Ok(tokens) => {
+                let _ = agent_tx.send(AgentEvent::ContextTokens { tokens }).await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "couldn't count the resumed context")
+            }
+        }
+    }
     loop {
         let (who, mut user_text) = loop {
             let input = match pending_input.take() {
@@ -233,32 +254,19 @@ async fn run_loop<P: Provider, B: Backend>(
                     .send(capabilities_event(&cfg, &backend, &peers))
                     .await;
             }
-            let (mut tools, tool_cache_boundary) = backend.tool_schemas();
-            tools.extend(peer_tools::schemas(
+            let req = turn_request(
+                &cfg,
+                &backend,
                 &peers,
                 &peer_factory,
-                mode == SessionMode::Auto,
-            ));
-            let mut system = backend.system_blocks();
-            if let Some(text) = peer_tools::roster_system_text(&peers) {
-                system.push(crate::llm::SystemBlock { text, cache: false });
-            }
-            system.extend(peer_tools::mode_system_block(mode));
-            let req = Request {
-                model: &cfg.model,
-                max_tokens: cfg.max_tokens,
-                thinking_display: &cfg.thinking_display,
-                system,
-                tools,
-                tool_cache_boundary,
-                web_search: backend.web_search(),
-                container: if resuming_pause {
+                mode,
+                &messages,
+                if resuming_pause {
                     container.as_deref()
                 } else {
                     None
                 },
-                messages: &messages,
-            };
+            );
 
             let resp = match provider.complete(&req).await {
                 Ok(r) => r,
@@ -620,6 +628,39 @@ fn capabilities_event<B: Backend>(cfg: &AgentConfig, backend: &B, peers: &PeerSe
         models: cfg.models.clone(),
         mcp: backend.mcp_catalog(),
         peers: peers.infos(),
+    }
+}
+
+fn turn_request<'a, B: Backend>(
+    cfg: &'a AgentConfig,
+    backend: &B,
+    peers: &PeerSet,
+    peer_factory: &Option<PeerFactory>,
+    mode: SessionMode,
+    messages: &'a [Message],
+    container: Option<&'a str>,
+) -> Request<'a> {
+    let (mut tools, tool_cache_boundary) = backend.tool_schemas();
+    tools.extend(peer_tools::schemas(
+        peers,
+        peer_factory,
+        mode == SessionMode::Auto,
+    ));
+    let mut system = backend.system_blocks();
+    if let Some(text) = peer_tools::roster_system_text(peers) {
+        system.push(crate::llm::SystemBlock { text, cache: false });
+    }
+    system.extend(peer_tools::mode_system_block(mode));
+    Request {
+        model: &cfg.model,
+        max_tokens: cfg.max_tokens,
+        thinking_display: &cfg.thinking_display,
+        system,
+        tools,
+        tool_cache_boundary,
+        web_search: backend.web_search(),
+        container,
+        messages,
     }
 }
 

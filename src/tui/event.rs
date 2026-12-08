@@ -19,6 +19,7 @@ impl App {
                     cache_read,
                 });
             }
+            ControllerEvent::ContextTokens { tokens } => self.context_tokens = tokens,
             ControllerEvent::AssistantText { text } => {
                 self.push(LogEntry::Assistant(text));
                 self.push(LogEntry::Blank);

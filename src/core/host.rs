@@ -379,6 +379,7 @@ fn translate(ev: AgentEvent, pending: &mut HashMap<String, PendingPrompt>) -> Co
             cache_write,
             cache_read,
         },
+        AgentEvent::ContextTokens { tokens } => ControllerEvent::ContextTokens { tokens },
         AgentEvent::AssistantText { text } => ControllerEvent::AssistantText { text },
         AgentEvent::AssistantThinking { text } => ControllerEvent::AssistantThinking { text },
         AgentEvent::ToolUseStart { id, name, summary } => {

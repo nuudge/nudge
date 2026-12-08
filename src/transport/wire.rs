@@ -572,6 +572,18 @@ mod tests {
         ));
     }
 
+    // Pinned for the Kotlin mirror (FramesTest).
+    #[test]
+    fn context_tokens_wire_bytes() {
+        let ev = ControllerEvent::ContextTokens { tokens: 84_000 };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert_eq!(json, r#"{"ContextTokens":{"tokens":84000}}"#);
+        assert!(matches!(
+            serde_json::from_str::<ControllerEvent>(&json).unwrap(),
+            ControllerEvent::ContextTokens { tokens: 84_000 }
+        ));
+    }
+
     #[test]
     fn session_picker_round_trips() {
         let ev = ControllerEvent::SessionPicker {

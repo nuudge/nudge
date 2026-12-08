@@ -292,6 +292,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 is ControllerEvent.Usage -> _state.update {
                     it.copy(contextTokens = event.inTokens + event.cacheRead + event.cacheWrite + event.outTokens)
                 }
+                is ControllerEvent.ContextTokens -> _state.update { it.copy(contextTokens = event.tokens) }
                 ControllerEvent.Unknown -> Unit
             }
         }
