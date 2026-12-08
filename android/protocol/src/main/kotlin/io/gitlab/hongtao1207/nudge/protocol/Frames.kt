@@ -51,7 +51,11 @@ private fun splitTagged(decoder: JsonDecoder): Pair<String, JsonElement?> =
 // ── ControllerEvent (core -> client) ─────────────────────────────────────────
 // Field order mirrors the Rust serde structs exactly (byte-pinned in FramesTest).
 @Serializable
-data class ModelInfo(val id: String, val label: String)
+data class ModelInfo(
+    val id: String,
+    val label: String,
+    @SerialName("context_window") val contextWindow: Long? = null,
+)
 
 @Serializable
 data class CommandInfo(val name: String, val usage: String)
