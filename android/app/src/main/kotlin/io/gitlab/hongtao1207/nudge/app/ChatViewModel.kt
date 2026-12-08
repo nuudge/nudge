@@ -56,7 +56,12 @@ data class ChatUiState(
     val pendingPermission: PendingPermission? = null,
     val sessionInfo: SessionContext? = null,
     val capabilities: ControllerEvent.Capabilities? = null,
-)
+    // The latest response's context size, not a sum: each request resends the history.
+    val contextTokens: Long = 0,
+) {
+    val contextWindow: Long?
+        get() = capabilities?.models?.find { it.id == sessionInfo?.model }?.contextWindow
+}
 
 // Listener callbacks fire on OkHttp's thread; MutableStateFlow updates are thread-safe, so
 // no marshalling. User bubbles come from the daemon's UserMessage echo, so replay rebuilds
@@ -114,6 +119,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 pendingPermission = null,
                 sessionInfo = null,
                 capabilities = null,
+                contextTokens = 0,
             )
         }
         val decoded = try {
@@ -189,6 +195,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 pendingPermission = null,
                 sessionInfo = null,
                 capabilities = null,
+                contextTokens = 0,
             )
         }
     }
@@ -282,7 +289,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 is ControllerEvent.Capabilities -> _state.update { it.copy(capabilities = event) }
-                is ControllerEvent.Usage -> Unit
+                is ControllerEvent.Usage -> _state.update {
+                    it.copy(contextTokens = event.inTokens + event.cacheRead + event.cacheWrite + event.outTokens)
+                }
+                is ControllerEvent.ContextTokens -> _state.update { it.copy(contextTokens = event.tokens) }
                 ControllerEvent.Unknown -> Unit
             }
         }

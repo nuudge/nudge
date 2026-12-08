@@ -733,6 +733,7 @@ async fn relay_client_reconnects_and_resumes_after_a_drop() {
             models: vec![ModelInfo {
                 id: "id1".into(),
                 label: "L1".into(),
+                context_window: None,
             }],
             mcp: Vec::new(),
             peers: Vec::new(),

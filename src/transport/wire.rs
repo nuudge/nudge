@@ -517,6 +517,7 @@ mod tests {
             models: vec![ModelInfo {
                 id: "id1".into(),
                 label: "L1".into(),
+                context_window: Some(200_000),
             }],
             mcp: vec![McpServerInfo {
                 name: "gitlab".into(),
@@ -533,7 +534,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&cap).unwrap(),
-            r#"{"Capabilities":{"commands":[{"name":"/model","usage":"u"}],"models":[{"id":"id1","label":"L1"}],"mcp":[{"name":"gitlab","description":"d","loaded":false}],"peers":[{"name":"child-ab12cd34","kind":"Agent","supervised":true,"session_id":"s1","task":null}]}}"#
+            r#"{"Capabilities":{"commands":[{"name":"/model","usage":"u"}],"models":[{"id":"id1","label":"L1","context_window":200000}],"mcp":[{"name":"gitlab","description":"d","loaded":false}],"peers":[{"name":"child-ab12cd34","kind":"Agent","supervised":true,"session_id":"s1","task":null}]}}"#
         );
     }
 
@@ -568,6 +569,18 @@ mod tests {
                 yolo: false,
                 ..
             }
+        ));
+    }
+
+    // Pinned for the Kotlin mirror (FramesTest).
+    #[test]
+    fn context_tokens_wire_bytes() {
+        let ev = ControllerEvent::ContextTokens { tokens: 84_000 };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert_eq!(json, r#"{"ContextTokens":{"tokens":84000}}"#);
+        assert!(matches!(
+            serde_json::from_str::<ControllerEvent>(&json).unwrap(),
+            ControllerEvent::ContextTokens { tokens: 84_000 }
         ));
     }
 

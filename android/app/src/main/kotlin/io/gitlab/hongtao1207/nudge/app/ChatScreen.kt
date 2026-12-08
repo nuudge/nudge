@@ -86,7 +86,7 @@ fun ChatScreen(viewModel: ChatViewModel) {
         )
 
         state.sessionInfo?.let {
-            ContextBar(it, state.capabilities, viewModel::selectModel)
+            ContextBar(it, state.capabilities, state.contextTokens, state.contextWindow, viewModel::selectModel)
         }
 
         // A detached session is still bound and reattaches via the status bar, not here.
@@ -185,6 +185,8 @@ private fun StatusIndicator(connection: Connection) {
 private fun ContextBar(
     info: SessionContext,
     capabilities: ControllerEvent.Capabilities?,
+    contextTokens: Long,
+    contextWindow: Long?,
     onSelectModel: (String) -> Unit,
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -229,6 +231,18 @@ private fun ContextBar(
                     models = capabilities?.models.orEmpty(),
                     onSelect = onSelectModel,
                     modifier = Modifier.weight(1f),
+                )
+                val pill = ctxPill(contextTokens, contextWindow)
+                Text(
+                    text = pill.text,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = when (pill.level) {
+                        CtxLevel.Normal -> MaterialTheme.colorScheme.onSurfaceVariant
+                        CtxLevel.Warn -> MaterialTheme.colorScheme.tertiary
+                        CtxLevel.Error -> MaterialTheme.colorScheme.error
+                    },
+                    maxLines = 1,
+                    modifier = Modifier.padding(start = 6.dp),
                 )
                 info.gitBranch?.let {
                     Text(

@@ -379,6 +379,7 @@ fn translate(ev: AgentEvent, pending: &mut HashMap<String, PendingPrompt>) -> Co
             cache_write,
             cache_read,
         },
+        AgentEvent::ContextTokens { tokens } => ControllerEvent::ContextTokens { tokens },
         AgentEvent::AssistantText { text } => ControllerEvent::AssistantText { text },
         AgentEvent::AssistantThinking { text } => ControllerEvent::AssistantThinking { text },
         AgentEvent::ToolUseStart { id, name, summary } => {
@@ -1202,6 +1203,7 @@ mod tests {
             models: vec![ModelInfo {
                 id: "id1".into(),
                 label: "L1".into(),
+                context_window: None,
             }],
             mcp: Vec::new(),
             peers: Vec::new(),

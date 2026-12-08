@@ -94,6 +94,12 @@ class FramesTest {
             """{"Event":{"seq":6,"event":{"Usage":{"in_tokens":10,"out_tokens":20,"cache_write":1,"cache_read":2}}}}""",
         )
         assertEquals(ServerFrame.Event(6, ControllerEvent.Usage(10, 20, 1, 2)), usage)
+
+        val context = WireJson.decodeFromString(
+            ServerFrame.serializer(),
+            """{"Event":{"seq":7,"event":{"ContextTokens":{"tokens":84000}}}}""",
+        )
+        assertEquals(ServerFrame.Event(7, ControllerEvent.ContextTokens(84000)), context)
     }
 
     @Test
@@ -147,14 +153,14 @@ class FramesTest {
     fun capabilitiesDecodesAndRoundTrips() {
         val decoded = WireJson.decodeFromString(
             ServerFrame.serializer(),
-            """{"Event":{"seq":1,"event":{"Capabilities":{"commands":[{"name":"/model","usage":"u"}],"models":[{"id":"id1","label":"L1"}],"mcp":[{"name":"gitlab","description":"d","loaded":false}],"peers":[{"name":"child-ab12cd34","kind":"Agent","supervised":true,"session_id":"s1","task":null}]}}}}""",
+            """{"Event":{"seq":1,"event":{"Capabilities":{"commands":[{"name":"/model","usage":"u"}],"models":[{"id":"id1","label":"L1","context_window":200000}],"mcp":[{"name":"gitlab","description":"d","loaded":false}],"peers":[{"name":"child-ab12cd34","kind":"Agent","supervised":true,"session_id":"s1","task":null}]}}}}""",
         )
         assertEquals(
             ServerFrame.Event(
                 1,
                 ControllerEvent.Capabilities(
                     listOf(CommandInfo("/model", "u")),
-                    listOf(ModelInfo("id1", "L1")),
+                    listOf(ModelInfo("id1", "L1", 200_000)),
                     listOf(McpServerInfo("gitlab", "d", false)),
                     listOf(PeerInfo("child-ab12cd34", ClientKind.Agent, true, "s1", null)),
                 ),
@@ -176,6 +182,12 @@ class FramesTest {
             """{"Capabilities":{"commands":[],"models":[],"mcp":[]}}""",
         )
         assertEquals(ControllerEvent.Capabilities(emptyList(), emptyList(), emptyList(), emptyList()), old)
+
+        // An older daemon omits `context_window`.
+        assertEquals(
+            ModelInfo("id1", "L1", null),
+            WireJson.decodeFromString(ModelInfo.serializer(), """{"id":"id1","label":"L1"}"""),
+        )
     }
 
     @Test

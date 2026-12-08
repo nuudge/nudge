@@ -54,8 +54,9 @@ impl AnthropicProvider {
         }
     }
 
-    // (display label, model id), newest first. Also pre-fills the capability cache.
-    pub async fn list_models(&self) -> Result<Vec<(String, String)>> {
+    // (display label, model id, max input tokens), newest first. Also pre-fills the
+    // capability cache.
+    pub async fn list_models(&self) -> Result<Vec<(String, String, Option<u64>)>> {
         let resp = self
             .client
             .get(format!("{MODELS_URL}?limit=1000"))
@@ -78,7 +79,7 @@ impl AnthropicProvider {
         Ok(resp
             .data
             .into_iter()
-            .map(|m| (m.display_name, m.id))
+            .map(|m| (m.display_name, m.id, m.max_input_tokens))
             .collect())
     }
 
@@ -483,6 +484,7 @@ struct ModelsResponse {
 struct ModelInfo {
     id: String,
     display_name: String,
+    max_input_tokens: Option<u64>,
     capabilities: Option<WireCapabilities>,
 }
 
@@ -571,22 +573,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn models_response_maps_to_label_id_pairs_in_order() {
+    fn models_response_maps_to_label_id_window_in_order() {
         let json = r#"{"data": [
-            {"id": "claude-opus-4-8", "display_name": "Claude Opus 4.8"},
-            {"id": "claude-fable-5", "display_name": "Fable 5"}
+            {"id": "claude-opus-4-8", "display_name": "Claude Opus 4.8", "max_input_tokens": 1000000},
+            {"id": "claude-fable-5", "display_name": "Fable 5", "max_input_tokens": null},
+            {"id": "claude-mythos-5", "display_name": "Mythos 5"}
         ]}"#;
         let resp: ModelsResponse = serde_json::from_str(json).unwrap();
-        let pairs: Vec<(String, String)> = resp
+        let models: Vec<(String, String, Option<u64>)> = resp
             .data
             .into_iter()
-            .map(|m| (m.display_name, m.id))
+            .map(|m| (m.display_name, m.id, m.max_input_tokens))
             .collect();
         assert_eq!(
-            pairs,
+            models,
             vec![
-                ("Claude Opus 4.8".to_string(), "claude-opus-4-8".to_string()),
-                ("Fable 5".to_string(), "claude-fable-5".to_string()),
+                (
+                    "Claude Opus 4.8".to_string(),
+                    "claude-opus-4-8".to_string(),
+                    Some(1_000_000)
+                ),
+                ("Fable 5".to_string(), "claude-fable-5".to_string(), None),
+                ("Mythos 5".to_string(), "claude-mythos-5".to_string(), None),
             ]
         );
     }

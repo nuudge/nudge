@@ -4395,3 +4395,114 @@ async fn a_reference_to_a_dropped_peer_says_it_disconnected() {
         "a peer that came back and was then dismissed is forgotten"
     );
 }
+
+// `count: None` fails every count.
+struct CountingProvider {
+    count: Option<u64>,
+    counted: std::sync::Arc<std::sync::Mutex<Vec<Vec<Message>>>>,
+}
+impl Provider for CountingProvider {
+    async fn complete(&self, _req: &Request<'_>) -> Result<Response> {
+        Ok(end_turn_response("ok"))
+    }
+    async fn count_tokens(&self, req: &Request<'_>) -> Result<u64> {
+        self.counted.lock().unwrap().push(req.messages.to_vec());
+        self.count
+            .ok_or_else(|| anyhow::anyhow!("simulated count failure"))
+    }
+}
+
+fn prior_turn() -> Vec<Message> {
+    let text = |role: &str, text: &str| Message {
+        role: role.into(),
+        content: vec![ContentBlock::Text { text: text.into() }],
+    };
+    vec![text("user", "hi"), text("assistant", "hello")]
+}
+
+// Runs one turn and returns every event up to its TurnComplete.
+async fn run_counted_turn(
+    count: Option<u64>,
+    initial: Vec<Message>,
+) -> (Vec<AgentEvent>, Vec<Vec<Message>>) {
+    let (session, dir) = mk_session();
+    let counted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = CountingProvider {
+        count,
+        counted: counted.clone(),
+    };
+    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (agent_tx, mut agent_rx) = mpsc::channel(16);
+    let task = tokio::spawn(run_agent(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        session,
+        initial,
+        mk_io(ui_rx, agent_tx, PeerSet::default(), None),
+    ));
+    ui_tx
+        .send((None, UiEvent::UserMessage { text: "go".into() }))
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    loop {
+        match agent_rx.recv().await {
+            Some(AgentEvent::TurnComplete) => break,
+            Some(ev) => events.push(ev),
+            None => panic!("loop ended early"),
+        }
+    }
+    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    task.await.unwrap().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    let counted = counted.lock().unwrap().clone();
+    (events, counted)
+}
+
+#[tokio::test]
+async fn a_resumed_session_reports_its_counted_context_before_any_turn() {
+    let (events, counted) = run_counted_turn(Some(1_234), prior_turn()).await;
+    assert!(
+        matches!(
+            events.first(),
+            Some(AgentEvent::ContextTokens { tokens: 1_234 })
+        ),
+        "{events:?}"
+    );
+    let [msgs] = counted.as_slice() else {
+        panic!("expected one count, got {counted:?}")
+    };
+    let roles: Vec<&str> = msgs.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(
+        roles,
+        ["user", "assistant", "user"],
+        "a trailing assistant turn is closed by a user probe"
+    );
+}
+
+#[tokio::test]
+async fn a_fresh_session_counts_nothing() {
+    let (events, counted) = run_counted_turn(Some(1_234), Vec::new()).await;
+    assert!(counted.is_empty());
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ContextTokens { .. }))
+    );
+}
+
+#[tokio::test]
+async fn a_failed_resume_count_is_skipped_and_the_turn_still_runs() {
+    let (events, counted) = run_counted_turn(None, prior_turn()).await;
+    assert_eq!(counted.len(), 1);
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        AgentEvent::ContextTokens { .. } | AgentEvent::Error { .. }
+    )));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::AssistantText { text } if text == "ok"))
+    );
+}

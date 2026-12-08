@@ -51,7 +51,11 @@ private fun splitTagged(decoder: JsonDecoder): Pair<String, JsonElement?> =
 // ── ControllerEvent (core -> client) ─────────────────────────────────────────
 // Field order mirrors the Rust serde structs exactly (byte-pinned in FramesTest).
 @Serializable
-data class ModelInfo(val id: String, val label: String)
+data class ModelInfo(
+    val id: String,
+    val label: String,
+    @SerialName("context_window") val contextWindow: Long? = null,
+)
 
 @Serializable
 data class CommandInfo(val name: String, val usage: String)
@@ -98,6 +102,10 @@ sealed class ControllerEvent {
         @SerialName("cache_write") val cacheWrite: Long,
         @SerialName("cache_read") val cacheRead: Long,
     ) : ControllerEvent()
+
+    // A resumed session's counted context, sent before its first response.
+    @Serializable
+    data class ContextTokens(val tokens: Long) : ControllerEvent()
 
     @Serializable
     data class AssistantText(val text: String) : ControllerEvent()
@@ -159,6 +167,7 @@ object ControllerEventSerializer : KSerializer<ControllerEvent> {
             is ControllerEvent.SessionInfo -> emitTagged(j, "SessionInfo", ControllerEvent.SessionInfo.serializer(), value)
             is ControllerEvent.Capabilities -> emitTagged(j, "Capabilities", ControllerEvent.Capabilities.serializer(), value)
             is ControllerEvent.Usage -> emitTagged(j, "Usage", ControllerEvent.Usage.serializer(), value)
+            is ControllerEvent.ContextTokens -> emitTagged(j, "ContextTokens", ControllerEvent.ContextTokens.serializer(), value)
             is ControllerEvent.AssistantText -> emitTagged(j, "AssistantText", ControllerEvent.AssistantText.serializer(), value)
             is ControllerEvent.AssistantThinking -> emitTagged(j, "AssistantThinking", ControllerEvent.AssistantThinking.serializer(), value)
             is ControllerEvent.ToolUseStart -> emitTagged(j, "ToolUseStart", ControllerEvent.ToolUseStart.serializer(), value)
@@ -183,6 +192,7 @@ object ControllerEventSerializer : KSerializer<ControllerEvent> {
             "SessionInfo" -> dec(ControllerEvent.SessionInfo.serializer())
             "Capabilities" -> dec(ControllerEvent.Capabilities.serializer())
             "Usage" -> dec(ControllerEvent.Usage.serializer())
+            "ContextTokens" -> dec(ControllerEvent.ContextTokens.serializer())
             "AssistantText" -> dec(ControllerEvent.AssistantText.serializer())
             "AssistantThinking" -> dec(ControllerEvent.AssistantThinking.serializer())
             "ToolUseStart" -> dec(ControllerEvent.ToolUseStart.serializer())
