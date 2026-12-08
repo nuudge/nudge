@@ -249,9 +249,9 @@ async fn wait_for_callback(port: u16) -> Result<Callback> {
     let callback = parse_callback(&String::from_utf8_lossy(&buf[..n]));
 
     let body = "<!doctype html><html><body style=\"font-family:sans-serif\">\
-        <h3>nudge</h3><p>Authorization complete — you can close this tab.</p></body></html>";
+        <h3>Authentication successful</h3><p>You can close this window and return to nudge.</p></body></html>";
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(response.as_bytes()).await;
