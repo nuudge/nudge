@@ -542,10 +542,8 @@ impl App {
             .iter()
             .find(|m| m.id == self.model)
             .and_then(|m| m.context_window);
-        let mut status = vec![
-            ctx_pill(self.context_tokens, window, &self.theme),
-            Span::raw(" "),
-        ];
+        let mut status = ctx_pill(self.context_tokens, window, &self.theme);
+        status.push(Span::raw(" "));
         if !self.status.is_empty() {
             let frame = SPINNER_FRAMES[self.spinner_frame % SPINNER_FRAMES.len()];
             status.push(Span::raw(" "));
@@ -757,26 +755,51 @@ fn tokens(n: u64) -> String {
     }
 }
 
-// `ctx ▰▰▰▱▱▱▱▱  42%`, or `ctx  84k` when the model's window is unknown. Numbers are
-// padded so the status text after it doesn't shift as they grow.
-fn ctx_pill(used: u64, window: Option<u64>, theme: &super::theme::Theme) -> Span<'static> {
-    const CELLS: u64 = 8;
+// `ctx ▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱  42%`, or `ctx  84k` when the model's window is unknown. Numbers
+// are padded so the status text after it doesn't shift as they grow.
+fn ctx_pill(used: u64, window: Option<u64>, theme: &super::theme::Theme) -> Vec<Span<'static>> {
+    const CELLS: u64 = 20;
     let normal = Style {
         bg: None,
         ..theme.pill
     };
     let Some(window) = window.filter(|w| *w > 0) else {
-        return Span::styled(format!("ctx {:>4}", tokens(used)), normal);
+        return vec![Span::styled(format!("ctx {:>4}", tokens(used)), normal)];
     };
     let pct = (used * 100 + window / 2) / window;
     let filled = ((used * CELLS + window / 2) / window).min(CELLS) as usize;
-    let bar = "▰".repeat(filled) + &"▱".repeat(CELLS as usize - filled);
-    let style = match pct {
-        90.. => normal.patch(theme.error),
-        70.. => normal.patch(theme.warn),
-        _ => normal,
+    let usage = normal.fg(usage_color(used as f32 / window as f32, theme));
+    vec![
+        Span::styled("ctx ", normal),
+        Span::styled("▰".repeat(filled), usage),
+        Span::styled(
+            "▱".repeat(CELLS as usize - filled),
+            normal.patch(theme.border),
+        ),
+        Span::styled(format!(" {pct:>3}%"), usage),
+    ]
+}
+
+// Success to 30%, fading to warn at 70% and error at 90%, as on Android. Colours that
+// aren't RGB (256-colour terminals, named theme colours) step instead of fading.
+fn usage_color(fraction: f32, theme: &super::theme::Theme) -> Color {
+    let fg = |s: Style| s.fg.unwrap_or_default();
+    let (success, warn, error) = (fg(theme.success), fg(theme.warn), fg(theme.error));
+    let blend = |a, b, t| match (a, b) {
+        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+            gradient(&[[r1, g1, b1], [r2, g2, b2]], t)
+        }
+        _ => a,
     };
-    Span::styled(format!("ctx {bar} {pct:>3}%"), style)
+    if fraction >= 0.9 {
+        error
+    } else if fraction >= 0.7 {
+        blend(warn, error, (fraction - 0.7) / 0.2)
+    } else if fraction > 0.3 {
+        blend(success, warn, (fraction - 0.3) / 0.4)
+    } else {
+        success
+    }
 }
 
 // Free rather than a method: the vim branch holds `self.vim` mutably.
@@ -1111,7 +1134,7 @@ mod tests {
             "ctx has no background"
         );
         assert_eq!(buf[(0, y)].symbol(), "c", "ctx flush left");
-        assert_eq!(buf[(19, y)].fg, theme.accent.fg.unwrap(), "spinner");
+        assert_eq!(buf[(31, y)].fg, theme.accent.fg.unwrap(), "spinner");
         for pill in ["thinking: summarized", "expanded"] {
             let cell = cell_of(&buf, y, pill);
             assert_eq!(
@@ -1130,24 +1153,52 @@ mod tests {
             bg: None,
             ..theme.pill
         };
-        let (warn, error) = (normal.patch(theme.warn), normal.patch(theme.error));
+        let fg = |s: Style| s.fg.unwrap();
+        let (success, warn, error) = (fg(theme.success), fg(theme.warn), fg(theme.error));
+        let rgb = |c| match c {
+            Color::Rgb(r, g, b) => [r, g, b],
+            _ => panic!("{c:?}"),
+        };
+        let halfway = gradient(&[rgb(success), rgb(warn)], (0.5 - 0.3) / 0.4);
+        assert!(halfway != success && halfway != warn);
         let w = Some(200_000);
-        for (used, window, text, style) in [
-            (0, w, "ctx ▱▱▱▱▱▱▱▱   0%", normal),
-            (84_000, w, "ctx ▰▰▰▱▱▱▱▱  42%", normal),
-            (138_000, w, "ctx ▰▰▰▰▰▰▱▱  69%", normal),
-            (140_000, w, "ctx ▰▰▰▰▰▰▱▱  70%", warn),
-            (180_000, w, "ctx ▰▰▰▰▰▰▰▱  90%", error),
-            (210_000, w, "ctx ▰▰▰▰▰▰▰▰ 105%", error),
-            (84_000, None, "ctx  84k", normal),
-            (84_000, Some(0), "ctx  84k", normal),
+        for (used, filled, pct, colour) in [
+            (0, 0, "  0%", success),
+            (40_000, 4, " 20%", success),
+            (100_000, 10, " 50%", halfway),
+            (140_000, 14, " 70%", warn),
+            (180_000, 18, " 90%", error),
+            (210_000, 20, "105%", error),
         ] {
-            let pill = ctx_pill(used, window, &theme);
+            let usage = normal.fg(colour);
+            let expected = [
+                ("ctx ".to_string(), normal),
+                ("▰".repeat(filled), usage),
+                ("▱".repeat(20 - filled), normal.patch(theme.border)),
+                (format!(" {pct}"), usage),
+            ];
+            let got: Vec<_> = ctx_pill(used, w, &theme)
+                .into_iter()
+                .map(|s| (s.content.into_owned(), s.style))
+                .collect();
+            assert_eq!(got, expected, "{used}");
+        }
+        for window in [None, Some(0)] {
             assert_eq!(
-                (pill.content.as_ref(), pill.style),
-                (text, style),
-                "{used}/{window:?}"
+                ctx_pill(84_000, window, &theme),
+                vec![Span::styled("ctx  84k", normal)]
             );
+        }
+    }
+
+    #[test]
+    fn usage_colour_steps_when_the_theme_is_not_rgb() {
+        let mut theme = super::super::theme::Theme::builtin(true);
+        theme.success = Style::default().fg(Color::Indexed(2));
+        theme.warn = Style::default().fg(Color::Indexed(3));
+        theme.error = Style::default().fg(Color::Indexed(1));
+        for (fraction, colour) in [(0.5, 2), (0.8, 3), (0.9, 1)] {
+            assert_eq!(usage_color(fraction, &theme), Color::Indexed(colour));
         }
     }
 
@@ -1187,17 +1238,20 @@ mod tests {
         };
 
         app.context_tokens = 84_000;
-        // Left side `ctx bar  ⠋ thinking…` is 30 wide; pills need 33 with the gap, plus
+        // Left side `ctx bar  ⠋ thinking…` is 42 wide; pills need 33 with the gap, plus
         // a 2-cell margin.
         let cases: [(u16, &[&str]); 4] = [
-            (65, &["thinking: summarized", "expanded"]),
-            (64, &["expanded"]),
-            (42, &["expanded"]),
-            (41, &[]),
+            (77, &["thinking: summarized", "expanded"]),
+            (76, &["expanded"]),
+            (54, &["expanded"]),
+            (53, &[]),
         ];
         for (width, shown) in cases {
             let row = row(&mut app, width);
-            assert!(row.starts_with("ctx ▰▰▰▱▱▱▱▱  42%"), "width {width}: {row}");
+            assert!(
+                row.starts_with("ctx ▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱  42%"),
+                "width {width}: {row}"
+            );
             for pill in shown {
                 assert!(row.contains(pill), "{pill} at width {width}: {row}");
             }
