@@ -772,7 +772,10 @@ fn ctx_pill(used: u64, window: Option<u64>, theme: &super::theme::Theme) -> Vec<
     vec![
         Span::styled("ctx ", normal),
         Span::styled("▰".repeat(filled), usage),
-        Span::styled("▱".repeat(CELLS as usize - filled), normal),
+        Span::styled(
+            "▱".repeat(CELLS as usize - filled),
+            normal.patch(theme.border),
+        ),
         Span::styled(format!(" {pct:>3}%"), usage),
     ]
 }
@@ -1171,7 +1174,7 @@ mod tests {
             let expected = [
                 ("ctx ".to_string(), normal),
                 ("▰".repeat(filled), usage),
-                ("▱".repeat(20 - filled), normal),
+                ("▱".repeat(20 - filled), normal.patch(theme.border)),
                 (format!(" {pct}"), usage),
             ];
             let got: Vec<_> = ctx_pill(used, w, &theme)
