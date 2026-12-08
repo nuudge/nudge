@@ -4,22 +4,19 @@ import java.util.Locale
 
 enum class CtxLevel { Normal, Warn, Error }
 
-data class CtxPill(val text: String, val level: CtxLevel)
+// `fraction` is null when the model's window is unknown, so only a token count shows.
+data class ContextUsage(val fraction: Float?, val label: String, val level: CtxLevel)
 
-private const val CELLS = 8L
-
-// `ctx ▰▰▰▱▱▱▱▱ 42%`, or `ctx 84k` when the model's window is unknown.
-fun ctxPill(used: Long, window: Long?): CtxPill {
-    if (window == null || window <= 0) return CtxPill("ctx ${tokens(used)}", CtxLevel.Normal)
+fun contextUsage(used: Long, window: Long?): ContextUsage {
+    if (window == null || window <= 0) return ContextUsage(null, "${tokens(used)} tokens", CtxLevel.Normal)
     val pct = (used * 100 + window / 2) / window
-    val filled = ((used * CELLS + window / 2) / window).coerceAtMost(CELLS).toInt()
-    val bar = "▰".repeat(filled) + "▱".repeat(CELLS.toInt() - filled)
     val level = when {
         pct >= 90 -> CtxLevel.Error
         pct >= 70 -> CtxLevel.Warn
         else -> CtxLevel.Normal
     }
-    return CtxPill("ctx $bar $pct%", level)
+    val fraction = (used.toFloat() / window).coerceAtMost(1f)
+    return ContextUsage(fraction, "$pct% · ${tokens(used)} of ${tokens(window)}", level)
 }
 
 fun tokens(n: Long): String {

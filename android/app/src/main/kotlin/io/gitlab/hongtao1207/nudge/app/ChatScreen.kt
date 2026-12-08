@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
@@ -232,18 +233,6 @@ private fun ContextBar(
                     onSelect = onSelectModel,
                     modifier = Modifier.weight(1f),
                 )
-                val pill = ctxPill(contextTokens, contextWindow)
-                Text(
-                    text = pill.text,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = when (pill.level) {
-                        CtxLevel.Normal -> MaterialTheme.colorScheme.onSurfaceVariant
-                        CtxLevel.Warn -> MaterialTheme.colorScheme.tertiary
-                        CtxLevel.Error -> MaterialTheme.colorScheme.error
-                    },
-                    maxLines = 1,
-                    modifier = Modifier.padding(start = 6.dp),
-                )
                 info.gitBranch?.let {
                     Text(
                         text = " · $it",
@@ -260,6 +249,7 @@ private fun ContextBar(
                     modifier = Modifier.clickable { expanded = !expanded },
                 )
             }
+            ContextLine(contextUsage(contextTokens, contextWindow))
             if (expanded) {
                 Text(
                     text = info.cwd,
@@ -285,6 +275,45 @@ private fun ContextBar(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ContextLine(usage: ContextUsage) {
+    val accent = when (usage.level) {
+        CtxLevel.Normal -> MaterialTheme.colorScheme.primary
+        CtxLevel.Warn -> MaterialTheme.colorScheme.tertiary
+        CtxLevel.Error -> MaterialTheme.colorScheme.error
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "Context",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.width(8.dp))
+        if (usage.fraction != null) {
+            LinearProgressIndicator(
+                progress = { usage.fraction },
+                color = accent,
+                trackColor = MaterialTheme.colorScheme.surface,
+                gapSize = 0.dp,
+                drawStopIndicator = {},
+                modifier = Modifier.weight(1f).height(4.dp).clip(CircleShape),
+            )
+            Spacer(Modifier.width(8.dp))
+        } else {
+            Spacer(Modifier.weight(1f))
+        }
+        Text(
+            text = usage.label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (usage.level == CtxLevel.Normal) MaterialTheme.colorScheme.onSurfaceVariant else accent,
+            maxLines = 1,
+        )
     }
 }
 
