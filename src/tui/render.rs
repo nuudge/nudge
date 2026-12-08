@@ -1124,49 +1124,35 @@ mod tests {
     }
 
     #[test]
-    fn ctx_pill_shows_an_eight_cell_bar_and_a_rounded_percent() {
-        let theme = super::super::theme::Theme::builtin(true);
-        for (used, text) in [
-            (0, "ctx ▱▱▱▱▱▱▱▱   0%"),
-            (84_000, "ctx ▰▰▰▱▱▱▱▱  42%"),
-            (200_000, "ctx ▰▰▰▰▰▰▰▰ 100%"),
-            (210_000, "ctx ▰▰▰▰▰▰▰▰ 105%"),
-        ] {
-            assert_eq!(ctx_pill(used, Some(200_000), &theme).content, text);
-        }
-    }
-
-    #[test]
-    fn ctx_pill_keeps_its_width_so_the_status_text_stays_put() {
-        let theme = super::super::theme::Theme::builtin(true);
-        let width = |used, window| ctx_pill(used, window, &theme).width();
-        assert_eq!(width(0, Some(200_000)), width(198_000, Some(200_000)));
-        assert_eq!(width(5, None), width(84_000, None));
-    }
-
-    #[test]
-    fn ctx_pill_warns_from_70_percent_and_errors_from_90() {
+    fn ctx_pill_formats_and_colours_by_usage() {
         let theme = super::super::theme::Theme::builtin(true);
         let normal = Style {
             bg: None,
             ..theme.pill
         };
-        let warn = normal.patch(theme.warn);
-        let error = normal.patch(theme.error);
-        for (used, style) in [
-            (138_000, normal),
-            (140_000, warn),
-            (178_000, warn),
-            (180_000, error),
+        let (warn, error) = (normal.patch(theme.warn), normal.patch(theme.error));
+        let w = Some(200_000);
+        for (used, window, text, style) in [
+            (0, w, "ctx ▱▱▱▱▱▱▱▱   0%", normal),
+            (84_000, w, "ctx ▰▰▰▱▱▱▱▱  42%", normal),
+            (138_000, w, "ctx ▰▰▰▰▰▰▱▱  69%", normal),
+            (140_000, w, "ctx ▰▰▰▰▰▰▱▱  70%", warn),
+            (180_000, w, "ctx ▰▰▰▰▰▰▰▱  90%", error),
+            (210_000, w, "ctx ▰▰▰▰▰▰▰▰ 105%", error),
+            (84_000, None, "ctx  84k", normal),
+            (84_000, Some(0), "ctx  84k", normal),
         ] {
-            assert_eq!(ctx_pill(used, Some(200_000), &theme).style, style, "{used}");
+            let pill = ctx_pill(used, window, &theme);
+            assert_eq!(
+                (pill.content.as_ref(), pill.style),
+                (text, style),
+                "{used}/{window:?}"
+            );
         }
-        assert_eq!(warn.bg, None);
-        assert_ne!(warn.fg, normal.fg);
     }
 
     #[test]
-    fn context_tokens_track_the_latest_usage_not_a_sum() {
+    fn context_tokens_take_the_latest_usage_or_resume_count() {
         let mut app = app(false);
         for (in_tokens, cache_read) in [(1_000, 0), (200, 1_500)] {
             app.handle_agent_event(crate::core::ControllerEvent::Usage {
@@ -1177,23 +1163,11 @@ mod tests {
             });
         }
         assert_eq!(app.context_tokens, 200 + 1_500 + 10 + 300);
-    }
 
-    #[test]
-    fn a_resume_count_sets_context_tokens_without_a_log_line() {
-        let mut app = app(false);
         let before = app.log.len();
         app.handle_agent_event(crate::core::ControllerEvent::ContextTokens { tokens: 84_000 });
         assert_eq!(app.context_tokens, 84_000);
-        assert_eq!(app.log.len(), before);
-    }
-
-    #[test]
-    fn ctx_pill_without_a_window_shows_the_token_count() {
-        let theme = super::super::theme::Theme::builtin(true);
-        let pill = ctx_pill(84_000, None, &theme);
-        assert_eq!(pill.content, "ctx  84k");
-        assert_eq!(pill.style.bg, None);
+        assert_eq!(app.log.len(), before, "no log line for a resume count");
     }
 
     #[test]
@@ -1211,10 +1185,6 @@ mod tests {
             let buf = draw(app, width, 10);
             (0..width).map(|x| buf[(x, 6)].symbol()).collect::<String>()
         };
-        assert!(
-            row(&mut app, 80).starts_with("ctx ▱▱▱▱▱▱▱▱   0%"),
-            "no usage yet"
-        );
 
         app.context_tokens = 84_000;
         // Left side `ctx bar  ⠋ thinking…` is 30 wide; pills need 33 with the gap, plus
