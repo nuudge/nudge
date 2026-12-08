@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::{Result, anyhow};
+use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::{
     ServiceExt,
     model::{CallToolRequestParams, ContentBlock, Tool},
@@ -48,6 +49,8 @@ pub enum Transport {
     Http {
         url: String,
         auth: HttpAuth,
+        /// Sent on MCP requests only, not on OAuth discovery or token requests.
+        headers: HashMap<HeaderName, HeaderValue>,
     },
 }
 
@@ -80,6 +83,8 @@ struct ServerEntry {
     #[serde(default)]
     env: BTreeMap<String, String>,
     url: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
     token: Option<String>,
     token_env: Option<String>,
     /// `"oauth"` runs the OAuth flow; anything else uses the static token.
@@ -108,6 +113,18 @@ pub fn load_config(cwd: &Path) -> Result<Vec<ServerSpec>> {
 fn entry_to_spec(name: String, e: ServerEntry) -> Result<ServerSpec> {
     // `url` wins if both are set.
     let transport = if let Some(url) = e.url {
+        let headers = e
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                let header = HeaderName::try_from(k.as_str())
+                    .map_err(|err| anyhow!("server '{name}': invalid header name `{k}`: {err}"))?;
+                let value = HeaderValue::try_from(v.as_str()).map_err(|err| {
+                    anyhow!("server '{name}': invalid value for header `{k}`: {err}")
+                })?;
+                Ok((header, value))
+            })
+            .collect::<Result<_>>()?;
         let auth = if e.auth.as_deref() == Some("oauth") {
             let client_secret =
                 match &e.client_secret_env {
@@ -131,7 +148,7 @@ fn entry_to_spec(name: String, e: ServerEntry) -> Result<ServerSpec> {
             };
             HttpAuth::Static(token.map(|t| format!("Bearer {t}")))
         };
-        Transport::Http { url, auth }
+        Transport::Http { url, auth, headers }
     } else if let Some(command) = e.command {
         Transport::Stdio {
             command,
@@ -424,9 +441,10 @@ async fn connect_one(
             });
             ().serve(TokioChildProcess::new(cmd)?).await?
         }
-        Transport::Http { url, auth } => match auth {
+        Transport::Http { url, auth, headers } => match auth {
             HttpAuth::Static(auth_header) => {
-                let mut config = StreamableHttpClientTransportConfig::with_uri(url.as_str());
+                let mut config = StreamableHttpClientTransportConfig::with_uri(url.as_str())
+                    .custom_headers(headers.clone());
                 config.auth_header = auth_header.clone();
                 ().serve(StreamableHttpClientTransport::from_config(config))
                     .await?
@@ -439,6 +457,7 @@ async fn connect_one(
                 let transport = oauth::authorized_transport(
                     &spec.name,
                     url,
+                    headers,
                     scopes,
                     client_id.as_deref(),
                     client_secret.as_deref(),
@@ -479,4 +498,54 @@ fn sanitize(s: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(entry: Value) -> Result<ServerSpec> {
+        entry_to_spec("srv".into(), serde_json::from_value(entry).unwrap())
+    }
+
+    #[test]
+    fn http_headers_are_parsed() {
+        let s = spec(json!({
+            "url": "https://example.com/mcp",
+            "headers": { "X-Gitlab-Enabled-Mcp-Server-Toolsets": "core,orbit" }
+        }))
+        .unwrap();
+        let Transport::Http { headers, .. } = s.transport else {
+            panic!("expected http transport");
+        };
+        assert_eq!(headers.len(), 1);
+        assert_eq!(
+            headers[&HeaderName::from_static("x-gitlab-enabled-mcp-server-toolsets")],
+            "core,orbit"
+        );
+    }
+
+    #[test]
+    fn invalid_header_name_is_rejected() {
+        let err = spec(json!({
+            "url": "https://example.com/mcp",
+            "headers": { "Bad Name": "x" }
+        }))
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("server 'srv'"), "{err}");
+        assert!(err.to_string().contains("Bad Name"), "{err}");
+    }
+
+    #[test]
+    fn invalid_header_value_is_rejected() {
+        let err = spec(json!({
+            "url": "https://example.com/mcp",
+            "headers": { "X-Ok": "line\nbreak" }
+        }))
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("server 'srv'"), "{err}");
+        assert!(err.to_string().contains("X-Ok"), "{err}");
+    }
 }

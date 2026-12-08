@@ -2,10 +2,12 @@
 //! refresh; this module opens the browser, catches the loopback redirect, and
 //! persists tokens so the browser flow runs once per server.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
+use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::transport::{
     StreamableHttpClientTransport,
     auth::{
@@ -38,14 +40,17 @@ struct PersistedAuth {
 pub async fn authorized_transport(
     name: &str,
     url: &str,
+    headers: &HashMap<HeaderName, HeaderValue>,
     scopes: &[String],
     client_id: Option<&str>,
     client_secret: Option<&str>,
     notify: Notify<'_>,
 ) -> Result<AuthedTransport> {
     let result = match client_id {
-        Some(cid) => pre_registered_transport(name, url, scopes, cid, client_secret, notify).await,
-        None => dcr_transport(name, url, scopes, notify).await,
+        Some(cid) => {
+            pre_registered_transport(name, url, headers, scopes, cid, client_secret, notify).await
+        }
+        None => dcr_transport(name, url, headers, scopes, notify).await,
     };
     match &result {
         Ok(_) => tracing::info!(server = name, "oauth authorized"),
@@ -59,6 +64,7 @@ pub async fn authorized_transport(
 async fn dcr_transport(
     name: &str,
     url: &str,
+    headers: &HashMap<HeaderName, HeaderValue>,
     scopes: &[String],
     notify: Notify<'_>,
 ) -> Result<AuthedTransport> {
@@ -67,7 +73,7 @@ async fn dcr_transport(
     if let Some(saved) = load_tokens(name)?
         && let Some(am) = revive_saved_credentials(name, url, saved).await
     {
-        return Ok(make_transport(url, am));
+        return Ok(make_transport(url, headers, am));
     }
 
     let mut state = OAuthState::new(url, None)
@@ -81,7 +87,7 @@ async fn dcr_transport(
     let am = state
         .into_authorization_manager()
         .ok_or_else(|| anyhow!("oauth: not authorized after flow"))?;
-    Ok(make_transport(url, am))
+    Ok(make_transport(url, headers, am))
 }
 
 /// `None` means the caller should re-run the browser flow. Re-persists on
@@ -112,11 +118,15 @@ async fn revive_saved_credentials(
     Some(am)
 }
 
-fn make_transport(url: &str, am: AuthorizationManager) -> AuthedTransport {
+fn make_transport(
+    url: &str,
+    headers: &HashMap<HeaderName, HeaderValue>,
+    am: AuthorizationManager,
+) -> AuthedTransport {
     let client = AuthClient::new(reqwest::Client::default(), am);
     StreamableHttpClientTransport::with_client(
         client,
-        StreamableHttpClientTransportConfig::with_uri(url),
+        StreamableHttpClientTransportConfig::with_uri(url).custom_headers(headers.clone()),
     )
 }
 
@@ -152,6 +162,7 @@ async fn run_browser_flow(
 async fn pre_registered_transport(
     name: &str,
     url: &str,
+    headers: &HashMap<HeaderName, HeaderValue>,
     scopes: &[String],
     client_id: &str,
     client_secret: Option<&str>,
@@ -191,11 +202,7 @@ async fn pre_registered_transport(
             .map_err(|e| anyhow!("oauth token exchange failed: {e}"))?;
     }
 
-    let client = AuthClient::new(reqwest::Client::default(), mgr);
-    Ok(StreamableHttpClientTransport::with_client(
-        client,
-        StreamableHttpClientTransportConfig::with_uri(url),
-    ))
+    Ok(make_transport(url, headers, mgr))
 }
 
 fn redirect_uri() -> String {
