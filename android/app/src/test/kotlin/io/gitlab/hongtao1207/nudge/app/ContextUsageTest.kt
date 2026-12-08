@@ -1,37 +1,45 @@
 package io.gitlab.hongtao1207.nudge.app
 
+import androidx.compose.ui.graphics.Color
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ContextUsageTest {
-    @Test
-    fun showsAnEightCellBarAndARoundedPercent() {
-        for ((used, text) in listOf(
-            0L to "ctx ▱▱▱▱▱▱▱▱ 0%",
-            84_000L to "ctx ▰▰▰▱▱▱▱▱ 42%",
-            200_000L to "ctx ▰▰▰▰▰▰▰▰ 100%",
-            210_000L to "ctx ▰▰▰▰▰▰▰▰ 105%",
-        )) {
-            assertEquals(text, ctxPill(used, 200_000).text)
+    private fun assertNear(expected: Color, actual: Color, at: Float) {
+        for ((e, a) in listOf(expected.red to actual.red, expected.green to actual.green, expected.blue to actual.blue)) {
+            assertEquals("at $at: $actual", e, a, 0.01f)
         }
     }
 
     @Test
-    fun warnsFrom70PercentAndErrorsFrom90() {
-        for ((used, level) in listOf(
-            138_000L to CtxLevel.Normal,
-            140_000L to CtxLevel.Warn,
-            178_000L to CtxLevel.Warn,
-            180_000L to CtxLevel.Error,
+    fun colourGoesFromGreenThroughOrangeToRed() {
+        assertNear(Color(0xFF43A047), usageColor(0f), 0f)
+        assertNear(Color(0xFF43A047), usageColor(0.3f), 0.3f)
+        assertNear(Color(0xFFFB8C00), usageColor(0.7f), 0.7f)
+        assertNear(Color(0xFFE53935), usageColor(0.9f), 0.9f)
+        assertNear(Color(0xFFE53935), usageColor(1f), 1f)
+        val midway = usageColor(0.5f)
+        assertTrue("$midway", midway.red > 0.27f && midway.red < 0.98f && midway.blue < 0.28f)
+    }
+
+    @Test
+    fun labelsARoundedPercentAndCapsTheBar() {
+        for ((used, expected) in listOf(
+            0L to ContextUsage(0f, "0% · 0 of 200k"),
+            84_000L to ContextUsage(0.42f, "42% · 84k of 200k"),
+            200_000L to ContextUsage(1f, "100% · 200k of 200k"),
+            210_000L to ContextUsage(1f, "105% · 210k of 200k"),
         )) {
-            assertEquals("$used", level, ctxPill(used, 200_000).level)
+            assertEquals(expected, contextUsage(used, 200_000))
         }
+        assertEquals("13% · 130k of 1M", contextUsage(130_000, 1_000_000).label)
     }
 
     @Test
     fun withoutAWindowShowsTheTokenCount() {
-        assertEquals(CtxPill("ctx 84k", CtxLevel.Normal), ctxPill(84_000, null))
-        assertEquals(CtxPill("ctx 1.5k", CtxLevel.Normal), ctxPill(1_500, 0))
-        assertEquals("ctx 2M", ctxPill(2_000_000, null).text)
+        assertEquals(ContextUsage(null, "84k tokens"), contextUsage(84_000, null))
+        assertEquals("1.5k tokens", contextUsage(1_500, 0).label)
+        assertEquals("0 tokens", contextUsage(0, null).label)
     }
 }

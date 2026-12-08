@@ -1,25 +1,29 @@
 package io.gitlab.hongtao1207.nudge.app
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import java.util.Locale
 
-enum class CtxLevel { Normal, Warn, Error }
+private val Green = Color(0xFF43A047)
+private val Orange = Color(0xFFFB8C00)
+private val Red = Color(0xFFE53935)
 
-data class CtxPill(val text: String, val level: CtxLevel)
+// Green to 30%, orange at 70% and red from 90%, the TUI's warn and error thresholds.
+fun usageColor(fraction: Float): Color = when {
+    fraction >= 0.9f -> Red
+    fraction >= 0.7f -> lerp(Orange, Red, (fraction - 0.7f) / 0.2f)
+    fraction > 0.3f -> lerp(Green, Orange, (fraction - 0.3f) / 0.4f)
+    else -> Green
+}
 
-private const val CELLS = 8L
+// `fraction` is null when the model's window is unknown, so only a token count shows.
+data class ContextUsage(val fraction: Float?, val label: String)
 
-// `ctx ▰▰▰▱▱▱▱▱ 42%`, or `ctx 84k` when the model's window is unknown.
-fun ctxPill(used: Long, window: Long?): CtxPill {
-    if (window == null || window <= 0) return CtxPill("ctx ${tokens(used)}", CtxLevel.Normal)
+fun contextUsage(used: Long, window: Long?): ContextUsage {
+    if (window == null || window <= 0) return ContextUsage(null, "${tokens(used)} tokens")
     val pct = (used * 100 + window / 2) / window
-    val filled = ((used * CELLS + window / 2) / window).coerceAtMost(CELLS).toInt()
-    val bar = "▰".repeat(filled) + "▱".repeat(CELLS.toInt() - filled)
-    val level = when {
-        pct >= 90 -> CtxLevel.Error
-        pct >= 70 -> CtxLevel.Warn
-        else -> CtxLevel.Normal
-    }
-    return CtxPill("ctx $bar $pct%", level)
+    val fraction = (used.toFloat() / window).coerceAtMost(1f)
+    return ContextUsage(fraction, "$pct% · ${tokens(used)} of ${tokens(window)}")
 }
 
 fun tokens(n: Long): String {
