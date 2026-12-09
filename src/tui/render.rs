@@ -49,7 +49,7 @@ impl App {
                         out.push(Line::from(format!("  {}", sanitize_span_text(line))));
                     }
                 }
-                LogEntry::Assistant(text) => out.extend(markdown::render(text, &self.theme)),
+                LogEntry::Assistant(text) => out.extend(markdown::render(text, &self.theme, width)),
                 LogEntry::Thinking(text) => {
                     let style = self.theme.thinking;
                     if self.expanded {

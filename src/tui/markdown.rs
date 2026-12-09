@@ -1,16 +1,19 @@
 //! CommonMark → styled ratatui lines. `render_log` shows them as they are and the log
-//! wraps them, so nothing here knows about width.
+//! wraps them; only tables use the width, wrapping inside cells to keep the grid intact.
 
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::theme::Theme;
 
 const RULE: &str = "────────────────────";
+const MIN_COL: usize = 8;
 
 struct Renderer<'a> {
     theme: &'a Theme,
+    width: usize,
     out: Vec<Line<'static>>,
     cur: Vec<Span<'static>>,
     bold: u32,
@@ -39,9 +42,10 @@ struct Table {
 }
 
 impl<'a> Renderer<'a> {
-    fn new(theme: &'a Theme) -> Self {
+    fn new(theme: &'a Theme, width: usize) -> Self {
         Self {
             theme,
+            width,
             out: Vec::new(),
             cur: Vec::new(),
             bold: 0,
@@ -321,7 +325,8 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    // Wide tables wrap rather than truncate: truncation loses more in a log view.
+    // Cells wrap within their columns so the grid survives a narrow viewport. When even
+    // MIN_COL-wide columns don't fit, rows overflow and the log wraps them.
     fn render_table(&mut self, t: Table) {
         let cols = t
             .aligns
@@ -331,10 +336,10 @@ impl<'a> Renderer<'a> {
         if cols == 0 {
             return;
         }
-        let mut widths = vec![0usize; cols];
+        let mut natural = vec![0usize; cols];
         let mut measure = |row: &[String]| {
             for (i, c) in row.iter().enumerate() {
-                widths[i] = widths[i].max(c.chars().count());
+                natural[i] = natural[i].max(c.width());
             }
         };
         measure(&t.header);
@@ -343,44 +348,127 @@ impl<'a> Renderer<'a> {
         }
 
         let prefix = self.line_prefix();
+        let budget = self.width.saturating_sub(prefix.width() + 3 * (cols - 1));
+        let widths = fit_widths(&natural, budget);
+        let rule = widths
+            .iter()
+            .map(|w| "─".repeat(*w))
+            .collect::<Vec<_>>()
+            .join("─┼─");
+        let rule = Line::from(Span::styled(format!("{prefix}{rule}"), self.theme.md_quote));
+
         if !t.header.is_empty() {
-            self.out.push(Line::from(Span::styled(
-                format!("{prefix}{}", row_string(&t.header, &widths, &t.aligns)),
-                self.theme.md_heading,
-            )));
-            let sep = widths
-                .iter()
-                .map(|w| "─".repeat(*w))
-                .collect::<Vec<_>>()
-                .join("─┼─");
-            self.out.push(Line::from(Span::styled(
-                format!("{prefix}{sep}"),
-                self.theme.md_quote,
-            )));
+            for line in row_lines(&t.header, &widths, &t.aligns) {
+                self.out.push(Line::from(Span::styled(
+                    format!("{prefix}{line}"),
+                    self.theme.md_heading,
+                )));
+            }
+            self.out.push(rule.clone());
         }
-        for row in &t.rows {
-            self.out.push(Line::from(format!(
-                "{prefix}{}",
-                row_string(row, &widths, &t.aligns)
-            )));
+        let body: Vec<Vec<String>> = t
+            .rows
+            .iter()
+            .map(|row| row_lines(row, &widths, &t.aligns))
+            .collect();
+        let ruled = body.iter().any(|lines| lines.len() > 1);
+        for (i, lines) in body.into_iter().enumerate() {
+            if ruled && i > 0 {
+                self.out.push(rule.clone());
+            }
+            for line in lines {
+                self.out.push(Line::from(format!("{prefix}{line}")));
+            }
         }
         self.out.push(Line::from(""));
     }
 }
 
-fn row_string(cells: &[String], widths: &[usize], aligns: &[Alignment]) -> String {
-    let mut parts = Vec::with_capacity(widths.len());
-    for (i, w) in widths.iter().enumerate() {
-        let cell = cells.get(i).map(String::as_str).unwrap_or("");
-        let align = aligns.get(i).copied().unwrap_or(Alignment::None);
-        parts.push(pad_cell(cell, *w, align));
+// Water-fill: columns narrower than the shared cap keep their natural width, the rest
+// split what's left, with rounding leftovers going to the widest.
+fn fit_widths(natural: &[usize], budget: usize) -> Vec<usize> {
+    if natural.iter().sum::<usize>() <= budget {
+        return natural.to_vec();
     }
-    parts.join(" │ ")
+    let mut order: Vec<usize> = (0..natural.len()).collect();
+    order.sort_by_key(|&i| natural[i]);
+    let mut widths = natural.to_vec();
+    let mut remaining = budget;
+    for (k, &i) in order.iter().enumerate() {
+        let left = natural.len() - k;
+        if natural[i] * left <= remaining {
+            remaining -= natural[i];
+            continue;
+        }
+        let (cap, extra) = (remaining / left, remaining % left);
+        for (j, &i) in order[k..].iter().enumerate() {
+            widths[i] = cap + usize::from(j >= left - extra);
+        }
+        break;
+    }
+    for (w, n) in widths.iter_mut().zip(natural) {
+        *w = (*w).max(MIN_COL.min(*n));
+    }
+    widths
+}
+
+// Greedy word wrap; a word wider than the column is broken at character boundaries.
+fn wrap_cell(s: &str, width: usize) -> Vec<String> {
+    if s.width() <= width {
+        return vec![s.to_string()];
+    }
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in s.split_whitespace() {
+        if !cur.is_empty() && cur.width() + 1 + word.width() <= width {
+            cur.push(' ');
+            cur.push_str(word);
+            continue;
+        }
+        if !cur.is_empty() {
+            lines.push(std::mem::take(&mut cur));
+        }
+        if word.width() <= width {
+            cur.push_str(word);
+            continue;
+        }
+        for c in word.chars() {
+            if !cur.is_empty() && cur.width() + c.width().unwrap_or(0) > width {
+                lines.push(std::mem::take(&mut cur));
+            }
+            cur.push(c);
+        }
+    }
+    lines.push(cur);
+    lines
+}
+
+fn row_lines(cells: &[String], widths: &[usize], aligns: &[Alignment]) -> Vec<String> {
+    let wrapped: Vec<Vec<String>> = widths
+        .iter()
+        .enumerate()
+        .map(|(i, w)| wrap_cell(cells.get(i).map(String::as_str).unwrap_or(""), *w))
+        .collect();
+    let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+    (0..height)
+        .map(|l| {
+            wrapped
+                .iter()
+                .zip(widths)
+                .enumerate()
+                .map(|(i, (cell, w))| {
+                    let text = cell.get(l).map(String::as_str).unwrap_or("");
+                    let align = aligns.get(i).copied().unwrap_or(Alignment::None);
+                    pad_cell(text, *w, align)
+                })
+                .collect::<Vec<_>>()
+                .join(" │ ")
+        })
+        .collect()
 }
 
 fn pad_cell(s: &str, width: usize, align: Alignment) -> String {
-    let len = s.chars().count();
-    let pad = width.saturating_sub(len);
+    let pad = width.saturating_sub(s.width());
     match align {
         Alignment::Right => format!("{}{s}", " ".repeat(pad)),
         Alignment::Center => {
@@ -406,14 +494,15 @@ fn sanitize(s: &str) -> String {
 }
 
 /// Parse `text` as CommonMark and render to styled lines, trimming the trailing
-/// blank so the caller's inter-entry spacing isn't doubled.
-pub fn render(text: &str, theme: &Theme) -> Vec<Line<'static>> {
+/// blank so the caller's inter-entry spacing isn't doubled. `width` is the log
+/// viewport's inner width.
+pub fn render(text: &str, theme: &Theme, width: usize) -> Vec<Line<'static>> {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
     opts.insert(Options::ENABLE_TABLES);
 
-    let mut r = Renderer::new(theme);
+    let mut r = Renderer::new(theme, width);
     for ev in Parser::new_ext(text, opts) {
         r.handle(ev);
     }
@@ -426,4 +515,103 @@ pub fn render(text: &str, theme: &Theme) -> Vec<Line<'static>> {
 
 fn line_is_blank(line: &Line<'_>) -> bool {
     line.spans.iter().all(|s| s.content.trim().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REAL: &str = "\
+| | GDK | Caproni |
+|---|---|---|
+| Invocation | gdk rails runner /scripts/run_mirror_import.rb … (docker-cmd.sh:250), a process for the import alone | loaded inside one long gitlab-rails runner process, after the setup steps |
+| Where Postgres, Gitaly, and Redis run | the same VM, over local connections | other pods, over the pod network |
+| CPU | n4-highcpu-16 (Emerald Rapids) | e2-standard-8 (Broadwell) |
+";
+
+    fn plain(text: &str, width: usize) -> Vec<String> {
+        render(text, &Theme::builtin(true), width)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    fn separator_columns(line: &str) -> Vec<usize> {
+        let mut col = 0;
+        let mut out = Vec::new();
+        for c in line.chars() {
+            if c == '│' || c == '┼' {
+                out.push(col);
+            }
+            col += c.width().unwrap_or(0);
+        }
+        out
+    }
+
+    fn assert_grid(lines: &[String], width: usize) {
+        let first = separator_columns(&lines[0]);
+        assert!(!first.is_empty());
+        for line in lines {
+            assert!(line.width() <= width, "{line:?} wider than {width}");
+            assert_eq!(separator_columns(line), first, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn fitting_table_is_unchanged() {
+        let lines = plain("| a | bb |\n|---|---:|\n| ccc | d |\n| e | f |\n", 80);
+        assert_eq!(
+            lines,
+            ["a   │ bb", "────┼───", "ccc │  d", "e   │  f"].map(String::from)
+        );
+    }
+
+    #[test]
+    fn real_table_fits_width_and_aligns() {
+        for width in [120, 80] {
+            let lines = plain(REAL, width);
+            assert_grid(&lines, width);
+            assert!(lines.len() > 5, "expected wrapped rows");
+        }
+    }
+
+    #[test]
+    fn only_wide_columns_shrink() {
+        assert_eq!(fit_widths(&[5, 50, 30], 45), vec![5, 20, 20]);
+        assert_eq!(fit_widths(&[5, 50, 30], 46), vec![5, 21, 20]);
+        assert_eq!(fit_widths(&[5, 50, 10], 40), vec![5, 25, 10]);
+    }
+
+    #[test]
+    fn long_word_is_hard_broken() {
+        assert_eq!(wrap_cell("ab abcdefghij", 4), ["ab", "abcd", "efgh", "ij"]);
+        let lines = plain(
+            &format!("| x | y |\n|---|---|\n| a | {} |\n", "z".repeat(40)),
+            20,
+        );
+        assert_grid(&lines, 20);
+    }
+
+    #[test]
+    fn rules_only_between_wrapped_rows() {
+        let fits = plain("| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n", 80);
+        assert_eq!(fits.iter().filter(|l| l.contains('┼')).count(), 1);
+        let wrapped = plain(REAL, 80);
+        assert_eq!(wrapped.iter().filter(|l| l.contains('┼')).count(), 3);
+    }
+
+    #[test]
+    fn wide_chars_align() {
+        let text = "| 名前 | note |\n|---|---|\n| 日本語のテキストです | a b c d e f g h i j k l |\n| x | y |\n";
+        let lines = plain(text, 30);
+        assert_grid(&lines, 30);
+    }
+
+    #[test]
+    fn many_columns_on_tiny_width_fall_back() {
+        let header = "| aaaaaaaaaa ".repeat(10) + "|\n" + &"|---".repeat(10) + "|\n";
+        let lines = plain(&header, 20);
+        assert_eq!(separator_columns(&lines[0]).len(), 9);
+        assert!(lines[0].width() > 20);
+    }
 }
