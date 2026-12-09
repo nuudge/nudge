@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::process::Stdio;
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -28,8 +29,7 @@ const CALLBACK_PORT: u16 = 8765;
 
 type AuthedTransport = StreamableHttpClientTransport<AuthClient<reqwest::Client>>;
 
-/// `Some` for mid-session loads, where stderr is hidden behind the TUI.
-type Notify<'a> = Option<&'a mpsc::Sender<AgentEvent>>;
+type Notify<'a> = &'a mpsc::Sender<AgentEvent>;
 
 #[derive(Serialize, Deserialize)]
 struct PersistedAuth {
@@ -209,23 +209,14 @@ fn redirect_uri() -> String {
     format!("http://127.0.0.1:{CALLBACK_PORT}/callback")
 }
 
-/// Also sent as a `Notice` when `notify` is set, since stderr is hidden behind
-/// the TUI mid-session.
+/// Sent as a `Notice`: loads happen mid-session, where stderr would draw over the TUI.
 async fn prompt_and_capture(name: &str, auth_url: &str, notify: Notify<'_>) -> Result<Callback> {
     tracing::info!(server = name, "oauth authorization started");
-    let msg = format!(
+    let text = format!(
         "[mcp] Authorize access in your browser:\n  {auth_url}\n  (waiting for the redirect on {} ...)",
         redirect_uri()
     );
-    eprintln!("\n{msg}\n");
-    if let Some(tx) = notify {
-        let _ = tx
-            .send(AgentEvent::Notice {
-                log: false,
-                text: msg,
-            })
-            .await;
-    }
+    let _ = notify.send(AgentEvent::Notice { log: false, text }).await;
     open_browser(auth_url);
     wait_for_callback(CALLBACK_PORT).await
 }
@@ -325,7 +316,11 @@ fn open_browser(url: &str) {
     } else {
         "xdg-open"
     };
-    let _ = std::process::Command::new(program).arg(url).spawn();
+    let _ = std::process::Command::new(program)
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 fn auth_dir() -> Result<PathBuf> {

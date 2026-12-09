@@ -7,6 +7,7 @@ mod oauth;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use anyhow::{Result, anyhow};
 use reqwest::header::{HeaderName, HeaderValue};
@@ -21,6 +22,7 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
@@ -277,11 +279,7 @@ impl McpRegistry {
     }
 
     /// `notify` carries an OAuth authorize URL out to the TUI.
-    pub async fn load(
-        &mut self,
-        name: &str,
-        notify: Option<&mpsc::Sender<AgentEvent>>,
-    ) -> Result<usize> {
+    pub async fn load(&mut self, name: &str, notify: &mpsc::Sender<AgentEvent>) -> Result<usize> {
         if self.servers.contains_key(name) {
             return Err(anyhow!("server '{name}' is already loaded"));
         }
@@ -416,7 +414,7 @@ impl McpRegistry {
 
 async fn connect_one(
     spec: &ServerSpec,
-    notify: Option<&mpsc::Sender<AgentEvent>>,
+    notify: &mpsc::Sender<AgentEvent>,
 ) -> Result<(Client, Vec<Tool>)> {
     let client = match &spec.transport {
         Transport::Stdio { command, args, env } => {
@@ -428,7 +426,15 @@ async fn connect_one(
                     c.env(k, v);
                 }
             });
-            ().serve(TokioChildProcess::new(cmd)?).await?
+            // Inherited stderr would draw over the TUI.
+            let (proc, stderr) = TokioChildProcess::builder(cmd)
+                .stderr(Stdio::piped())
+                .spawn()?;
+            if let Some(stderr) = stderr {
+                let name = spec.name.clone();
+                tokio::spawn(async move { forward_stderr(&name, stderr).await });
+            }
+            ().serve(proc).await?
         }
         Transport::Http { url, auth, headers } => match auth {
             HttpAuth::Static(auth_header) => {
@@ -459,6 +465,20 @@ async fn connect_one(
     };
     let tools = client.list_all_tools().await?;
     Ok((client, tools))
+}
+
+/// Drains to EOF so a chatty server never blocks on a full pipe; bytes, not
+/// `lines()`, so non-UTF-8 output can't stop the drain.
+async fn forward_stderr(server: &str, stderr: impl AsyncRead + Unpin) {
+    let mut reader = BufReader::new(stderr);
+    let mut line = Vec::new();
+    while let Ok(n) = reader.read_until(b'\n', &mut line).await
+        && n > 0
+    {
+        let text = String::from_utf8_lossy(&line);
+        tracing::info!(server, "stderr: {}", text.trim_end());
+        line.clear();
+    }
 }
 
 fn tool_to_schema(namespaced: &str, tool: &Tool) -> Value {
@@ -709,5 +729,54 @@ mod tests {
         assert!(desc.contains("- srv: MCP server (sh)"), "{desc}");
         assert!(desc.contains("- everything: "), "{desc}");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn forward_stderr_drains_a_full_pipe_into_the_log() {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        // ~120 KB overflows the pipe buffer, so the child only exits if it is drained.
+        let script = r#"printf 'bad \377 byte\n' >&2
+            i=0; while [ $i -lt 2000 ]; do
+              echo "line $i padding padding padding padding padding" >&2; i=$((i+1))
+            done
+            printf 'no newline' >&2"#;
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            forward_stderr("srv", stderr).await;
+            child.wait().await.unwrap();
+        })
+        .await
+        .expect("stderr was not drained");
+
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.matches("server=\"srv\"").count(), 2002, "{log}");
+        assert!(log.contains("stderr: bad \u{FFFD} byte"));
+        assert!(log.contains("stderr: line 1999 padding"));
+        assert!(log.contains("stderr: no newline"));
     }
 }
