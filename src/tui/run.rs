@@ -123,6 +123,7 @@ async fn run_loop<H: SessionHandle>(
                             redraw = false; // motion/button we don't act on
                         }
                     }
+                    Some(Ok(Event::Resize(..))) => {}
                     Some(Ok(_)) => { redraw = false; }
                     Some(Err(e)) => return Err(e.into()),
                     None => break,
