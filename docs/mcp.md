@@ -82,8 +82,12 @@ Each entry under `mcpServers` is one server. The transport is inferred: a `url` 
 
 **Secrets** go through env-var indirection (`token_env`, `client_secret_env`), not literals
 in the file. **OAuth tokens** are obtained interactively once (a browser opens for
-consent), then cached at `~/.nudge/mcp-auth/<server>.json` (mode `0600`) and reused on
-later runs. The OAuth redirect is a fixed loopback `http://127.0.0.1:8765/callback` — for a
+consent), then cached in the OS keychain (Windows Credential Manager, or the Secret Service
+on Linux) under service `nudge-mcp`, account `<server>`, and reused on later runs. Where no
+keychain is reachable (macOS, Android, headless Linux, SSH without a desktop session) they
+go to `~/.nudge/mcp-auth/<server>.json` (mode `0600`); a later keychain save removes that
+file. macOS is excluded because its Keychain ties an item to the creating binary's code
+signature, and unsigned nudge builds can't be granted access after an upgrade. The OAuth redirect is a fixed loopback `http://127.0.0.1:8765/callback` — for a
 pre-registered client, register that URI verbatim with the provider.
 
 The OAuth cache is keyed by server name only, so two different servers with the same
