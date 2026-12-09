@@ -57,3 +57,11 @@ edtui = { version = "0.11.10", default-features = false }
 unicode-width = "0.2"
 toml = "1.2.3"
 terminal-colorsaurus = "1.0.3"
+keyring-core = "1.1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = { version = "1.1", default-features = false }
+
+# zbus rather than dbus: pure Rust on the tokio runtime we already ship, no libdbus to link.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus-secret-service-keyring-store = { version = "1.0", features = ["rt-tokio-crypto-rust"] }
