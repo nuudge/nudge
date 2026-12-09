@@ -1,7 +1,7 @@
 //! Built-in dormant servers, defined in code so the binary needs no shipped
 //! config file.
 
-use super::{ServerSpec, Transport};
+use super::config::{ServerSpec, Transport};
 
 pub(super) fn dormant_catalog() -> Vec<ServerSpec> {
     vec![ServerSpec {
