@@ -1,10 +1,10 @@
 use anyhow::Result;
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyEventKind,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
+use crossterm::style::Print;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
@@ -231,6 +231,12 @@ async fn run_loop<H: SessionHandle>(
     Ok(())
 }
 
+// Button and wheel reports in SGR encoding, nothing more. crossterm's EnableMouseCapture
+// also turns on motion tracking, a report per pointer move that nudge ignores; through
+// tmux that stream can tangle with a late terminal reply and leak into the input.
+const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1000l";
+
 // Raw mode is owned separately (it stays on across a pair-screen suspend), so it's
 // not toggled here.
 fn enter_screen<W: Write>(w: &mut W) -> io::Result<()> {
@@ -238,7 +244,7 @@ fn enter_screen<W: Write>(w: &mut W) -> io::Result<()> {
         w,
         EnterAlternateScreen,
         EnableBracketedPaste,
-        EnableMouseCapture
+        Print(MOUSE_ON)
     )?;
     // Opt into the kitty keyboard protocol so Shift+Enter arrives as distinct
     // events. Best-effort: unsupported terminals ignore the CSI, so don't error.
@@ -256,7 +262,7 @@ fn leave_screen<W: Write>(w: &mut W) -> io::Result<()> {
     let _ = execute!(w, PopKeyboardEnhancementFlags);
     execute!(
         w,
-        DisableMouseCapture,
+        Print(MOUSE_OFF),
         DisableBracketedPaste,
         LeaveAlternateScreen
     )?;
@@ -285,4 +291,28 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result
     leave_screen(terminal.backend_mut())?;
     terminal.show_cursor()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_tracking_is_buttons_and_wheel_only_and_undone_on_leave() {
+        let mut out = Vec::new();
+        enter_screen(&mut out).unwrap();
+        let entered = String::from_utf8(out).unwrap();
+        assert!(entered.contains("\x1b[?1000h") && entered.contains("\x1b[?1006h"));
+        for motion in ["\x1b[?1002h", "\x1b[?1003h"] {
+            assert!(
+                !entered.contains(motion),
+                "{motion:?} enables motion reports"
+            );
+        }
+
+        let mut out = Vec::new();
+        leave_screen(&mut out).unwrap();
+        let left = String::from_utf8(out).unwrap();
+        assert!(left.contains("\x1b[?1000l") && left.contains("\x1b[?1006l"));
+    }
 }
