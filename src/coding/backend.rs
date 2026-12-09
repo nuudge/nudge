@@ -130,7 +130,7 @@ impl Backend for CodingBackend {
 
     async fn handle_mcp(&mut self, cmd: &McpCommand, notify: &mpsc::Sender<AgentEvent>) -> String {
         match cmd {
-            McpCommand::Load(name) => match self.mcp.load(name, Some(notify)).await {
+            McpCommand::Load(name) => match self.mcp.load(name, notify).await {
                 Ok(n) => format!("[mcp] loaded '{name}' ({n} tools) — available next turn"),
                 Err(e) => format!("[mcp] load '{name}' failed: {e:#}"),
             },
@@ -169,7 +169,7 @@ async fn load_dormant(
         .get("server")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("load_tool requires a `server` string"))?;
-    let n = mcp.load(server, Some(agent_tx)).await?;
+    let n = mcp.load(server, agent_tx).await?;
     Ok(format!(
         "Loaded MCP server '{server}' ({n} tools). Its tools are now available — call them in your next response."
     ))
