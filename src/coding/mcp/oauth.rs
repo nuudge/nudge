@@ -13,11 +13,10 @@ use rmcp::transport::{
     StreamableHttpClientTransport,
     auth::{
         AuthClient, AuthError, AuthorizationManager, AuthorizationRequest, CredentialStore,
-        OAuthClientConfig, OAuthState, OAuthTokenResponse, StoredCredentials,
+        OAuthClientConfig, OAuthState, StoredCredentials,
     },
     streamable_http_client::StreamableHttpClientTransportConfig,
 };
-use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -30,12 +29,6 @@ const CALLBACK_PORT: u16 = 8765;
 type AuthedTransport = StreamableHttpClientTransport<AuthClient<reqwest::Client>>;
 
 type Notify<'a> = &'a mpsc::Sender<AgentEvent>;
-
-#[derive(Serialize, Deserialize)]
-struct PersistedAuth {
-    client_id: String,
-    token: OAuthTokenResponse,
-}
 
 pub async fn authorized_transport(
     name: &str,
@@ -68,54 +61,23 @@ async fn dcr_transport(
     scopes: &[String],
     notify: Notify<'_>,
 ) -> Result<AuthedTransport> {
-    // A saved token that can't refresh falls through to a fresh browser flow
-    // instead of failing the first request with "Auth required".
-    if let Some(saved) = load_tokens(name)?
-        && let Some(am) = revive_saved_credentials(name, url, saved).await
-    {
-        return Ok(make_transport(url, headers, am));
-    }
-
-    let mut state = OAuthState::new(url, None)
+    let mut mgr = AuthorizationManager::new(url)
         .await
         .map_err(|e| anyhow!("oauth discovery failed: {e}"))?;
-    run_browser_flow(name, &mut state, scopes, notify).await?;
-    if let Ok((client_id, Some(token))) = state.get_credentials().await {
-        // Failing to save just means re-auth later.
-        let _ = save_tokens(name, &PersistedAuth { client_id, token });
+    mgr.set_credential_store(FileCredentialStore::new(token_path(name)?));
+
+    // A saved token that can't refresh falls through to a fresh browser flow
+    // instead of failing the first request with "Auth required".
+    if mgr.initialize_from_store().await.unwrap_or(false) && mgr.get_access_token().await.is_ok() {
+        return Ok(make_transport(url, headers, mgr));
     }
+
+    let mut state = OAuthState::Unauthorized(mgr);
+    run_browser_flow(name, &mut state, scopes, notify).await?;
     let am = state
         .into_authorization_manager()
         .ok_or_else(|| anyhow!("oauth: not authorized after flow"))?;
     Ok(make_transport(url, headers, am))
-}
-
-/// `None` means the caller should re-run the browser flow. Re-persists on
-/// success because DCR refresh tokens can rotate.
-async fn revive_saved_credentials(
-    name: &str,
-    url: &str,
-    saved: PersistedAuth,
-) -> Option<AuthorizationManager> {
-    let mut state = OAuthState::new(url, None).await.ok()?;
-    state
-        .set_credentials(&saved.client_id, saved.token)
-        .await
-        .ok()?;
-    let am = state.into_authorization_manager()?;
-    // Force a refresh: set_credentials stamps `token_received_at = now`, so
-    // get_access_token would hand back a stale token as if it were fresh.
-    match am.refresh_token().await {
-        Ok(_) => {}
-        Err(e) => {
-            tracing::warn!("[mcp] {name}: cached token refresh failed ({e}); re-authorizing");
-            return None;
-        }
-    }
-    if let Ok((client_id, Some(token))) = am.get_credentials().await {
-        let _ = save_tokens(name, &PersistedAuth { client_id, token });
-    }
-    Some(am)
 }
 
 fn make_transport(
@@ -344,23 +306,6 @@ fn token_path(name: &str) -> Result<PathBuf> {
     Ok(auth_dir()?.join(format!("{safe}.json")))
 }
 
-fn load_tokens(name: &str) -> Result<Option<PersistedAuth>> {
-    let path = token_path(name)?;
-    match std::fs::read_to_string(&path) {
-        // A stale/incompatible file just triggers a fresh auth, not an error.
-        Ok(text) => Ok(serde_json::from_str(&text).ok()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(anyhow!("reading {}: {e}", path.display())),
-    }
-}
-
-fn save_tokens(name: &str, auth: &PersistedAuth) -> Result<()> {
-    let path = token_path(name)?;
-    std::fs::write(&path, serde_json::to_string_pretty(auth)?)?;
-    restrict_perms(&path);
-    Ok(())
-}
-
 #[cfg(unix)]
 fn restrict_perms(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -438,5 +383,55 @@ mod tests {
     #[test]
     fn parse_callback_missing_code() {
         assert!(parse_callback("GET /callback?state=xyz HTTP/1.1\r\n\r\n").is_err());
+    }
+
+    fn temp_token_path() -> PathBuf {
+        std::env::temp_dir().join(format!("nudge-oauth-{}.json", uuid::Uuid::new_v4()))
+    }
+
+    #[tokio::test]
+    async fn file_credential_store_round_trips() {
+        let path = temp_token_path();
+        let store = FileCredentialStore::new(path.clone());
+        let token = serde_json::from_value(serde_json::json!({
+            "access_token": "at",
+            "token_type": "bearer",
+            "refresh_token": "rt",
+            "expires_in": 7200,
+        }))
+        .unwrap();
+        let creds = StoredCredentials::new(
+            "client".into(),
+            Some(token),
+            vec!["api".into()],
+            Some(1_700_000_000),
+        );
+
+        store.save(creds.clone()).await.unwrap();
+        let loaded = store.load().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap(),
+            serde_json::to_value(&creds).unwrap()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_token_file_has_no_usable_token() {
+        let path = temp_token_path();
+        std::fs::write(
+            &path,
+            r#"{"client_id":"client","token":{"access_token":"at","token_type":"bearer"}}"#,
+        )
+        .unwrap();
+        let loaded = FileCredentialStore::new(path.clone()).load().await.unwrap();
+        assert!(loaded.is_none_or(|c| c.token_response.is_none()));
+        std::fs::remove_file(&path).unwrap();
     }
 }
