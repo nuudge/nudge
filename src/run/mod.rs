@@ -224,6 +224,7 @@ pub async fn host(cli: Cli) -> Result<()> {
             ))
         });
 
+    let session_id = session.id.clone();
     let host = core::SessionHost::spawn(
         cfg,
         provider,
@@ -284,12 +285,39 @@ pub async fn host(cli: Cli) -> Result<()> {
         )
         .await
     } else {
-        local::run(host, ui_cfg, who, relay, peer_identity, peer_reg_tx).await
+        let result = local::run(host, ui_cfg, who, relay, peer_identity, peer_reg_tx).await;
+        print_resume_hint(&session_id);
+        result
     };
     serving.abort();
     // The listener doesn't unlink the socket file on drop.
     let _ = std::fs::remove_file(&socket_path);
     result
+}
+
+// Read back from the store, not the startup copy, so a mid-session /rename is honoured.
+// Several sessions may share a name; --resume picks the most recently active, which is
+// the one just closed.
+fn print_resume_hint(session_id: &str) {
+    match coding::find_session(session_id) {
+        Ok(row) => println!(
+            "Resume this session with: nudge --resume {}",
+            shell_quote(&peer_name(row.name.as_deref(), &row.id))
+        ),
+        Err(e) => warn!("no resume hint: {e:#}"),
+    }
+}
+
+// /rename accepts any text, so the printed command must survive a paste into a shell.
+fn shell_quote(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if plain {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
 }
 
 // The user's own `/connect-peer`, so it dials and fails exactly like one; commands aren't
@@ -362,6 +390,15 @@ async fn dial_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_label_is_the_name_or_short_id_quoted_for_the_shell() {
+        let id = "0e1b8a08-1234-4abc-8def-001122334455";
+        assert_eq!(shell_quote(&peer_name(None, id)), "0e1b8a08");
+        assert_eq!(shell_quote(&peer_name(Some("auth-fix"), id)), "auth-fix");
+        assert_eq!(shell_quote(&peer_name(Some("my fix"), id)), "'my fix'");
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+    }
 
     #[test]
     fn only_a_session_with_a_parent_gets_the_subagent_role() {
