@@ -120,20 +120,15 @@ pub async fn host(cli: Cli) -> Result<()> {
 
     // Failures are skipped; a TUI user also sees them as Notices, since the log is out of view.
     let mut startup_errors = Vec::new();
-    let mcp_specs = match coding::mcp::load_config(&session.cwd) {
-        Ok(specs) => specs,
-        Err(e) => {
-            startup_errors.push(format!("[mcp] config error: {e:#}"));
-            Vec::new()
-        }
-    };
-    let mcp = coding::mcp::McpRegistry::bootstrap(&mcp_specs).await;
-    for line in &mcp.connect_log {
-        info!("{line}");
-    }
-    startup_errors.extend(mcp.connect_errors.iter().cloned());
-
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let (mcp_specs, mcp_errors) = coding::mcp::load_config(&session.cwd, home.as_deref());
+    startup_errors.extend(
+        mcp_errors
+            .iter()
+            .map(|e| format!("[mcp] config error: {e:#}")),
+    );
+    let mcp = coding::mcp::McpRegistry::new(mcp_specs);
+
     let skills = coding::skills::SkillRegistry::discover(&session.cwd, home.as_deref());
     for line in &skills.discovery_log {
         info!("{line}");

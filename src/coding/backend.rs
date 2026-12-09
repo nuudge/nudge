@@ -211,7 +211,7 @@ fn build_system_blocks(
     system
 }
 
-// The cache breakpoint sits after the session-stable tools, so a dormant
+// The cache breakpoint sits after the session-stable tools, so an MCP
 // load/unload only touches the tail and the stable prefix stays a cache hit.
 fn build_tool_array(
     mcp: &McpRegistry,
@@ -225,9 +225,8 @@ fn build_tool_array(
     if let Some(use_skill) = skills.use_skill_schema() {
         tool_schemas.push(use_skill);
     }
-    tool_schemas.extend(mcp.always_on_schemas());
     let cache_boundary = tool_schemas.len().checked_sub(1);
-    tool_schemas.extend(mcp.dormant_schemas());
+    tool_schemas.extend(mcp.loaded_schemas());
     (tool_schemas, cache_boundary)
 }
 
@@ -323,7 +322,7 @@ mod tests {
 
         let plain = CodingBackend::new(
             dir.clone(),
-            McpRegistry::bootstrap(&[]).await,
+            McpRegistry::new(Vec::new()),
             SkillRegistry::discover(&dir, None),
             true,
         );
@@ -337,7 +336,7 @@ mod tests {
 
         let sub = CodingBackend::new(
             dir.clone(),
-            McpRegistry::bootstrap(&[]).await,
+            McpRegistry::new(Vec::new()),
             SkillRegistry::discover(&dir, None),
             true,
         )

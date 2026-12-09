@@ -8,44 +8,50 @@ Both local **stdio** subprocesses and remote **Streamable HTTP** servers are sup
 the latter with static-token, OAuth (dynamic registration), or OAuth (pre-registered
 client) auth.
 
-## The three tool layers
+## Lazy loading
 
-Tools come in three layers, by how they're loaded:
-
-| Layer | Source | Loaded |
-|---|---|---|
-| **Foundational** | the built-in native tools (`Bash`, `Read`, `Edit`, …) | always — part of the cached prompt prefix |
-| **User-specified** | [MCP](https://modelcontextprotocol.io) servers you declare in a project-local `.mcp.json` | at startup, every session — also cached |
-| **Dormant** | a built-in catalog of servers that ship with the agent | on demand, mid-session, via `/mcp load <name>` |
-
-Foundational and user-specified tools are the stable set; loading a dormant server is the
-only thing that changes the tool surface after startup. The tool array is ordered so the
-stable set sits behind a cache breakpoint, so a load/unload re-processes only the dormant
-tail — the always-on definitions stay a cache hit.
-
-## Loading dormant servers
-
-Dormant servers are defined in code (`src/coding/mcp/catalog.rs`), so they need no config
-file and ship inside the binary. Manage them from the prompt:
+Every MCP server, built-in or from `.mcp.json`, is lazy: nothing connects at startup.
+The model sees one `load_tool` tool whose description lists every server with a one-line
+description, and calls it when a task needs one of them; the server's tools join the tool
+list on the next turn. You can do the same from the prompt:
 
 ```
-/mcp                  list loaded servers + dormant ones available to load
-/mcp load <name>      connect a dormant server (tools appear next turn)
+/mcp                  list loaded servers and the ones available to load
+/mcp load <name>      connect a server (tools appear next turn)
 /mcp unload <name>    disconnect it (kills the subprocess / closes the transport)
 ```
 
-Only dormant servers can be unloaded; user-specified and foundational tools stay for the
-session. To add to the catalog, edit `dormant_catalog()` and rebuild.
+The native tools and `load_tool` form the stable part of the tool array, fixed at startup
+and sitting behind a cache breakpoint. Loaded MCP tools come after it, so a load or unload
+re-processes only that tail.
 
-## User-specified servers (`.mcp.json`)
+Connection errors surface when a server is loaded; config errors surface at startup.
 
-Drop a `.mcp.json` in the directory you run the agent from to give it extra tools from
-[MCP](https://modelcontextprotocol.io) servers, loaded at startup. Copy the template to
+The built-in catalog (`src/coding/mcp/catalog.rs`) holds only `everything`, the MCP
+reference server. A `.mcp.json` entry with the same name replaces a built-in.
+
+## Configuring servers (`.mcp.json`)
+
+nudge reads `.mcp.json` from these places, in order:
+
+1. `~/.nudge/.mcp.json`, for servers you want everywhere.
+2. `.mcp.json` in every directory from `/` down to the working directory.
+
+A later (nearer) file replaces same-named servers from earlier ones, the same precedence
+as `AGENTS.md`. A path is read once even if it appears in both lists. A missing file is
+skipped. A file that isn't valid JSON is reported at startup, naming the file, and
+skipped; a bad entry (say, an unset `token_env`) is reported with its file and server
+name, and only that entry is skipped. Everything else still loads. Copy the template to
 get started:
 
 ```bash
 cp .mcp.example.json .mcp.json
 ```
+
+A `.mcp.json` in a parent directory can define stdio commands, and they run on your
+machine with your privileges when the server is loaded. Nothing runs at startup, but in
+yolo mode the model can call `load_tool` on its own, so review `.mcp.json` files above the
+directories you work in.
 
 The MCP *protocol* is standardized, but **how a client is configured is not** — there is
 no spec for the config file, so each client (Claude Desktop, Cursor, this one) has its own
@@ -61,6 +67,7 @@ Each entry under `mcpServers` is one server. The transport is inferred: a `url` 
 
 | Field | Applies to | Meaning |
 |---|---|---|
+| `description` | both | One line shown to the model in `load_tool`, so it knows when to load the server. Defaults to `MCP server at <url>` or `MCP server (<command>)`; write a real one, or the model may never load it. |
 | `command` | stdio | Executable to launch (e.g. `npx`). |
 | `args` | stdio | Argument list. |
 | `env` | stdio | Extra environment variables for the subprocess. |
@@ -78,6 +85,9 @@ in the file. **OAuth tokens** are obtained interactively once (a browser opens f
 consent), then cached at `~/.nudge/mcp-auth/<server>.json` (mode `0600`) and reused on
 later runs. The OAuth redirect is a fixed loopback `http://127.0.0.1:8765/callback` — for a
 pre-registered client, register that URI verbatim with the provider.
+
+The OAuth cache is keyed by server name only, so two different servers with the same
+name in different `.mcp.json` files share one cached token.
 
 ## Examples
 
@@ -124,7 +134,5 @@ by default. `gmail` uses OAuth with a pre-registered client, which requires a
 Google Cloud OAuth client (client id + secret, with `http://127.0.0.1:8765/callback` as a
 registered redirect URI).
 
-Servers are launched/connected at startup; their tools appear as `server__tool`. A failed
-server is logged and skipped, and a missing or malformed `.mcp.json` is non-fatal — the
-agent just runs with its built-in tools. Keep `.mcp.json` out of version control if it
-holds credentials.
+Loaded servers' tools appear as `server__tool`. Keep `.mcp.json` out of version control
+if it holds credentials.

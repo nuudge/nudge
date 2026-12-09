@@ -6,11 +6,9 @@ use super::{ServerSpec, Transport};
 pub(super) fn dormant_catalog() -> Vec<ServerSpec> {
     vec![ServerSpec {
         name: "everything".into(),
-        description: Some(
-            "MCP reference/test server: echo, add, long-running progress, \
-                 sampling, and resource demos. Useful for exercising MCP itself."
-                .into(),
-        ),
+        description: "MCP reference/test server: echo, add, long-running progress, \
+                      sampling, and resource demos. Useful for exercising MCP itself."
+            .into(),
         transport: Transport::Stdio {
             command: "npx".into(),
             args: vec![

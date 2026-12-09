@@ -1,12 +1,12 @@
-//! MCP client. User-specified servers (`.mcp.json`) connect at startup and stay
-//! in the cached tool prefix; dormant catalog servers load/unload mid-session,
-//! the only thing that changes the tool surface after startup.
+//! MCP client. Built-in and `.mcp.json` servers form one catalog; nothing
+//! connects until a server is loaded mid-session, the only thing that changes
+//! the tool surface after startup.
 
 mod catalog;
 mod oauth;
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use reqwest::header::{HeaderName, HeaderValue};
@@ -35,8 +35,8 @@ pub const LOAD_TOOL_NAME: &str = "load_tool";
 
 pub struct ServerSpec {
     pub name: String,
-    /// Shown to the model in the `load_tool` schema; only set for dormant entries.
-    pub description: Option<String>,
+    /// Shown to the model in the `load_tool` schema.
+    pub description: String,
     pub transport: Transport,
 }
 
@@ -71,12 +71,13 @@ pub enum HttpAuth {
 #[derive(Deserialize)]
 struct ConfigFile {
     #[serde(rename = "mcpServers", default)]
-    mcp_servers: BTreeMap<String, ServerEntry>,
+    mcp_servers: BTreeMap<String, Value>,
 }
 
 /// `command` ⇒ stdio; `url` ⇒ remote HTTP.
 #[derive(Deserialize)]
 struct ServerEntry {
+    description: Option<String>,
     command: Option<String>,
     #[serde(default)]
     args: Vec<String>,
@@ -95,19 +96,60 @@ struct ServerEntry {
     client_secret_env: Option<String>,
 }
 
-pub fn load_config(cwd: &Path) -> Result<Vec<ServerSpec>> {
-    let path = cwd.join(CONFIG_FILE);
-    let text = match std::fs::read_to_string(&path) {
+/// Reads `~/.nudge/.mcp.json`, then `.mcp.json` in each directory from the root
+/// down to `cwd`; a nearer file replaces same-named servers from farther ones.
+/// A bad file or entry is reported and skipped; the rest still load.
+pub fn load_config(cwd: &Path, home: Option<&Path>) -> (Vec<ServerSpec>, Vec<anyhow::Error>) {
+    let mut paths: Vec<PathBuf> = home
+        .map(|h| h.join(".nudge").join(CONFIG_FILE))
+        .into_iter()
+        .collect();
+    let mut ancestors: Vec<PathBuf> = cwd.ancestors().map(|d| d.join(CONFIG_FILE)).collect();
+    ancestors.reverse();
+    for path in ancestors {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+
+    let mut merged = BTreeMap::new();
+    let mut errors = Vec::new();
+    for path in paths {
+        let entries = match load_file(&path) {
+            Ok(entries) => entries,
+            Err(e) => {
+                errors.push(e.context(path.display().to_string()));
+                continue;
+            }
+        };
+        for entry in entries {
+            match entry {
+                Ok(spec) => {
+                    merged.insert(spec.name.clone(), spec);
+                }
+                Err(e) => errors.push(e.context(path.display().to_string())),
+            }
+        }
+    }
+    (merged.into_values().collect(), errors)
+}
+
+/// The outer `Result` is the whole file; each inner one is a single entry.
+fn load_file(path: &Path) -> Result<Vec<Result<ServerSpec>>> {
+    let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(anyhow!("reading {}: {e}", path.display())),
+        Err(e) => return Err(e.into()),
     };
-    let cfg: ConfigFile =
-        serde_json::from_str(&text).map_err(|e| anyhow!("parsing {}: {e}", path.display()))?;
-    cfg.mcp_servers
+    let cfg: ConfigFile = serde_json::from_str(&text)?;
+    Ok(cfg
+        .mcp_servers
         .into_iter()
-        .map(|(name, e)| entry_to_spec(name, e))
-        .collect()
+        .map(|(name, raw)| {
+            let entry = serde_json::from_value(raw).map_err(|e| anyhow!("server '{name}': {e}"))?;
+            entry_to_spec(name, entry)
+        })
+        .collect())
 }
 
 fn entry_to_spec(name: String, e: ServerEntry) -> Result<ServerSpec> {
@@ -160,23 +202,21 @@ fn entry_to_spec(name: String, e: ServerEntry) -> Result<ServerSpec> {
             "server '{name}': set either `command` (stdio) or `url` (http)"
         ));
     };
+    // The `load_tool` listing prefixes the name, so the fallback leaves it out.
+    let description = e.description.unwrap_or_else(|| match &transport {
+        Transport::Http { url, .. } => format!("MCP server at {url}"),
+        Transport::Stdio { command, .. } => format!("MCP server ({command})"),
+    });
     Ok(ServerSpec {
         name,
-        description: None,
+        description,
         transport,
     })
 }
 
 type Client = RunningService<RoleClient, ()>;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Layer {
-    UserSpecified,
-    Dormant,
-}
-
 struct ServerConn {
-    layer: Layer,
     client: Client,
     schemas: Vec<Value>,
 }
@@ -193,42 +233,24 @@ pub struct McpRegistry {
     servers: BTreeMap<String, ServerConn>,
     /// Keyed by namespaced tool name.
     routes: HashMap<String, Route>,
-    dormant: BTreeMap<String, ServerSpec>,
-    /// Written to the session log by the caller, which also shows the errors to a TUI user.
-    pub connect_log: Vec<String>,
-    pub connect_errors: Vec<String>,
+    available: BTreeMap<String, ServerSpec>,
 }
 
 impl McpRegistry {
-    /// A failed connection is logged and skipped so the agent still runs.
-    pub async fn bootstrap(user_specs: &[ServerSpec]) -> Self {
-        let mut reg = Self {
+    /// Connects nothing; a config server replaces a built-in of the same name.
+    pub fn new(config: Vec<ServerSpec>) -> Self {
+        Self {
             servers: BTreeMap::new(),
             routes: HashMap::new(),
-            dormant: catalog::dormant_catalog()
+            available: catalog::dormant_catalog()
                 .into_iter()
+                .chain(config)
                 .map(|s| (s.name.clone(), s))
                 .collect(),
-            connect_log: Vec::new(),
-            connect_errors: Vec::new(),
-        };
-        for spec in user_specs {
-            match connect_one(spec, None).await {
-                Ok((client, tools)) => {
-                    let n = reg.register(&spec.name, Layer::UserSpecified, client, &tools);
-                    reg.connect_log
-                        .push(format!("[mcp] connected: {} ({n} tools)", spec.name));
-                }
-                Err(e) => {
-                    reg.connect_errors
-                        .push(format!("[mcp] FAILED to connect {}: {e:#}", spec.name));
-                }
-            }
         }
-        reg
     }
 
-    fn register(&mut self, name: &str, layer: Layer, client: Client, tools: &[Tool]) -> usize {
+    fn register(&mut self, name: &str, client: Client, tools: &[Tool]) -> usize {
         let prefix = sanitize(name);
         let mut schemas = Vec::with_capacity(tools.len());
         for tool in tools {
@@ -249,14 +271,8 @@ impl McpRegistry {
             );
             schemas.push(tool_to_schema(&namespaced, tool));
         }
-        self.servers.insert(
-            name.to_string(),
-            ServerConn {
-                layer,
-                client,
-                schemas,
-            },
-        );
+        self.servers
+            .insert(name.to_string(), ServerConn { client, schemas });
         tools.len()
     }
 
@@ -272,25 +288,19 @@ impl McpRegistry {
         // Scope the catalog borrow so it ends before the `&mut self` register.
         let (client, tools) = {
             let spec = self
-                .dormant
+                .available
                 .get(name)
-                .ok_or_else(|| anyhow!("no dormant server named '{name}'"))?;
+                .ok_or_else(|| anyhow!("no MCP server named '{name}'"))?;
             connect_one(spec, notify).await?
         };
-        Ok(self.register(name, Layer::Dormant, client, &tools))
+        Ok(self.register(name, client, &tools))
     }
 
     pub fn unload(&mut self, name: &str) -> Result<()> {
-        match self.servers.get(name) {
-            None => return Err(anyhow!("server '{name}' is not loaded")),
-            Some(conn) if conn.layer != Layer::Dormant => {
-                return Err(anyhow!(
-                    "'{name}' is a user-specified server (from .mcp.json) and can't be unloaded"
-                ));
-            }
-            Some(_) => {}
+        // Drop closes the transport / kills the child.
+        if self.servers.remove(name).is_none() {
+            return Err(anyhow!("server '{name}' is not loaded"));
         }
-        self.servers.remove(name); // Drop closes the transport / kills the child.
         self.routes.retain(|_, r| r.server != name);
         Ok(())
     }
@@ -298,18 +308,11 @@ impl McpRegistry {
     pub fn status_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         for (name, conn) in &self.servers {
-            let origin = match conn.layer {
-                Layer::UserSpecified => "user",
-                Layer::Dormant => "dormant",
-            };
-            lines.push(format!(
-                "  {name} — loaded ({origin}, {} tools)",
-                conn.schemas.len()
-            ));
+            lines.push(format!("  {name} — loaded ({} tools)", conn.schemas.len()));
         }
-        for name in self.dormant.keys() {
+        for name in self.available.keys() {
             if !self.servers.contains_key(name) {
-                lines.push(format!("  {name} — available (dormant)"));
+                lines.push(format!("  {name} — available"));
             }
         }
         if lines.is_empty() {
@@ -320,32 +323,27 @@ impl McpRegistry {
 
     /// `(name, description, loaded)`, in stable order so clients render a steady menu.
     pub fn catalog(&self) -> Vec<(String, Option<String>, bool)> {
-        let mut out = Vec::new();
-        for (name, conn) in &self.servers {
-            if conn.layer == Layer::UserSpecified {
-                out.push((name.clone(), None, true));
-            }
-        }
-        for (name, spec) in &self.dormant {
-            out.push((
-                name.clone(),
-                spec.description.clone(),
-                self.servers.contains_key(name),
-            ));
-        }
-        out
+        self.available
+            .iter()
+            .map(|(name, spec)| {
+                (
+                    name.clone(),
+                    Some(spec.description.clone()),
+                    self.servers.contains_key(name),
+                )
+            })
+            .collect()
     }
 
-    /// Byte-stable across the session (built from the fixed, sorted `dormant`
+    /// Byte-stable across the session (built from the fixed, sorted `available`
     /// map, not `servers`), so it stays in the cached tool prefix.
     pub fn load_tool_schema(&self) -> Option<Value> {
-        if self.dormant.is_empty() {
+        if self.available.is_empty() {
             return None;
         }
         let mut listing = String::new();
-        for (name, spec) in &self.dormant {
-            let desc = spec.description.as_deref().unwrap_or("(no description)");
-            listing.push_str(&format!("\n- {name}: {desc}"));
+        for (name, spec) in &self.available {
+            listing.push_str(&format!("\n- {name}: {}", spec.description));
         }
         Some(json!({
             "name": LOAD_TOOL_NAME,
@@ -371,18 +369,9 @@ impl McpRegistry {
         }))
     }
 
-    pub fn always_on_schemas(&self) -> Vec<Value> {
-        self.schemas_for(Layer::UserSpecified)
-    }
-
-    pub fn dormant_schemas(&self) -> Vec<Value> {
-        self.schemas_for(Layer::Dormant)
-    }
-
-    fn schemas_for(&self, layer: Layer) -> Vec<Value> {
+    pub fn loaded_schemas(&self) -> Vec<Value> {
         self.servers
             .values()
-            .filter(|s| s.layer == layer)
             .flat_map(|s| s.schemas.iter().cloned())
             .collect()
     }
@@ -547,5 +536,178 @@ mod tests {
         .unwrap();
         assert!(err.to_string().contains("server 'srv'"), "{err}");
         assert!(err.to_string().contains("X-Ok"), "{err}");
+    }
+
+    fn tmp() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nudge-mcp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_config(dir: &Path, servers: Value) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join(CONFIG_FILE),
+            json!({ "mcpServers": servers }).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn by_name(specs: &[ServerSpec], name: &str) -> String {
+        specs
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("no server {name}"))
+            .description
+            .clone()
+    }
+
+    #[test]
+    fn nearer_config_overrides_farther_and_home() {
+        let root = tmp();
+        let home = root.join("home");
+        let cwd = root.join("a/b");
+        write_config(
+            &home.join(".nudge"),
+            json!({
+                "only-home": { "command": "x", "description": "home" },
+                "shared": { "command": "x", "description": "home" }
+            }),
+        );
+        write_config(
+            &root.join("a"),
+            json!({
+                "only-a": { "command": "x", "description": "a" },
+                "shared": { "command": "x", "description": "a" }
+            }),
+        );
+        write_config(
+            &cwd,
+            json!({ "shared": { "command": "x", "description": "b" } }),
+        );
+
+        let (specs, errors) = load_config(&cwd, Some(&home));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(by_name(&specs, "only-home"), "home");
+        assert_eq!(by_name(&specs, "only-a"), "a");
+        assert_eq!(by_name(&specs, "shared"), "b");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn home_nudge_dir_as_cwd_is_read_once() {
+        let root = tmp();
+        let cwd = root.join(".nudge");
+        write_config(&cwd, json!({ "bad": { "args": [] } }));
+
+        let (_, errors) = load_config(&cwd, Some(&root));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn malformed_file_is_reported_and_others_still_load() {
+        let root = tmp();
+        let cwd = root.join("a");
+        write_config(&root, json!({ "outer": { "command": "x" } }));
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join(CONFIG_FILE), "{ not json").unwrap();
+
+        let (specs, errors) = load_config(&cwd, None);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let msg = format!("{:#}", errors[0]);
+        assert!(
+            msg.contains(&cwd.join(CONFIG_FILE).display().to_string()),
+            "{msg}"
+        );
+        assert!(specs.iter().any(|s| s.name == "outer"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn bad_entry_is_reported_and_its_file_still_loads() {
+        let root = tmp();
+        write_config(
+            &root,
+            json!({
+                "good": { "command": "x" },
+                "no-env": { "url": "https://example.com/mcp", "token_env": "NUDGE_TEST_UNSET_VAR" },
+                "bad-type": { "command": "x", "args": "not-a-list" }
+            }),
+        );
+
+        let (specs, errors) = load_config(&root, None);
+        let msgs: Vec<String> = errors.iter().map(|e| format!("{e:#}")).collect();
+        assert_eq!(msgs.len(), 2, "{msgs:?}");
+        let path = root.join(CONFIG_FILE).display().to_string();
+        for (msg, name) in msgs.iter().zip(["bad-type", "no-env"]) {
+            assert!(
+                msg.starts_with(&format!("{path}: server '{name}'")),
+                "{msg}"
+            );
+        }
+        assert!(specs.iter().any(|s| s.name == "good"));
+        assert!(
+            !specs
+                .iter()
+                .any(|s| s.name == "no-env" || s.name == "bad-type")
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn missing_files_are_not_errors() {
+        let root = tmp();
+        let (specs, errors) = load_config(&root.join("nowhere"), Some(&root));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(specs.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn description_falls_back_to_transport() {
+        let http = spec(json!({ "url": "https://example.com/mcp" })).unwrap();
+        assert_eq!(http.description, "MCP server at https://example.com/mcp");
+        let stdio = spec(json!({ "command": "npx", "args": ["-y", "pkg"] })).unwrap();
+        assert_eq!(stdio.description, "MCP server (npx)");
+        let given = spec(json!({ "command": "npx", "description": "Docs search" })).unwrap();
+        assert_eq!(given.description, "Docs search");
+    }
+
+    #[test]
+    fn config_server_overrides_builtin() {
+        let mut s = spec(json!({ "command": "mine", "description": "my everything" })).unwrap();
+        s.name = "everything".into();
+        let reg = McpRegistry::new(vec![s]);
+        let entry = reg
+            .catalog()
+            .into_iter()
+            .find(|(n, ..)| n == "everything")
+            .unwrap();
+        assert_eq!(entry.1.as_deref(), Some("my everything"));
+    }
+
+    #[test]
+    fn new_connects_nothing_and_lists_every_server() {
+        let root = tmp();
+        let marker = root.join("spawned");
+        let s = spec(json!({
+            "command": "sh",
+            "args": ["-c", format!("touch {}", marker.display())]
+        }))
+        .unwrap();
+        let reg = McpRegistry::new(vec![s]);
+
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!marker.exists(), "a server was launched at startup");
+        assert!(reg.loaded_schemas().is_empty());
+        assert!(reg.catalog().iter().all(|(.., loaded)| !loaded));
+        let desc = reg.load_tool_schema().unwrap()["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(desc.contains("- srv: MCP server (sh)"), "{desc}");
+        assert!(desc.contains("- everything: "), "{desc}");
+        std::fs::remove_dir_all(&root).ok();
     }
 }

@@ -22,7 +22,7 @@ then dive into whichever component you're using.
 - **[Peer agents](peers.md)** — connect your agent to a colleague's agent on another
   machine: setup, `/connect-peer`, and what to expect.
 - **[MCP servers](mcp.md)** — connect external Model Context Protocol servers: the
-  three tool layers, `/mcp` commands, and the full `.mcp.json` config reference.
+  lazy loading, `/mcp` commands, and the full `.mcp.json` config reference.
 - **[Skills](skills.md)** — package reusable expertise as loadable folders.
 
 ## Concepts
