@@ -14,12 +14,36 @@ const FALLBACK_MODEL: &str = "claude-fable-5";
 pub fn load_dotenv() {
     let _ = dotenvy::dotenv();
     if let Some(home) = env::var_os("HOME") {
-        let path = PathBuf::from(home).join(".nudge").join("config.env");
+        let dir = PathBuf::from(home).join(".nudge");
+        if let Err(e) = ensure_private_dir(&dir) {
+            eprintln!("[config] could not make {} private: {e:#}", dir.display());
+        }
+        let path = dir.join("config.env");
         if let Err(e) = ensure_global_config(&path) {
             eprintln!("[config] could not create {}: {e:#}", path.display());
         }
         let _ = dotenvy::from_path(path);
     }
+}
+
+// Everything under ~/.nudge (API key, transcripts, OAuth tokens) is guarded by the
+// directory's mode alone; its files keep whatever modes their writers gave them.
+#[cfg(unix)]
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    if std::fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
 }
 
 // An existing file is the user's and is never touched. The template's relay default
@@ -172,6 +196,36 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_is_created_or_tightened_to_owner_only() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = std::env::temp_dir().join(format!("nudge-private-{}", uuid::Uuid::new_v4()));
+
+        let fresh = root.join("fresh").join(".nudge");
+        ensure_private_dir(&fresh).unwrap();
+        assert_eq!(mode(&fresh), 0o700);
+
+        let open = root.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&open).unwrap();
+        assert_eq!(mode(&open), 0o700);
+
+        // A chmod bumps ctime even when the mode is unchanged.
+        let ctime = |p: &Path| {
+            let m = std::fs::metadata(p).unwrap();
+            (m.ctime(), m.ctime_nsec())
+        };
+        let before = ctime(&open);
+        ensure_private_dir(&open).unwrap();
+        assert_eq!(mode(&open), 0o700);
+        assert_eq!(ctime(&open), before);
+
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
