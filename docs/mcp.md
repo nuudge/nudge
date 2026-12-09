@@ -65,6 +65,7 @@ Each entry under `mcpServers` is one server. The transport is inferred: a `url` 
 | `args` | stdio | Argument list. |
 | `env` | stdio | Extra environment variables for the subprocess. |
 | `url` | http | Streamable HTTP endpoint. Presence of this field selects the HTTP transport. |
+| `headers` | http | Extra HTTP headers sent on every MCP request, as `{ "Name": "value" }` (same shape as Claude Code). Not sent on OAuth discovery or token requests. |
 | `auth` | http | `"oauth"` runs the OAuth flow; absent (or anything else) uses the static token below. |
 | `token` | http | Literal bearer token. Convenient, but keep it out of committed files. |
 | `token_env` | http | Name of an env var holding the bearer token — preferred over `token` for secrets. |
@@ -98,7 +99,10 @@ pre-registered client, register that URI verbatim with the provider.
     },
     "gitlab": {
       "url": "https://gitlab.com/api/v4/mcp",
-      "auth": "oauth"
+      "auth": "oauth",
+      "headers": {
+        "X-Gitlab-Enabled-Mcp-Server-Toolsets": "core,merge_requests,work_items,repository,ci,orbit"
+      }
     },
     "gmail": {
       "url": "https://gmailmcp.googleapis.com/mcp/v1",
@@ -115,7 +119,8 @@ pre-registered client, register that URI verbatim with the provider.
 ```
 
 `gitlab` uses OAuth with dynamic client registration (no `client_id` — the agent registers
-itself at runtime). `gmail` uses OAuth with a pre-registered client, which requires a
+itself at runtime) and uses `headers` to opt into GitLab's `orbit` toolset, which is off
+by default. `gmail` uses OAuth with a pre-registered client, which requires a
 Google Cloud OAuth client (client id + secret, with `http://127.0.0.1:8765/callback` as a
 registered redirect URI).
 
