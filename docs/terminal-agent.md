@@ -95,8 +95,8 @@ uses vim's, and the rows below note the other differences.
 | `Ctrl-G` / `Ctrl-Shift-G` | `/view` | open the conversation in your editor — see [Copying text](#copying-text) |
 | `y` / `n`, `Esc` or `Enter` | — | allow / deny the pending tool call; `Enter` denies (the prompt replaces the input box; `↑` `↓` `PgUp` `PgDn` and the mouse wheel scroll its detail) |
 | — | `/model` | open the model picker (`↑` `↓`, `Enter` / `Esc`); `/model <id>` switches directly |
-| — | `/mcp` | list loaded MCP servers and the dormant ones available to load |
-| — | `/mcp load <name>` / `/mcp unload <name>` | connect / disconnect a dormant server mid-session |
+| — | `/mcp` | list loaded MCP servers and the ones available to load |
+| — | `/mcp load <name>` / `/mcp unload <name>` | connect / disconnect an MCP server mid-session |
 | — | `/session-rename [name]` | rename the session; bare, the agent derives a name (git branch + short id in a repo, else an LLM-suggested summary) |
 | — | `/peers` | list connected peer agents and spawned subagents |
 | — | `/connect-peer [id\|name\|code]` | connect a peer: a local session by id, short id or name, a remote one by pairing code; bare, pick one of this directory's other sessions (`↑` `↓`, `Enter` / `Esc`) — see [Peer agents](peers.md) |

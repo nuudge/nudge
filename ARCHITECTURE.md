@@ -229,8 +229,9 @@ tools. It owns:
 - **`tools/`** - `Bash`, `Read`, `Edit`, `CreateNew`, `Grep`, `Glob`,
   `TodoWrite`, dispatched by name. Read-only tools (`Read`/`Grep`/`Glob`/
   `TodoWrite`) auto-allow; the rest gate on a per-call permission prompt.
-- **`mcp/`** - connects MCP servers from project-local `.mcp.json`, plus a
-  catalog of dormant servers loadable at runtime via `/mcp load`.
+- **`mcp/`** - one lazy catalog of built-in servers and those from layered
+  `.mcp.json` files (`~/.nudge/`, then `/` down to the cwd); nothing connects
+  until `load_tool` or `/mcp load`.
 - **`prompt` / `context`** - assembles the system prompt with fresh env, git,
   and directory context each turn.
 - **`file_state`** - tracks read files to enforce the read-before-edit
