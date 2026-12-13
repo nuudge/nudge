@@ -114,7 +114,7 @@ impl Backend for CodingBackend {
         notify: &mpsc::Sender<AgentEvent>,
     ) -> Result<String> {
         if name == LOAD_TOOL_NAME {
-            load_dormant(&mut self.mcp, input, notify).await
+            load_dormant(&self.mcp, input, notify).await
         } else if name == USE_SKILL_NAME {
             let skill = input
                 .get("skill")
@@ -161,7 +161,7 @@ impl Backend for CodingBackend {
 // New schemas join the tool array on the next inner-loop iteration, so the
 // model can call them in its next response, not the current one.
 async fn load_dormant(
-    mcp: &mut McpRegistry,
+    mcp: &McpRegistry,
     input: &serde_json::Value,
     agent_tx: &mpsc::Sender<AgentEvent>,
 ) -> Result<String> {
