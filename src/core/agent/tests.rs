@@ -1,10 +1,11 @@
 use anyhow::Result;
 use serde_json::Value;
 use std::path::PathBuf;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::supervision::peer_notice;
 use super::{AgentConfig, AgentIo, Backend, LoopInput, run_agent};
+use crate::core::control::{ControlInit, SessionMeta};
 use crate::core::events::{AgentEvent, ControllerEvent, SenderRole, UiEvent};
 use crate::core::host::Controller;
 use crate::core::identity::{Author, ClientIdentity, ClientKind};
@@ -220,11 +221,34 @@ impl Backend for FakeBackend {
 
 fn mk_cfg() -> AgentConfig {
     AgentConfig {
-        model: "fake-model".into(),
         max_tokens: 64,
         max_iterations: 4,
         thinking_display: "omitted".into(),
         models: Vec::new(),
+    }
+}
+
+fn mk_state(mode: SessionMode) -> SessionMeta {
+    SessionMeta {
+        model: "fake-model".into(),
+        mode,
+        name: None,
+        branch: None,
+    }
+}
+
+// For a loop driven without a broker: the state never changes.
+fn fixed_state(mode: SessionMode) -> watch::Receiver<SessionMeta> {
+    watch::channel(mk_state(mode)).1
+}
+
+// The control plane's own connection to the session's store, as the composition root
+// opens it.
+fn mk_control(dir: &std::path::Path, mode: SessionMode) -> ControlInit {
+    ControlInit {
+        seed: Vec::new(),
+        state: mk_state(mode),
+        store: SessionStore::open(&dir.join("nudge.db")).unwrap(),
     }
 }
 
@@ -270,6 +294,7 @@ fn mk_io(
         session_lister: None,
         self_handle: crate::core::host::spawn_bare_broker(Vec::new()).handle,
         multi_driver: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        state: fixed_state(SessionMode::Normal),
     }
 }
 
@@ -354,7 +379,7 @@ async fn runtime_registration_through_spawn_wiring_lands_in_the_loop() {
         FakeBackend,
         session,
         Vec::new(),
-        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
         PeerWiring {
             factory: None,
             initial_peers: PeerSet::default(),
@@ -444,7 +469,7 @@ async fn connect_peer_command_invokes_dialer_and_registers_edge() {
         FakeBackend,
         session,
         Vec::new(),
-        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
         PeerWiring {
             factory: None,
             initial_peers: PeerSet::default(),
@@ -533,7 +558,7 @@ async fn a_failed_connect_peer_is_a_notice_and_the_session_carries_on() {
         FakeBackend,
         session,
         Vec::new(),
-        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
         PeerWiring {
             factory: None,
             initial_peers: PeerSet::default(),
@@ -1279,7 +1304,7 @@ async fn return_edge_peer_drives_the_agent_it_holds() {
         FakeBackend,
         session,
         Vec::new(),
-        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
         crate::core::peer::PeerWiring::default(),
     );
 
@@ -1749,6 +1774,7 @@ async fn spawn_tool_gates_then_registers_the_child() {
             session_lister: None,
             self_handle: crate::core::host::spawn_bare_broker(Vec::new()).handle,
             multi_driver: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            state: fixed_state(SessionMode::Normal),
         },
     ));
 
@@ -1832,15 +1858,8 @@ async fn spawn_denial_does_not_run_the_factory() {
         session,
         Vec::new(),
         AgentIo {
-            ui_rx,
-            agent_tx,
-            peers: PeerSet::default(),
-            peer_register_rx: None,
             peer_factory: Some(stub_factory(slot.clone())),
-            peer_dialer: None,
-            session_lister: None,
-            self_handle: crate::core::host::spawn_bare_broker(Vec::new()).handle,
-            multi_driver: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ..mk_io(ui_rx, agent_tx, PeerSet::default(), None)
         },
     ));
 
@@ -2618,7 +2637,7 @@ async fn second_connected_human_makes_messages_attributed() {
         FakeBackend,
         session,
         Vec::new(),
-        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
         PeerWiring::default(),
     );
 
@@ -2990,6 +3009,7 @@ async fn auto_mode_spawns_unprompted_and_steers_under_the_policy() {
 
     let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
+    let (state_tx, state) = watch::channel(mk_state(SessionMode::Auto));
     let task = tokio::spawn(run_agent(
         mk_cfg(),
         provider,
@@ -2997,20 +3017,11 @@ async fn auto_mode_spawns_unprompted_and_steers_under_the_policy() {
         session,
         Vec::new(),
         AgentIo {
-            ui_rx,
-            agent_tx,
-            peers: PeerSet::default(),
-            peer_register_rx: None,
             peer_factory: Some(stub_factory(slot.clone())),
-            peer_dialer: None,
-            session_lister: None,
-            self_handle: crate::core::host::spawn_bare_broker(Vec::new()).handle,
-            multi_driver: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            state,
+            ..mk_io(ui_rx, agent_tx, PeerSet::default(), None)
         },
     ));
-
-    send_command(&ui_tx, "/auto");
-    expect_notice(&mut agent_rx, "auto mode on").await;
 
     ui_tx
         .send((
@@ -3057,13 +3068,7 @@ async fn auto_mode_spawns_unprompted_and_steers_under_the_policy() {
         );
     }
 
-    // The steering turn's closing Notice may still be queued ahead of the toggle's.
-    send_command(&ui_tx, "/auto");
-    drain_until(
-        &mut agent_rx,
-        |ev| matches!(ev, AgentEvent::Notice { text, .. } if text == "auto mode off"),
-    )
-    .await;
+    state_tx.send_modify(|s| s.mode = SessionMode::Normal);
     ui_tx
         .send((
             None,
@@ -3084,27 +3089,71 @@ async fn auto_mode_spawns_unprompted_and_steers_under_the_policy() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-#[tokio::test]
-async fn auto_and_yolo_are_unavailable_without_a_spawn_factory() {
+// A whole session, broker and loop, driven through one human controller.
+async fn live<P: Provider + Send + Sync + 'static>(
+    provider: P,
+    can_spawn: bool,
+    seed: Vec<ControllerEvent>,
+) -> (SessionHost, Controller, String, PathBuf) {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
-    let task = tokio::spawn(run_agent(
+    let id = session.id.clone();
+    let factory = can_spawn.then(|| stub_factory(std::sync::Arc::new(std::sync::Mutex::new(None))));
+    let host = SessionHost::spawn(
         mk_cfg(),
-        FakeProvider,
+        provider,
         FakeBackend,
         session,
         Vec::new(),
-        mk_io(ui_rx, agent_tx, PeerSet::default(), None),
-    ));
+        ControlInit {
+            seed,
+            ..mk_control(&dir, SessionMode::Normal)
+        },
+        crate::core::PeerWiring {
+            factory,
+            ..Default::default()
+        },
+    );
+    let ctrl = host.attach(ClientIdentity::human("h")).await.unwrap();
+    (host, ctrl, id, dir)
+}
 
-    send_command(&ui_tx, "/auto");
-    expect_notice(&mut agent_rx, "not available").await;
-    send_command(&ui_tx, "/yolo");
-    expect_notice(&mut agent_rx, "yolo mode is not available").await;
+async fn command(ctrl: &Controller, line: &str) {
+    ctrl.ui_tx
+        .send(UiEvent::Command { line: line.into() })
+        .await
+        .unwrap();
+}
 
-    ui_tx.send((None, UiEvent::Quit)).unwrap();
-    task.await.unwrap().unwrap();
+async fn next_event(
+    ctrl: &mut Controller,
+    pred: impl Fn(&ControllerEvent) -> bool,
+) -> ControllerEvent {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let ev = ctrl.events.recv().await.expect("the session ended");
+            if pred(&ev) {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("the event never arrived")
+}
+
+fn notice_with(needle: &str) -> impl Fn(&ControllerEvent) -> bool + '_ {
+    move |ev| matches!(ev, ControllerEvent::Notice { text } if text.contains(needle))
+}
+
+#[tokio::test]
+async fn auto_and_yolo_are_unavailable_without_a_spawn_factory() {
+    let (host, mut ctrl, _, dir) = live(FakeProvider, false, Vec::new()).await;
+
+    command(&ctrl, "/auto").await;
+    next_event(&mut ctrl, notice_with("auto mode is not available")).await;
+    command(&ctrl, "/yolo").await;
+    next_event(&mut ctrl, notice_with("yolo mode is not available")).await;
+
+    host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -3113,11 +3162,13 @@ fn auto_io(
     ui_rx: mpsc::UnboundedReceiver<LoopInput>,
     agent_tx: mpsc::Sender<AgentEvent>,
     peers: PeerSet,
+    mode: SessionMode,
 ) -> AgentIo {
     AgentIo {
         peer_factory: Some(stub_factory(std::sync::Arc::new(std::sync::Mutex::new(
             None,
         )))),
+        state: fixed_state(mode),
         ..mk_io(ui_rx, agent_tx, peers, None)
     }
 }
@@ -3125,31 +3176,20 @@ fn auto_io(
 // Headers flip their badge without waiting for the next turn boundary.
 #[tokio::test]
 async fn auto_toggle_emits_session_info() {
-    let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
-    let task = tokio::spawn(run_agent(
-        mk_cfg(),
-        FakeProvider,
-        FakeBackend,
-        session,
-        Vec::new(),
-        auto_io(ui_rx, agent_tx, PeerSet::default()),
-    ));
+    let (host, mut ctrl, _, dir) = live(FakeProvider, true, Vec::new()).await;
 
-    send_command(&ui_tx, "/auto");
-    drain_until(&mut agent_rx, |ev| {
-        matches!(ev, AgentEvent::SessionInfo { auto: true, .. })
+    command(&ctrl, "/auto").await;
+    next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::SessionInfo { auto: true, .. })
     })
     .await;
-    send_command(&ui_tx, "/auto");
-    drain_until(&mut agent_rx, |ev| {
-        matches!(ev, AgentEvent::SessionInfo { auto: false, .. })
+    command(&ctrl, "/auto").await;
+    next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::SessionInfo { auto: false, .. })
     })
     .await;
 
-    ui_tx.send((None, UiEvent::Quit)).unwrap();
-    task.await.unwrap().unwrap();
+    host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -3182,11 +3222,9 @@ async fn auto_mode_never_prompts_the_human() {
         FakeBackend,
         session,
         Vec::new(),
-        auto_io(ui_rx, agent_tx, peers),
+        auto_io(ui_rx, agent_tx, peers, SessionMode::Auto),
     ));
 
-    send_command(&ui_tx, "/auto");
-    expect_notice(&mut agent_rx, "auto mode on").await;
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
         .unwrap();
@@ -3248,18 +3286,16 @@ async fn auto_mode_deny_without_message_tells_the_child_to_skip_and_report() {
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
     let (ui_tx, ui_rx) = mpsc::unbounded_channel();
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
+    let (agent_tx, _agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
         provider,
         FakeBackend,
         session,
         Vec::new(),
-        auto_io(ui_rx, agent_tx, peers),
+        auto_io(ui_rx, agent_tx, peers, SessionMode::Auto),
     ));
 
-    send_command(&ui_tx, "/auto");
-    expect_notice(&mut agent_rx, "auto mode on").await;
     peer_ev
         .send(ControllerEvent::PermissionRequest {
             tool_use_id: "t1".into(),
@@ -3308,11 +3344,9 @@ async fn auto_mode_unjudged_check_in_is_skipped_not_escalated() {
         FakeBackend,
         session,
         Vec::new(),
-        auto_io(ui_rx, agent_tx, peers),
+        auto_io(ui_rx, agent_tx, peers, SessionMode::Auto),
     ));
 
-    send_command(&ui_tx, "/auto");
-    expect_notice(&mut agent_rx, "auto mode on").await;
     peer_ev
         .send(ControllerEvent::PermissionRequest {
             tool_use_id: "t1".into(),
@@ -3372,23 +3406,10 @@ fn auto_mode_respond_to_peer_offers_no_escalate() {
 
 #[tokio::test]
 async fn auto_mode_survives_resume() {
-    let (session, dir) = mk_session();
-    let id = session.id.clone();
-
-    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
-    let task = tokio::spawn(run_agent(
-        mk_cfg(),
-        FakeProvider,
-        FakeBackend,
-        session,
-        Vec::new(),
-        auto_io(ui_rx, agent_tx, PeerSet::default()),
-    ));
-    send_command(&ui_tx, "/auto");
-    expect_notice(&mut agent_rx, "auto mode on").await;
-    ui_tx.send((None, UiEvent::Quit)).unwrap();
-    task.await.unwrap().unwrap();
+    let (host, mut ctrl, id, dir) = live(FakeProvider, true, Vec::new()).await;
+    command(&ctrl, "/auto").await;
+    next_event(&mut ctrl, notice_with("auto mode on")).await;
+    host.shutdown().await.unwrap();
 
     let store = SessionStore::open(&dir.join("nudge.db")).unwrap();
     assert_eq!(
@@ -3415,7 +3436,7 @@ async fn auto_mode_survives_resume() {
         FakeBackend,
         resumed.session,
         Vec::new(),
-        auto_io(ui_rx, agent_tx, PeerSet::default()),
+        auto_io(ui_rx, agent_tx, PeerSet::default(), resumed.mode),
     ));
     expect_notice(&mut agent_rx, "restored").await;
     ui_tx
@@ -3447,17 +3468,7 @@ async fn auto_mode_survives_resume() {
 // Each toggle replaces the other mode; toggling the active one returns to normal.
 #[tokio::test]
 async fn yolo_and_auto_toggle_and_are_exclusive() {
-    let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
-    let task = tokio::spawn(run_agent(
-        mk_cfg(),
-        FakeProvider,
-        FakeBackend,
-        session,
-        Vec::new(),
-        auto_io(ui_rx, agent_tx, PeerSet::default()),
-    ));
+    let (host, mut ctrl, _, dir) = live(FakeProvider, true, Vec::new()).await;
 
     for (line, notice, auto, yolo) in [
         ("/yolo", "yolo mode on", false, true),
@@ -3465,18 +3476,17 @@ async fn yolo_and_auto_toggle_and_are_exclusive() {
         ("/yolo", "yolo mode on", false, true),
         ("/yolo", "yolo mode off", false, false),
     ] {
-        send_command(&ui_tx, line);
-        expect_notice(&mut agent_rx, notice).await;
-        match agent_rx.recv().await {
-            Some(AgentEvent::SessionInfo {
+        command(&ctrl, line).await;
+        next_event(&mut ctrl, notice_with(notice)).await;
+        match ctrl.events.recv().await {
+            Some(ControllerEvent::SessionInfo {
                 auto: a, yolo: y, ..
             }) => assert_eq!((a, y), (auto, yolo), "after {line}"),
             other => panic!("expected SessionInfo after {line}, got {other:?}"),
         }
     }
 
-    ui_tx.send((None, UiEvent::Quit)).unwrap();
-    task.await.unwrap().unwrap();
+    host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -3499,6 +3509,7 @@ async fn yolo_mode_runs_gated_calls_and_spawn_without_asking() {
 
     let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
+    let (state_tx, state) = watch::channel(mk_state(SessionMode::Yolo));
     let task = tokio::spawn(run_agent(
         mk_cfg(),
         provider,
@@ -3507,12 +3518,11 @@ async fn yolo_mode_runs_gated_calls_and_spawn_without_asking() {
         Vec::new(),
         AgentIo {
             peer_factory: Some(stub_factory(slot.clone())),
+            state,
             ..mk_io(ui_rx, agent_tx, PeerSet::default(), None)
         },
     ));
 
-    send_command(&ui_tx, "/yolo");
-    expect_notice(&mut agent_rx, "yolo mode on").await;
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
         .unwrap();
@@ -3535,12 +3545,7 @@ async fn yolo_mode_runs_gated_calls_and_spawn_without_asking() {
         );
     }
 
-    send_command(&ui_tx, "/yolo");
-    drain_until(
-        &mut agent_rx,
-        |ev| matches!(ev, AgentEvent::Notice { text, .. } if text == "yolo mode off"),
-    )
-    .await;
+    state_tx.send_modify(|s| s.mode = SessionMode::Normal);
     ui_tx
         .send((
             None,
@@ -3599,11 +3604,9 @@ async fn yolo_mode_check_in_carries_the_yolo_block_and_can_escalate() {
         FakeBackend,
         session,
         Vec::new(),
-        auto_io(ui_rx, agent_tx, peers),
+        auto_io(ui_rx, agent_tx, peers, SessionMode::Yolo),
     ));
 
-    send_command(&ui_tx, "/yolo");
-    expect_notice(&mut agent_rx, "yolo mode on").await;
     peer_ev
         .send(ControllerEvent::PermissionRequest {
             tool_use_id: "t1".into(),
@@ -3633,23 +3636,10 @@ async fn yolo_mode_check_in_carries_the_yolo_block_and_can_escalate() {
 
 #[tokio::test]
 async fn yolo_mode_survives_resume() {
-    let (session, dir) = mk_session();
-    let id = session.id.clone();
-
-    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
-    let task = tokio::spawn(run_agent(
-        mk_cfg(),
-        FakeProvider,
-        FakeBackend,
-        session,
-        Vec::new(),
-        auto_io(ui_rx, agent_tx, PeerSet::default()),
-    ));
-    send_command(&ui_tx, "/yolo");
-    expect_notice(&mut agent_rx, "yolo mode on").await;
-    ui_tx.send((None, UiEvent::Quit)).unwrap();
-    task.await.unwrap().unwrap();
+    let (host, mut ctrl, id, dir) = live(FakeProvider, true, Vec::new()).await;
+    command(&ctrl, "/yolo").await;
+    next_event(&mut ctrl, notice_with("yolo mode on")).await;
+    host.shutdown().await.unwrap();
 
     let store = SessionStore::open(&dir.join("nudge.db")).unwrap();
     assert_eq!(store.mode(&id).unwrap(), SessionMode::Yolo);
@@ -3671,7 +3661,7 @@ async fn yolo_mode_survives_resume() {
         FakeBackend,
         resumed.session,
         Vec::new(),
-        auto_io(ui_rx, agent_tx, PeerSet::default()),
+        auto_io(ui_rx, agent_tx, PeerSet::default(), resumed.mode),
     ));
     expect_notice(
         &mut agent_rx,
@@ -4770,7 +4760,7 @@ async fn a_backlog_behind_a_running_turn_never_stalls_the_broker() {
         FakeBackend,
         session,
         Vec::new(),
-        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
         crate::core::PeerWiring::default(),
     );
     let ctrl = host.attach(ClientIdentity::human("h")).await.unwrap();
@@ -4797,6 +4787,204 @@ async fn a_backlog_behind_a_running_turn_never_stalls_the_broker() {
 
     // The first turn, then one turn for the coalesced backlog.
     gate.release(2);
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// The counterpart of `a_picker_request_queued_mid_turn_is_answered_after_the_turn` for
+// the commands the control plane answers: none waits for the running turn.
+#[tokio::test]
+async fn control_plane_commands_answer_while_a_turn_runs() {
+    let (provider, mut gate) = parked(FakeProvider);
+    let (host, mut ctrl, id, dir) = live(provider, true, Vec::new()).await;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    gate.parked().await;
+
+    command(&ctrl, "/model next-model").await;
+    next_event(
+        &mut ctrl,
+        |ev| matches!(ev, ControllerEvent::SessionInfo { model, .. } if model == "next-model"),
+    )
+    .await;
+    command(&ctrl, "/model").await;
+    next_event(&mut ctrl, notice_with("usage: /model <id>")).await;
+    command(&ctrl, "/yolo").await;
+    next_event(&mut ctrl, notice_with("yolo mode on")).await;
+    command(&ctrl, "/session-rename auth-fix").await;
+    next_event(&mut ctrl, notice_with("session renamed to 'auth-fix'")).await;
+    next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::SessionInfo { session_name: Some(n), .. } if n == "auth-fix")
+    })
+    .await;
+    let row = SessionStore::open(&dir.join("nudge.db"))
+        .unwrap()
+        .session(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.name.as_deref(), Some("auth-fix"));
+
+    gate.release(1);
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn two_gated_calls() -> Response {
+    let call = |id: &str| ContentBlock::ToolUse {
+        id: id.into(),
+        name: "GatedTool".into(),
+        input: serde_json::json!({}),
+    };
+    Response {
+        content: vec![call("first"), call("second")],
+        stop_reason: "tool_use".into(),
+        usage: Usage::default(),
+        container_id: None,
+        warning: None,
+        context_cleared: None,
+    }
+}
+
+// The mode is read per tool call, so /yolo sent while one call's prompt is open ungates
+// the next call in the same response.
+#[tokio::test]
+async fn yolo_mid_turn_skips_the_next_prompt_in_the_same_turn() {
+    let provider = ScriptedProvider {
+        responses: std::sync::Mutex::new(vec![two_gated_calls(), end_turn_response("done")]),
+        seen_messages: Default::default(),
+        seen_tools: Default::default(),
+    };
+    let (host, mut ctrl, _, dir) = live(provider, true, Vec::new()).await;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    match next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::PermissionRequest { .. })
+    })
+    .await
+    {
+        ControllerEvent::PermissionRequest { tool_use_id, .. } => assert_eq!(tool_use_id, "first"),
+        _ => unreachable!(),
+    }
+
+    command(&ctrl, "/yolo").await;
+    next_event(&mut ctrl, notice_with("yolo mode on")).await;
+    ctrl.ui_tx
+        .send(UiEvent::PermissionResponse {
+            tool_use_id: "first".into(),
+            allow: true,
+        })
+        .await
+        .unwrap();
+    match next_event(&mut ctrl, |ev| {
+        matches!(
+            ev,
+            ControllerEvent::PermissionRequest { .. } | ControllerEvent::TurnComplete
+        )
+    })
+    .await
+    {
+        ControllerEvent::TurnComplete => {}
+        other => panic!("the second call must run without a prompt, got {other:?}"),
+    }
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+struct ModelLogProvider {
+    responses: std::sync::Mutex<Vec<Response>>,
+    models: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+impl Provider for ModelLogProvider {
+    async fn complete(&self, req: &Request<'_>) -> Result<Response> {
+        self.models.lock().unwrap().push(req.model.to_string());
+        Ok(self.responses.lock().unwrap().remove(0))
+    }
+    async fn count_tokens(&self, _req: &Request<'_>) -> Result<u64> {
+        Ok(0)
+    }
+}
+
+// Thinking blocks are signed per model, so a switch mid-turn waits for the next turn.
+#[tokio::test]
+async fn model_switched_mid_turn_applies_from_the_next_turn() {
+    let models = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (provider, mut gate) = parked(ModelLogProvider {
+        responses: std::sync::Mutex::new(vec![
+            tool_use_response("FreeTool", serde_json::json!({})),
+            end_turn_response("one"),
+            end_turn_response("two"),
+        ]),
+        models: models.clone(),
+    });
+    let (host, mut ctrl, _, dir) = live(provider, true, Vec::new()).await;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    gate.parked().await;
+    command(&ctrl, "/model next-model").await;
+    next_event(
+        &mut ctrl,
+        |ev| matches!(ev, ControllerEvent::SessionInfo { model, .. } if model == "next-model"),
+    )
+    .await;
+
+    gate.release(3);
+    next_event(&mut ctrl, |ev| matches!(ev, ControllerEvent::TurnComplete)).await;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage {
+            text: "again".into(),
+        })
+        .await
+        .unwrap();
+    next_event(&mut ctrl, |ev| matches!(ev, ControllerEvent::TurnComplete)).await;
+    assert_eq!(
+        *models.lock().unwrap(),
+        ["fake-model", "fake-model", "next-model"]
+    );
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// The title request runs in a spawned task; the broker keeps answering while it's out.
+#[tokio::test]
+async fn a_derived_rename_never_blocks_the_broker() {
+    let (provider, mut gate) = parked(ScriptedProvider {
+        responses: std::sync::Mutex::new(vec![end_turn_response("Fix the Login Bug")]),
+        seen_messages: Default::default(),
+        seen_tools: Default::default(),
+    });
+    let seed = vec![ControllerEvent::UserMessage {
+        text: "please fix the login bug".into(),
+        sender: "h".into(),
+        role: SenderRole::Supervisor,
+    }];
+    let (host, mut ctrl, id, dir) = live(provider, false, seed).await;
+
+    command(&ctrl, "/session-rename").await;
+    gate.parked().await;
+    command(&ctrl, "/model").await;
+    next_event(&mut ctrl, notice_with("usage: /model <id>")).await;
+
+    gate.release(1);
+    next_event(
+        &mut ctrl,
+        notice_with("session renamed to 'fix-the-login-bug'"),
+    )
+    .await;
+    let row = SessionStore::open(&dir.join("nudge.db"))
+        .unwrap()
+        .session(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.name.as_deref(), Some("fix-the-login-bug"));
+
     host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }

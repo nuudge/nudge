@@ -64,7 +64,8 @@ pub struct SessionChoice {
 #[allow(dead_code)]
 #[derive(Debug)]
 pub enum AgentEvent {
-    // Re-emitted on each turn boundary so controllers never detect cwd/branch locally.
+    // Emitted by the control plane whenever session state changes, so controllers never
+    // detect cwd/branch locally.
     SessionInfo {
         model: String,
         cwd: String,
@@ -73,6 +74,11 @@ pub enum AgentEvent {
         session_name: Option<String>,
         auto: bool,
         yolo: bool,
+    },
+    // The loop's read of the branch at a turn boundary, for the control plane's state.
+    // Never reaches a controller.
+    GitBranch {
+        branch: Option<String>,
     },
     Capabilities {
         commands: Vec<CommandInfo>,

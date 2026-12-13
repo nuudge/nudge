@@ -37,11 +37,18 @@ pub async fn host(cli: Cli) -> Result<()> {
     if cli.daemon && !cli.local && config.relay.is_none() {
         anyhow::bail!("--daemon serves the relay too: set NUDGE_RELAY, or pass --local");
     }
-    let (session, entries, dropped, added) = match &cli.resume {
-        None => (coding::open_new()?, Vec::new(), 0, 0),
+    let (session, entries, dropped, added, name, session_mode) = match &cli.resume {
+        None => (
+            coding::open_new()?,
+            Vec::new(),
+            0,
+            0,
+            None,
+            SessionMode::Normal,
+        ),
         Some(id) => {
             let r = coding::open_resume(id)?;
-            (r.session, r.entries, r.dropped, r.added)
+            (r.session, r.entries, r.dropped, r.added, r.name, r.mode)
         }
     };
 
@@ -86,9 +93,9 @@ pub async fn host(cli: Cli) -> Result<()> {
     let who = local_identity();
     let mut ui_cfg = tui::UiConfig {
         session_id: session.id.clone(),
-        session_name: session.name.clone(),
-        auto: session.mode == SessionMode::Auto,
-        yolo: session.mode == SessionMode::Yolo,
+        session_name: name.clone(),
+        auto: session_mode == SessionMode::Auto,
+        yolo: session_mode == SessionMode::Yolo,
         model: config.model.clone(),
         thinking_display: thinking_display.clone(),
         pairing_qr: None,
@@ -106,7 +113,6 @@ pub async fn host(cli: Cli) -> Result<()> {
         theme,
     };
     let cfg = AgentConfig {
-        model: config.model.clone(),
         max_tokens: MAX_TOKENS,
         max_iterations: config.max_iterations,
         thinking_display,
@@ -139,8 +145,16 @@ pub async fn host(cli: Cli) -> Result<()> {
     }
 
     if cli.print_prompt {
-        return coding::print_preamble(&cfg, &provider, &session, &mcp, &skills, config.web_search)
-            .await;
+        return coding::print_preamble(
+            &cfg,
+            &config.model,
+            &provider,
+            &session,
+            &mcp,
+            &skills,
+            config.web_search,
+        )
+        .await;
     }
 
     let listener = transport::bind_listener(&socket_path)?;
@@ -148,6 +162,12 @@ pub async fn host(cli: Cli) -> Result<()> {
     let role = subagent_role(parent.is_some());
     let mut backend =
         coding::CodingBackend::new(session.cwd.clone(), mcp, skills, config.web_search);
+    let state = core::SessionMeta {
+        model: config.model.clone(),
+        mode: session_mode,
+        name,
+        branch: backend.git_branch(),
+    };
 
     // Front-ends rebuild history purely from the replayed event stream; the
     // model's conversation is rebuilt separately from the same entries.
@@ -158,13 +178,13 @@ pub async fn host(cli: Cli) -> Result<()> {
     seed.insert(
         0,
         core::ControllerEvent::SessionInfo {
-            model: cfg.model.clone(),
+            model: state.model.clone(),
             cwd: session.cwd_display(),
-            git_branch: backend.git_branch(),
+            git_branch: state.branch.clone(),
             session_id: session.id.clone(),
-            session_name: session.name.clone(),
-            auto: session.mode == SessionMode::Auto,
-            yolo: session.mode == SessionMode::Yolo,
+            session_name: state.name.clone(),
+            auto: state.mode == SessionMode::Auto,
+            yolo: state.mode == SessionMode::Yolo,
         },
     );
     seed.insert(
@@ -183,7 +203,7 @@ pub async fn host(cli: Cli) -> Result<()> {
     }
     let peer_identity = core::ClientIdentity {
         kind: core::ClientKind::Agent,
-        name: peer_name(session.name.as_deref(), &session.id),
+        name: peer_name(state.name.as_deref(), &session.id),
         session_id: Some(session.id.clone()),
         task: None,
     };
@@ -231,7 +251,11 @@ pub async fn host(cli: Cli) -> Result<()> {
         backend,
         session,
         initial_messages,
-        seed,
+        core::ControlInit {
+            seed,
+            state,
+            store: coding::open_store()?,
+        },
         core::PeerWiring {
             factory,
             initial_peers: Default::default(),

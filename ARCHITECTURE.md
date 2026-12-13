@@ -52,7 +52,7 @@ and detaching never ends the session. The loop ends only on an explicit `Quit`.
 graph LR
   subgraph host [SessionHost · one process]
     loop["agent loop · run_agent<br/>OUTER: per user turn<br/>INNER: model + tool calls<br/>until non-tool stop"]
-    broker["broker task<br/>single-attach lock<br/>replay buffer · fan-out<br/>AgentEvent → ControllerEvent"]
+    broker["broker task (control plane)<br/>replay buffer · fan-out<br/>AgentEvent → ControllerEvent<br/>session state · settings commands"]
     session["Session<br/>append-only JSONL log<br/>~/.nudge/projects/&lt;cwd&gt;/"]
   end
 
@@ -78,13 +78,17 @@ graph LR
 ### Event vocabulary (`core/events.rs`)
 
 - **`UiEvent`** - front-end → loop: `UserMessage`, `Command { line }` (a raw
-  `/…` slash-command line parsed and executed server-side, in
-  `core/agent/command.rs`), `PermissionResponse`, `Quit`. One command surface for
-  every client — the grammar lives in one place, not re-implemented per front-end.
+  `/…` slash-command line parsed server-side by `core/agent/command.rs`),
+  `PermissionResponse`, `Quit`. One command surface for every client — the grammar
+  lives in one place, not re-implemented per front-end. The broker answers the
+  commands that only touch session state (`/auto`, `/yolo`, `/model`,
+  `/session-rename`, in `core/control/`) without waiting for the loop, so they work
+  mid-turn; the rest are forwarded to the loop.
 - **`AgentEvent`** - loop → broker: assistant text/thinking, tool start/result,
-  usage, `PermissionRequest` (carries a `oneshot` reply slot), `SessionInfo`,
-  `Capabilities` (the daemon's command/model/MCP catalog), `Notice`, `Error`.
-  Deliberately **not** serializable.
+  usage, `PermissionRequest` (carries a `oneshot` reply slot), `Capabilities` (the
+  daemon's command/model/MCP catalog), `Notice`, `Error`, and `GitBranch` (read at
+  each turn end for the broker's session state). The broker emits `SessionInfo`
+  whenever that state changes. Deliberately **not** serializable.
 - **`ControllerEvent`** - broker → front-end: a `Clone + Serialize` mirror of
   `AgentEvent` with the `oneshot` terminated and `UserMessage` echoes +
   `PermissionResolved` markers injected, so any controller (live or

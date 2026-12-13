@@ -30,6 +30,7 @@ const UNJUDGED_SKIP_AND_REPORT: &str = "Your supervisor could not judge that cal
 #[allow(clippy::too_many_arguments)] // internal seam; mirrors the loop's own state
 pub(super) async fn run_steering_turn<P: Provider, B: Backend>(
     cfg: &AgentConfig,
+    model: &str,
     provider: &P,
     backend: &B,
     session: &mut Session,
@@ -74,7 +75,7 @@ pub(super) async fn run_steering_turn<P: Provider, B: Backend>(
     let mut system = backend.system_blocks();
     system.extend(peer_tools::mode_system_block(mode));
     let req = Request {
-        model: &cfg.model,
+        model,
         max_tokens: cfg.max_tokens,
         thinking_display: &cfg.thinking_display,
         system,

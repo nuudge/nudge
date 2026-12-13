@@ -1,9 +1,9 @@
 use crate::core::events::CommandInfo;
 
 // Internal; the wire carries only the raw line, so the grammar lives in one place.
-pub(super) enum Command {
+pub(crate) enum Command {
     SetModel(String),
-    // None = let the loop derive a name.
+    // None = derive a name.
     Rename(Option<String>),
     Mcp(McpCommand),
     Peers,
@@ -22,7 +22,7 @@ pub enum McpCommand {
     Usage,
 }
 
-pub(super) fn parse(line: &str) -> Command {
+pub(crate) fn parse(line: &str) -> Command {
     let line = line.trim();
     let mut parts = line.split_whitespace();
     match parts.next() {

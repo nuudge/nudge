@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::future::Future;
 use tokio::sync::mpsc;
 
+use crate::core::control::SessionMeta;
 use crate::core::events::{AgentEvent, McpServerInfo, ModelInfo, UiEvent};
 use crate::core::host::BrokerHandle;
 use crate::core::identity::Author;
@@ -12,7 +13,6 @@ use crate::llm::SystemBlock;
 use super::command::McpCommand;
 
 pub struct AgentConfig {
-    pub model: String,
     pub max_tokens: u32,
     pub max_iterations: usize,
     // "summarized" shows thinking text; "omitted" sends only the signature (faster TTFT,
@@ -74,4 +74,7 @@ pub struct AgentIo {
     pub self_handle: BrokerHandle,
     // Sticky: set once two distinct driving senders have connected.
     pub multi_driver: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // Owned by the control plane; read at fixed points: model at turn start, mode per
+    // request and per tool call.
+    pub state: tokio::sync::watch::Receiver<SessionMeta>,
 }

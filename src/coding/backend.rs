@@ -233,6 +233,7 @@ fn build_tool_array(
 // Writes to stdout, so the caller must not have taken the screen yet.
 pub async fn print_preamble<P: Provider>(
     cfg: &AgentConfig,
+    model: &str,
     provider: &P,
     session: &Session,
     mcp: &McpRegistry,
@@ -259,7 +260,7 @@ pub async fn print_preamble<P: Provider>(
         content: vec![ContentBlock::Text { text: ".".into() }],
     }];
     let req = |tools: Vec<serde_json::Value>, boundary: Option<usize>, web_search: bool| Request {
-        model: &cfg.model,
+        model,
         max_tokens: cfg.max_tokens,
         thinking_display: &cfg.thinking_display,
         system: build_system_blocks(

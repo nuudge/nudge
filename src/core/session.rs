@@ -13,12 +13,11 @@ pub enum SessionMode {
     Yolo,
 }
 
+// Name and mode live in the control plane's `SessionState`; this keeps only what the
+// loop needs to log the conversation.
 pub struct Session {
     pub id: String,
     pub cwd: PathBuf,
-    // Metadata on the row only; the uuid stays the identity, so renaming never breaks resume.
-    pub name: Option<String>,
-    pub mode: SessionMode,
     store: SessionStore,
     // The in-flight turn's entries, flushed on `commit` or dropped on `rollback`, so the
     // store only ever holds the committed prefix the live model kept.
@@ -36,6 +35,9 @@ pub struct LoggedMessage {
 
 pub struct Resumed {
     pub session: Session,
+    // Metadata on the row only; the uuid stays the identity, so renaming never breaks resume.
+    pub name: Option<String>,
+    pub mode: SessionMode,
     pub entries: Vec<LoggedMessage>,
     pub dropped: usize,
     // Closing entries appended to finish an interrupted turn.
@@ -49,8 +51,6 @@ impl Session {
         Ok(Self {
             id,
             cwd,
-            name: None,
-            mode: SessionMode::Normal,
             store,
             staged: Vec::new(),
         })
@@ -96,8 +96,6 @@ impl Session {
         let mut session = Self {
             id: id.to_string(),
             cwd,
-            name: row.name,
-            mode,
             store,
             staged: Vec::new(),
         };
@@ -115,23 +113,12 @@ impl Session {
 
         Ok(Resumed {
             session,
+            name: row.name,
+            mode,
             entries,
             dropped,
             added,
         })
-    }
-
-    pub fn set_name(&mut self, name: String, branch: Option<String>) -> Result<()> {
-        self.store.set_name(&self.id, &name, branch.as_deref())?;
-        self.name = Some(name);
-        Ok(())
-    }
-
-    // The in-memory mode changes even if saving fails, so a toggle always takes
-    // effect for the running session; the error only means a resume won't restore it.
-    pub fn set_mode(&mut self, mode: SessionMode) -> Result<()> {
-        self.mode = mode;
-        self.store.set_mode(&self.id, mode)
     }
 
     // Computed daemon-side (it knows HOME) so a remote client just renders the string.
@@ -287,32 +274,19 @@ mod tests {
         std::fs::remove_file(&db).ok();
     }
 
-    #[test]
-    fn set_name_persists_to_store() {
-        let db = temp_db();
-        let mut s = Session::create(cwd(), store_at(&db)).unwrap();
-        let id = s.id.clone();
-        s.set_name("auth-fix".into(), Some("main".into())).unwrap();
-
-        assert_eq!(s.name.as_deref(), Some("auth-fix"));
-        let row = store_at(&db).session(&id).unwrap().expect("row written");
-        assert_eq!(row.name.as_deref(), Some("auth-fix"));
-        assert_eq!(row.branch.as_deref(), Some("main"));
-
-        std::fs::remove_file(&db).ok();
-    }
-
+    // The control plane writes name and mode on its own connection.
     #[test]
     fn mode_persists_and_open_restores_it() {
         let db = temp_db();
-        let mut s = Session::create(cwd(), store_at(&db)).unwrap();
-        let id = s.id.clone();
-        assert_eq!(s.mode, SessionMode::Normal);
+        let id = Session::create(cwd(), store_at(&db)).unwrap().id;
+        assert_eq!(
+            Session::open(&id, cwd(), store_at(&db)).unwrap().mode,
+            SessionMode::Normal
+        );
         for mode in [SessionMode::Auto, SessionMode::Yolo] {
-            s.set_mode(mode).unwrap();
-            assert_eq!(s.mode, mode);
+            store_at(&db).set_mode(&id, mode).unwrap();
             let resumed = Session::open(&id, cwd(), store_at(&db)).unwrap();
-            assert_eq!(resumed.session.mode, mode);
+            assert_eq!(resumed.mode, mode);
         }
 
         std::fs::remove_file(&db).ok();
@@ -325,12 +299,12 @@ mod tests {
             let mut s = Session::create(cwd(), store_at(&db)).unwrap();
             // A clean assistant turn so open()'s truncation keeps the transcript.
             s.log_from(&text_msg("assistant", "hi"), None).unwrap();
-            s.set_name("my-label".into(), None).unwrap();
+            store_at(&db).set_name(&s.id, "my-label", None).unwrap();
             s.id.clone()
         };
 
         let resumed = Session::open(&id, cwd(), store_at(&db)).unwrap();
-        assert_eq!(resumed.session.name.as_deref(), Some("my-label"));
+        assert_eq!(resumed.name.as_deref(), Some("my-label"));
 
         std::fs::remove_file(&db).ok();
     }
@@ -338,17 +312,14 @@ mod tests {
     #[test]
     fn rename_before_first_turn_is_resumable() {
         let db = temp_db();
-        let id = {
-            let mut s = Session::create(cwd(), store_at(&db)).unwrap();
-            s.set_name("early-name".into(), None).unwrap();
-            s.id.clone()
-        };
+        let id = Session::create(cwd(), store_at(&db)).unwrap().id;
+        store_at(&db).set_name(&id, "early-name", None).unwrap();
         assert_eq!(
             store_at(&db).sessions_named("/proj", "early-name").unwrap()[0].id,
             id
         );
         let resumed = Session::open(&id, cwd(), store_at(&db)).unwrap();
-        assert_eq!(resumed.session.name.as_deref(), Some("early-name"));
+        assert_eq!(resumed.name.as_deref(), Some("early-name"));
         assert!(resumed.entries.is_empty());
 
         std::fs::remove_file(&db).ok();
@@ -361,7 +332,7 @@ mod tests {
 
         let resumed = Session::open(&id, cwd(), store_at(&db)).unwrap();
         assert!(resumed.entries.is_empty());
-        assert!(resumed.session.name.is_none());
+        assert!(resumed.name.is_none());
 
         assert!(Session::open("ghost", cwd(), store_at(&db)).is_err());
 

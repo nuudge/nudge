@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod control;
 pub mod events;
 pub mod host;
 pub mod identity;
@@ -9,6 +10,7 @@ pub mod session;
 pub mod store;
 
 pub use agent::{AgentConfig, Backend};
+pub use control::{ControlInit, SessionMeta};
 pub use events::{
     AgentEvent, ControllerEvent, McpServerInfo, ModelInfo, SenderRole, SessionChoice, UiEvent,
 };
