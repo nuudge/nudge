@@ -127,7 +127,9 @@ impl SessionHost {
         B: Backend + Send + Sync + 'static,
     {
         let (loop_agent_tx, loop_agent_rx) = mpsc::channel(CHANNEL_CAPACITY);
-        let (loop_ui_tx, loop_ui_rx) = mpsc::channel(CHANNEL_CAPACITY);
+        // Unbounded: the loop reads it only between turns, and the broker must never wait
+        // on the loop.
+        let (loop_ui_tx, loop_ui_rx) = mpsc::unbounded_channel();
         // Created before the loop so the factory can wire a child's return edge to it.
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
         let self_handle = BrokerHandle {
@@ -506,7 +508,7 @@ async fn recv_any_ui(
 }
 
 async fn broker(
-    loop_ui_tx: mpsc::Sender<LoopInput>,
+    loop_ui_tx: mpsc::UnboundedSender<LoopInput>,
     mut loop_agent_rx: mpsc::Receiver<AgentEvent>,
     mut ctl_rx: mpsc::UnboundedReceiver<HostCommand>,
     seed: Vec<ControllerEvent>,
@@ -556,7 +558,7 @@ async fn broker(
                     }
                     Some(HostCommand::Quit) | None => {
                         info!("session shutting down");
-                        let _ = loop_ui_tx.send((None, UiEvent::Quit)).await;
+                        let _ = loop_ui_tx.send((None, UiEvent::Quit));
                         return;
                     }
                 };
@@ -664,8 +666,7 @@ async fn broker(
                                 .map(|a| (a.who.name.clone(), a.role))
                                 .unwrap_or_default();
                             let _ = loop_ui_tx
-                                .send((author, UiEvent::UserMessage { text: text.clone() }))
-                                .await;
+                                .send((author, UiEvent::UserMessage { text: text.clone() }));
                             let echo = ControllerEvent::UserMessage { text, sender, role };
                             buffer.push(echo.clone());
                             fan_out(&mut attached, &echo);
@@ -681,7 +682,7 @@ async fn broker(
                         if allowed {
                             let author = attached.get(&id).map(ControllerChannels::author);
                             info!(by = author.as_ref().map(|a| tracing::field::display(&a.who.name)), "quit requested");
-                            let _ = loop_ui_tx.send((author, UiEvent::Quit)).await;
+                            let _ = loop_ui_tx.send((author, UiEvent::Quit));
                         } else if let Some(c) = attached.get(&id) {
                             refuse(c, "quit is not permitted for agent clients");
                         }
@@ -694,7 +695,7 @@ async fn broker(
                         if allowed {
                             let author = attached.get(&id).map(ControllerChannels::author);
                             let picker = requests_session_picker(&line);
-                            if loop_ui_tx.send((author, UiEvent::Command { line })).await.is_ok()
+                            if loop_ui_tx.send((author, UiEvent::Command { line })).is_ok()
                                 && picker
                             {
                                 picker_requesters.push_back(id);
@@ -733,14 +734,14 @@ fn answers(c: &ControllerChannels) -> bool {
 pub(crate) struct BareBroker {
     pub handle: BrokerHandle,
     pub agent_tx: mpsc::Sender<AgentEvent>,
-    pub loop_ui_rx: mpsc::Receiver<LoopInput>,
+    pub loop_ui_rx: mpsc::UnboundedReceiver<LoopInput>,
     pub task: JoinHandle<()>,
     pub multi_driver: Arc<AtomicBool>,
 }
 
 #[cfg(test)]
 pub(crate) fn spawn_bare_broker(seed: Vec<ControllerEvent>) -> BareBroker {
-    let (loop_ui_tx, loop_ui_rx) = mpsc::channel(CHANNEL_CAPACITY);
+    let (loop_ui_tx, loop_ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, loop_agent_rx) = mpsc::channel(CHANNEL_CAPACITY);
     let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
     let multi_driver = Arc::new(AtomicBool::new(false));

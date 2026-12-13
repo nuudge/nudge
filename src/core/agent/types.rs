@@ -59,7 +59,7 @@ pub type LoopInput = (Option<Author>, UiEvent);
 // `peers` are agents this loop is a client of; `peer_register_rx` delivers ones added at
 // runtime (e.g. a spawned child).
 pub struct AgentIo {
-    pub ui_rx: mpsc::Receiver<LoopInput>,
+    pub ui_rx: mpsc::UnboundedReceiver<LoopInput>,
     pub agent_tx: mpsc::Sender<AgentEvent>,
     pub peers: PeerSet,
     pub peer_register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,

@@ -134,6 +134,53 @@ impl Provider for FailOnNthProvider {
     }
 }
 
+// Holds every `complete` until the test releases it, so a test can keep a turn running
+// and check what still answers.
+struct Parked<P> {
+    inner: P,
+    entered: mpsc::UnboundedSender<()>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+}
+impl<P: Provider + Sync> Provider for Parked<P> {
+    async fn complete(&self, req: &Request<'_>) -> Result<Response> {
+        let _ = self.entered.send(());
+        self.permits.acquire().await?.forget();
+        self.inner.complete(req).await
+    }
+    async fn count_tokens(&self, req: &Request<'_>) -> Result<u64> {
+        self.inner.count_tokens(req).await
+    }
+}
+
+struct Gate {
+    entered: mpsc::UnboundedReceiver<()>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+}
+impl Gate {
+    async fn parked(&mut self) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), self.entered.recv())
+            .await
+            .expect("the provider was never called")
+            .unwrap();
+    }
+    fn release(&self, calls: usize) {
+        self.permits.add_permits(calls);
+    }
+}
+
+fn parked<P>(inner: P) -> (Parked<P>, Gate) {
+    let (entered_tx, entered) = mpsc::unbounded_channel();
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    (
+        Parked {
+            inner,
+            entered: entered_tx,
+            permits: permits.clone(),
+        },
+        Gate { entered, permits },
+    )
+}
+
 struct FakeBackend;
 impl Backend for FakeBackend {
     fn system_blocks(&self) -> Vec<SystemBlock> {
@@ -208,7 +255,7 @@ fn agent_who(name: &str) -> ClientIdentity {
 }
 
 fn mk_io(
-    ui_rx: mpsc::Receiver<LoopInput>,
+    ui_rx: mpsc::UnboundedReceiver<LoopInput>,
     agent_tx: mpsc::Sender<AgentEvent>,
     peers: PeerSet,
     peer_register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
@@ -247,7 +294,7 @@ fn fake_peer() -> (
 #[tokio::test]
 async fn peer_activity_surfaces_as_a_notice() {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let (reg_tx, reg_rx) = mpsc::unbounded_channel();
     let task = tokio::spawn(run_agent(
@@ -289,7 +336,7 @@ async fn peer_activity_surfaces_as_a_notice() {
         "notice should carry the activity: {text}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -548,7 +595,7 @@ async fn supervised_check_in_is_steered_to_approval() {
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -605,7 +652,6 @@ async fn supervised_check_in_is_steered_to_approval() {
     // model to answer the next one with text instead of the tool.
     ui_tx
         .send((None, UiEvent::UserMessage { text: "hi".into() }))
-        .await
         .unwrap();
     while let Some(ev) = agent_rx.recv().await {
         if matches!(ev, AgentEvent::TurnComplete) {
@@ -648,7 +694,7 @@ async fn supervised_check_in_is_steered_to_approval() {
         other => panic!("expected the assistant close, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -672,7 +718,7 @@ async fn steering_deny_redirects_the_peer() {
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, _agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -703,7 +749,7 @@ async fn steering_deny_redirects_the_peer() {
         other => panic!("expected the redirect message, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -726,7 +772,7 @@ async fn steering_escalates_to_the_human() {
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -767,7 +813,7 @@ async fn steering_escalates_to_the_human() {
         other => panic!("expected the human's answer routed to the peer, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -814,7 +860,7 @@ async fn steering_without_verdict_retries_then_escalates() {
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -851,7 +897,6 @@ async fn steering_without_verdict_retries_then_escalates() {
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "hi".into() }))
-        .await
         .unwrap();
     while let Some(ev) = agent_rx.recv().await {
         if matches!(ev, AgentEvent::TurnComplete) {
@@ -861,7 +906,7 @@ async fn steering_without_verdict_retries_then_escalates() {
     let transcript = seen_messages.lock().unwrap().clone();
     assert_eq!(transcript.len(), 1, "{transcript:?}");
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -884,7 +929,7 @@ async fn steering_retries_a_missing_verdict() {
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -908,7 +953,7 @@ async fn steering_retries_a_missing_verdict() {
         other => panic!("expected the retried approve, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     while let Ok(ev) = agent_rx.try_recv() {
         assert!(
@@ -924,7 +969,7 @@ async fn steering_retries_a_missing_verdict() {
 #[tokio::test]
 async fn unsupervised_check_in_is_not_answered() {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
 
     let mut peers = PeerSet::default();
@@ -967,7 +1012,7 @@ async fn unsupervised_check_in_is_not_answered() {
         }
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     assert!(peer_ui.recv().await.is_none(), "peer must not be answered");
     std::fs::remove_dir_all(&dir).ok();
@@ -1026,7 +1071,7 @@ async fn dismiss_peer_drops_the_supervised_edge() {
     let (peer_ctrl, peer_ev, _peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1044,7 +1089,6 @@ async fn dismiss_peer_drops_the_supervised_edge() {
                 text: "dismiss the child".into(),
             },
         ))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -1076,7 +1120,7 @@ async fn dismiss_peer_drops_the_supervised_edge() {
         "expected the dismissal record: {transcript:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1095,7 +1139,7 @@ async fn session_state_ends_on_teardown_and_runs_again_on_open() {
             .state
     };
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, _agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1107,7 +1151,7 @@ async fn session_state_ends_on_teardown_and_runs_again_on_open() {
     ));
     assert_eq!(state(&dir), SessionState::Running);
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     assert_eq!(state(&dir), SessionState::Ended);
 
@@ -1144,7 +1188,7 @@ async fn dismiss_refuses_an_unsupervised_peer() {
     let (child_ctrl, _child_ev, _child_ui) = fake_peer();
     peers.register(supervised_reg(child_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1157,7 +1201,6 @@ async fn dismiss_refuses_an_unsupervised_peer() {
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -1186,7 +1229,7 @@ async fn dismiss_refuses_an_unsupervised_peer() {
         "the unsupervised peer must remain held"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1194,7 +1237,7 @@ async fn dismiss_refuses_an_unsupervised_peer() {
 #[tokio::test]
 async fn childless_session_still_drives_a_turn() {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1207,7 +1250,6 @@ async fn childless_session_still_drives_a_turn() {
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "hi".into() }))
-        .await
         .unwrap();
 
     let mut saw_text = false;
@@ -1223,7 +1265,7 @@ async fn childless_session_still_drives_a_turn() {
     }
     assert!(saw_text, "expected the assistant reply for the driven turn");
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1296,7 +1338,7 @@ fn peer_notice_does_not_renarrate_a_peer_notice() {
 async fn peer_message_is_attributed_in_the_transcript() {
     let (session, dir) = mk_session();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1314,7 +1356,6 @@ async fn peer_message_is_attributed_in_the_transcript() {
                 text: "task done".into(),
             },
         ))
-        .await
         .unwrap();
     while let Some(ev) = agent_rx.recv().await {
         if matches!(ev, AgentEvent::TurnComplete) {
@@ -1339,7 +1380,7 @@ async fn peer_message_is_attributed_in_the_transcript() {
         "child-1"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1348,7 +1389,7 @@ async fn peer_message_is_attributed_in_the_transcript() {
 async fn human_message_stays_bare_in_the_transcript() {
     let (session, dir) = mk_session();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1364,7 +1405,6 @@ async fn human_message_stays_bare_in_the_transcript() {
             Some(author(ClientIdentity::human("alice"))),
             UiEvent::UserMessage { text: "hi".into() },
         ))
-        .await
         .unwrap();
     while let Some(ev) = agent_rx.recv().await {
         if matches!(ev, AgentEvent::TurnComplete) {
@@ -1378,7 +1418,7 @@ async fn human_message_stays_bare_in_the_transcript() {
         other => panic!("expected the bare user turn, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1404,7 +1444,7 @@ async fn message_peer_tool_drives_the_named_peer() {
     let (peer_ctrl, _peer_ev, mut peer_ui) = fake_peer();
     peers.register(PeerRegistration::new(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1417,7 +1457,6 @@ async fn message_peer_tool_drives_the_named_peer() {
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     while let Some(ev) = agent_rx.recv().await {
         if matches!(ev, AgentEvent::TurnComplete) {
@@ -1441,7 +1480,7 @@ async fn message_peer_tool_drives_the_named_peer() {
         "expected the ok tool_result in the transcript: {transcript:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1467,7 +1506,7 @@ async fn message_peer_unknown_name_lists_roster() {
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
     peers.register(PeerRegistration::new(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1480,7 +1519,6 @@ async fn message_peer_unknown_name_lists_roster() {
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     while let Some(ev) = agent_rx.recv().await {
         if matches!(ev, AgentEvent::TurnComplete) {
@@ -1498,7 +1536,7 @@ async fn message_peer_unknown_name_lists_roster() {
         "expected the roster-bearing error tool_result: {transcript:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1551,7 +1589,7 @@ async fn spawn_maps_task_and_revive_to_factory_requests() {
         })
     });
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1566,7 +1604,6 @@ async fn spawn_maps_task_and_revive_to_factory_requests() {
     ));
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -1599,7 +1636,7 @@ async fn spawn_maps_task_and_revive_to_factory_requests() {
         "neither argument is an error: {transcript:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1626,7 +1663,7 @@ async fn reviving_a_held_child_reuses_its_edge_without_the_factory() {
     let (unused, _unused_ev, _unused_ui) = fake_peer();
     let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(unused)));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1641,7 +1678,6 @@ async fn reviving_a_held_child_reuses_its_edge_without_the_factory() {
     ));
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -1673,7 +1709,7 @@ async fn reviving_a_held_child_reuses_its_edge_without_the_factory() {
         "revive by session id and by name: {results:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1695,7 +1731,7 @@ async fn spawn_tool_gates_then_registers_the_child() {
     let (peer_ctrl, peer_ev, _peer_ui) = fake_peer();
     let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(peer_ctrl)));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1718,7 +1754,6 @@ async fn spawn_tool_gates_then_registers_the_child() {
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
 
     loop {
@@ -1766,7 +1801,7 @@ async fn spawn_tool_gates_then_registers_the_child() {
         }
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1788,7 +1823,7 @@ async fn spawn_denial_does_not_run_the_factory() {
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
     let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(peer_ctrl)));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1811,7 +1846,6 @@ async fn spawn_denial_does_not_run_the_factory() {
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -1832,7 +1866,6 @@ async fn spawn_denial_does_not_run_the_factory() {
                 text: "never mind".into(),
             },
         ))
-        .await
         .unwrap();
     while let Some(ev) = agent_rx.recv().await {
         if matches!(ev, AgentEvent::TurnComplete) {
@@ -1854,7 +1887,7 @@ async fn spawn_denial_does_not_run_the_factory() {
         "expected the denial tool_result: {transcript:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1962,7 +1995,7 @@ async fn drain_until(rx: &mut mpsc::Receiver<AgentEvent>, pred: impl Fn(&AgentEv
 async fn provider_error_midturn_leaves_no_phantom_log_entry() {
     let (session, dir) = mk_session();
     let id = session.id.clone();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1978,7 +2011,6 @@ async fn provider_error_midturn_leaves_no_phantom_log_entry() {
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "hi".into() }))
-        .await
         .unwrap();
     drain_until(&mut agent_rx, |e| matches!(e, AgentEvent::TurnComplete)).await;
 
@@ -1990,7 +2022,6 @@ async fn provider_error_midturn_leaves_no_phantom_log_entry() {
                 text: "again".into(),
             },
         ))
-        .await
         .unwrap();
     drain_until(&mut agent_rx, |e| matches!(e, AgentEvent::Error { .. })).await;
 
@@ -2001,11 +2032,10 @@ async fn provider_error_midturn_leaves_no_phantom_log_entry() {
                 text: "retry".into(),
             },
         ))
-        .await
         .unwrap();
     drain_until(&mut agent_rx, |e| matches!(e, AgentEvent::TurnComplete)).await;
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
 
     let lines = logged_lines(&dir);
@@ -2044,7 +2074,7 @@ async fn steering_failure_leaves_no_checkin_in_the_log() {
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -2078,7 +2108,7 @@ async fn steering_failure_leaves_no_checkin_in_the_log() {
         other => panic!("expected the human's allow routed to the peer, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
 
     let lines = logged_lines(&dir);
@@ -2104,7 +2134,7 @@ async fn successful_multi_iteration_turn_persists_all_entries() {
         seen_tools,
     };
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -2117,11 +2147,10 @@ async fn successful_multi_iteration_turn_persists_all_entries() {
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     drain_until(&mut agent_rx, |e| matches!(e, AgentEvent::TurnComplete)).await;
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
 
     assert_eq!(
@@ -2164,7 +2193,7 @@ async fn tool_call_cut_off_by_max_tokens_gets_an_error_result_and_the_turn_conti
         seen_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -2177,7 +2206,6 @@ async fn tool_call_cut_off_by_max_tokens_gets_an_error_result_and_the_turn_conti
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     let mut noticed = false;
     while let Some(ev) = agent_rx.recv().await {
@@ -2189,7 +2217,7 @@ async fn tool_call_cut_off_by_max_tokens_gets_an_error_result_and_the_turn_conti
             _ => {}
         }
     }
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     assert!(noticed, "the cut-off call is surfaced as a logged notice");
 
@@ -2223,7 +2251,7 @@ async fn tool_call_cut_off_by_max_tokens_gets_an_error_result_and_the_turn_conti
 #[tokio::test]
 async fn peers_command_reports_the_roster() {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let mut peers = PeerSet::default();
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
@@ -2244,7 +2272,6 @@ async fn peers_command_reports_the_roster() {
                 line: "/peers".into(),
             },
         ))
-        .await
         .unwrap();
     match agent_rx.recv().await {
         Some(AgentEvent::Notice { text, .. }) => {
@@ -2258,7 +2285,7 @@ async fn peers_command_reports_the_roster() {
         other => panic!("expected roster Notice, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -2266,7 +2293,7 @@ async fn peers_command_reports_the_roster() {
 #[tokio::test]
 async fn peers_command_with_no_peers_says_so() {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -2284,14 +2311,13 @@ async fn peers_command_with_no_peers_says_so() {
                 line: "/peers".into(),
             },
         ))
-        .await
         .unwrap();
     match agent_rx.recv().await {
         Some(AgentEvent::Notice { text, .. }) => assert_eq!(text, "no peers held"),
         other => panic!("expected empty-roster Notice, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -2299,7 +2325,7 @@ async fn peers_command_with_no_peers_says_so() {
 #[tokio::test]
 async fn peer_change_reemits_capabilities_roster() {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let (reg_tx, reg_rx) = mpsc::unbounded_channel();
     let task = tokio::spawn(run_agent(
@@ -2350,7 +2376,7 @@ async fn peer_change_reemits_capabilities_roster() {
         "expected a Capabilities re-emit after reap"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -2396,7 +2422,7 @@ fn roster_system_text_lists_held_peers() {
 async fn consecutive_same_sender_messages_coalesce_into_one_turn() {
     let (session, dir) = mk_session();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
 
     let who = agent_who("child-1");
@@ -2405,14 +2431,12 @@ async fn consecutive_same_sender_messages_coalesce_into_one_turn() {
             Some(author(who.clone())),
             UiEvent::UserMessage { text: "one".into() },
         ))
-        .await
         .unwrap();
     ui_tx
         .send((
             Some(author(who)),
             UiEvent::UserMessage { text: "two".into() },
         ))
-        .await
         .unwrap();
 
     let task = tokio::spawn(run_agent(
@@ -2450,7 +2474,7 @@ async fn consecutive_same_sender_messages_coalesce_into_one_turn() {
         other => panic!("expected a coalesced user turn, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -2459,7 +2483,7 @@ async fn consecutive_same_sender_messages_coalesce_into_one_turn() {
 async fn different_sender_messages_are_not_coalesced() {
     let (session, dir) = mk_session();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
 
     ui_tx
@@ -2469,7 +2493,6 @@ async fn different_sender_messages_are_not_coalesced() {
                 text: "from-a".into(),
             },
         ))
-        .await
         .unwrap();
     ui_tx
         .send((
@@ -2478,7 +2501,6 @@ async fn different_sender_messages_are_not_coalesced() {
                 text: "from-b".into(),
             },
         ))
-        .await
         .unwrap();
 
     let task = tokio::spawn(run_agent(
@@ -2521,7 +2543,7 @@ async fn different_sender_messages_are_not_coalesced() {
         "the two senders' messages are never merged into one turn: {user_texts:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -2531,7 +2553,7 @@ async fn different_sender_messages_are_not_coalesced() {
 #[tokio::test]
 async fn unsupervised_peer_activity_is_not_narrated() {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let (reg_tx, reg_rx) = mpsc::unbounded_channel();
     let task = tokio::spawn(run_agent(
@@ -2579,7 +2601,7 @@ async fn unsupervised_peer_activity_is_not_narrated() {
         "unsupervised activity must not narrate: {text}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -2663,7 +2685,7 @@ async fn run_child_turn<P: Provider + Send + Sync + 'static>(
     done: fn(&AgentEvent) -> bool,
 ) {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         cfg,
@@ -2675,10 +2697,9 @@ async fn run_child_turn<P: Provider + Send + Sync + 'static>(
     ));
     ui_tx
         .send((from, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     drain_until(&mut agent_rx, done).await;
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -2764,7 +2785,7 @@ async fn a_prompt_after_the_iteration_limit_joins_the_tool_results() {
     };
     let mut cfg = mk_cfg();
     cfg.max_iterations = 2;
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         cfg,
@@ -2777,12 +2798,7 @@ async fn a_prompt_after_the_iteration_limit_joins_the_tool_results() {
     let send = |text: &str| {
         let ui_tx = ui_tx.clone();
         let text = text.to_string();
-        async move {
-            ui_tx
-                .send((None, UiEvent::UserMessage { text }))
-                .await
-                .unwrap()
-        }
+        async move { ui_tx.send((None, UiEvent::UserMessage { text })).unwrap() }
     };
 
     send("go").await;
@@ -2819,7 +2835,7 @@ async fn a_prompt_after_the_iteration_limit_joins_the_tool_results() {
         "roles alternate: {msgs:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     assert_eq!(
         logged_roles(&dir),
@@ -2940,10 +2956,9 @@ async fn a_human_started_turn_does_not_wake_the_spawner() {
     );
 }
 
-async fn send_command(ui_tx: &mpsc::Sender<LoopInput>, line: &str) {
+fn send_command(ui_tx: &mpsc::UnboundedSender<LoopInput>, line: &str) {
     ui_tx
         .send((None, UiEvent::Command { line: line.into() }))
-        .await
         .unwrap();
 }
 
@@ -2973,7 +2988,7 @@ async fn auto_mode_spawns_unprompted_and_steers_under_the_policy() {
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(peer_ctrl)));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -2994,7 +3009,7 @@ async fn auto_mode_spawns_unprompted_and_steers_under_the_policy() {
         },
     ));
 
-    send_command(&ui_tx, "/auto").await;
+    send_command(&ui_tx, "/auto");
     expect_notice(&mut agent_rx, "auto mode on").await;
 
     ui_tx
@@ -3004,7 +3019,6 @@ async fn auto_mode_spawns_unprompted_and_steers_under_the_policy() {
                 text: "fix the bug".into(),
             },
         ))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -3044,7 +3058,7 @@ async fn auto_mode_spawns_unprompted_and_steers_under_the_policy() {
     }
 
     // The steering turn's closing Notice may still be queued ahead of the toggle's.
-    send_command(&ui_tx, "/auto").await;
+    send_command(&ui_tx, "/auto");
     drain_until(
         &mut agent_rx,
         |ev| matches!(ev, AgentEvent::Notice { text, .. } if text == "auto mode off"),
@@ -3057,7 +3071,6 @@ async fn auto_mode_spawns_unprompted_and_steers_under_the_policy() {
                 text: "thanks".into(),
             },
         ))
-        .await
         .unwrap();
     drain_until(&mut agent_rx, |ev| matches!(ev, AgentEvent::TurnComplete)).await;
     let last = seen_system.lock().unwrap().last().unwrap().clone();
@@ -3066,7 +3079,7 @@ async fn auto_mode_spawns_unprompted_and_steers_under_the_policy() {
         "toggling off drops the block: {last:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3074,7 +3087,7 @@ async fn auto_mode_spawns_unprompted_and_steers_under_the_policy() {
 #[tokio::test]
 async fn auto_and_yolo_are_unavailable_without_a_spawn_factory() {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3085,19 +3098,19 @@ async fn auto_and_yolo_are_unavailable_without_a_spawn_factory() {
         mk_io(ui_rx, agent_tx, PeerSet::default(), None),
     ));
 
-    send_command(&ui_tx, "/auto").await;
+    send_command(&ui_tx, "/auto");
     expect_notice(&mut agent_rx, "not available").await;
-    send_command(&ui_tx, "/yolo").await;
+    send_command(&ui_tx, "/yolo");
     expect_notice(&mut agent_rx, "yolo mode is not available").await;
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
 // /auto needs a spawn factory; this one's slot is empty, so calling it would panic.
 fn auto_io(
-    ui_rx: mpsc::Receiver<LoopInput>,
+    ui_rx: mpsc::UnboundedReceiver<LoopInput>,
     agent_tx: mpsc::Sender<AgentEvent>,
     peers: PeerSet,
 ) -> AgentIo {
@@ -3113,7 +3126,7 @@ fn auto_io(
 #[tokio::test]
 async fn auto_toggle_emits_session_info() {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3124,18 +3137,18 @@ async fn auto_toggle_emits_session_info() {
         auto_io(ui_rx, agent_tx, PeerSet::default()),
     ));
 
-    send_command(&ui_tx, "/auto").await;
+    send_command(&ui_tx, "/auto");
     drain_until(&mut agent_rx, |ev| {
         matches!(ev, AgentEvent::SessionInfo { auto: true, .. })
     })
     .await;
-    send_command(&ui_tx, "/auto").await;
+    send_command(&ui_tx, "/auto");
     drain_until(&mut agent_rx, |ev| {
         matches!(ev, AgentEvent::SessionInfo { auto: false, .. })
     })
     .await;
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3161,7 +3174,7 @@ async fn auto_mode_never_prompts_the_human() {
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3172,11 +3185,10 @@ async fn auto_mode_never_prompts_the_human() {
         auto_io(ui_rx, agent_tx, peers),
     ));
 
-    send_command(&ui_tx, "/auto").await;
+    send_command(&ui_tx, "/auto");
     expect_notice(&mut agent_rx, "auto mode on").await;
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -3211,7 +3223,7 @@ async fn auto_mode_never_prompts_the_human() {
         "DismissPeer ran ungated: {results:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3235,7 +3247,7 @@ async fn auto_mode_deny_without_message_tells_the_child_to_skip_and_report() {
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3246,7 +3258,7 @@ async fn auto_mode_deny_without_message_tells_the_child_to_skip_and_report() {
         auto_io(ui_rx, agent_tx, peers),
     ));
 
-    send_command(&ui_tx, "/auto").await;
+    send_command(&ui_tx, "/auto");
     expect_notice(&mut agent_rx, "auto mode on").await;
     peer_ev
         .send(ControllerEvent::PermissionRequest {
@@ -3265,7 +3277,7 @@ async fn auto_mode_deny_without_message_tells_the_child_to_skip_and_report() {
         other => panic!("expected the skip-and-report message, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3288,7 +3300,7 @@ async fn auto_mode_unjudged_check_in_is_skipped_not_escalated() {
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3299,7 +3311,7 @@ async fn auto_mode_unjudged_check_in_is_skipped_not_escalated() {
         auto_io(ui_rx, agent_tx, peers),
     ));
 
-    send_command(&ui_tx, "/auto").await;
+    send_command(&ui_tx, "/auto");
     expect_notice(&mut agent_rx, "auto mode on").await;
     peer_ev
         .send(ControllerEvent::PermissionRequest {
@@ -3334,7 +3346,7 @@ async fn auto_mode_unjudged_check_in_is_skipped_not_escalated() {
         }
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3363,7 +3375,7 @@ async fn auto_mode_survives_resume() {
     let (session, dir) = mk_session();
     let id = session.id.clone();
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3373,9 +3385,9 @@ async fn auto_mode_survives_resume() {
         Vec::new(),
         auto_io(ui_rx, agent_tx, PeerSet::default()),
     ));
-    send_command(&ui_tx, "/auto").await;
+    send_command(&ui_tx, "/auto");
     expect_notice(&mut agent_rx, "auto mode on").await;
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
 
     let store = SessionStore::open(&dir.join("nudge.db")).unwrap();
@@ -3395,7 +3407,7 @@ async fn auto_mode_survives_resume() {
         seen_messages: seen_messages.clone(),
         seen_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3408,7 +3420,6 @@ async fn auto_mode_survives_resume() {
     expect_notice(&mut agent_rx, "restored").await;
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -3428,7 +3439,7 @@ async fn auto_mode_survives_resume() {
     });
     assert!(refused, "the restored mode is in effect");
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3437,7 +3448,7 @@ async fn auto_mode_survives_resume() {
 #[tokio::test]
 async fn yolo_and_auto_toggle_and_are_exclusive() {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3454,7 +3465,7 @@ async fn yolo_and_auto_toggle_and_are_exclusive() {
         ("/yolo", "yolo mode on", false, true),
         ("/yolo", "yolo mode off", false, false),
     ] {
-        send_command(&ui_tx, line).await;
+        send_command(&ui_tx, line);
         expect_notice(&mut agent_rx, notice).await;
         match agent_rx.recv().await {
             Some(AgentEvent::SessionInfo {
@@ -3464,7 +3475,7 @@ async fn yolo_and_auto_toggle_and_are_exclusive() {
         }
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3486,7 +3497,7 @@ async fn yolo_mode_runs_gated_calls_and_spawn_without_asking() {
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
     let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(peer_ctrl)));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3500,11 +3511,10 @@ async fn yolo_mode_runs_gated_calls_and_spawn_without_asking() {
         },
     ));
 
-    send_command(&ui_tx, "/yolo").await;
+    send_command(&ui_tx, "/yolo");
     expect_notice(&mut agent_rx, "yolo mode on").await;
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -3525,7 +3535,7 @@ async fn yolo_mode_runs_gated_calls_and_spawn_without_asking() {
         );
     }
 
-    send_command(&ui_tx, "/yolo").await;
+    send_command(&ui_tx, "/yolo");
     drain_until(
         &mut agent_rx,
         |ev| matches!(ev, AgentEvent::Notice { text, .. } if text == "yolo mode off"),
@@ -3538,7 +3548,6 @@ async fn yolo_mode_runs_gated_calls_and_spawn_without_asking() {
                 text: "again".into(),
             },
         ))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -3561,7 +3570,7 @@ async fn yolo_mode_runs_gated_calls_and_spawn_without_asking() {
         "toggling off drops the block: {last:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3582,7 +3591,7 @@ async fn yolo_mode_check_in_carries_the_yolo_block_and_can_escalate() {
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3593,7 +3602,7 @@ async fn yolo_mode_check_in_carries_the_yolo_block_and_can_escalate() {
         auto_io(ui_rx, agent_tx, peers),
     ));
 
-    send_command(&ui_tx, "/yolo").await;
+    send_command(&ui_tx, "/yolo");
     expect_notice(&mut agent_rx, "yolo mode on").await;
     peer_ev
         .send(ControllerEvent::PermissionRequest {
@@ -3617,7 +3626,7 @@ async fn yolo_mode_check_in_carries_the_yolo_block_and_can_escalate() {
         requests[0]
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3627,7 +3636,7 @@ async fn yolo_mode_survives_resume() {
     let (session, dir) = mk_session();
     let id = session.id.clone();
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3637,9 +3646,9 @@ async fn yolo_mode_survives_resume() {
         Vec::new(),
         auto_io(ui_rx, agent_tx, PeerSet::default()),
     ));
-    send_command(&ui_tx, "/yolo").await;
+    send_command(&ui_tx, "/yolo");
     expect_notice(&mut agent_rx, "yolo mode on").await;
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
 
     let store = SessionStore::open(&dir.join("nudge.db")).unwrap();
@@ -3654,7 +3663,7 @@ async fn yolo_mode_survives_resume() {
         seen_messages: Default::default(),
         seen_tools: Default::default(),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3671,7 +3680,6 @@ async fn yolo_mode_survives_resume() {
     .await;
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -3685,7 +3693,7 @@ async fn yolo_mode_survives_resume() {
         }
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3732,7 +3740,7 @@ async fn pause_turn_resumes_without_a_new_user_message() {
         seen_messages: seen_messages.clone(),
         seen_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3744,7 +3752,6 @@ async fn pause_turn_resumes_without_a_new_user_message() {
     ));
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     while let Some(ev) = agent_rx.recv().await {
         if matches!(ev, AgentEvent::TurnComplete) {
@@ -3767,7 +3774,7 @@ async fn pause_turn_resumes_without_a_new_user_message() {
     );
 
     // A third model call would panic the scripted provider and fail the join below.
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     let mut extra_completes = 0;
     while let Ok(ev) = agent_rx.try_recv() {
@@ -3808,7 +3815,7 @@ async fn server_tool_blocks_render_as_tool_events_without_dispatch() {
         seen_messages: seen_messages.clone(),
         seen_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3820,7 +3827,6 @@ async fn server_tool_blocks_render_as_tool_events_without_dispatch() {
     ));
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     let mut tool_events = Vec::new();
     while let Some(ev) = agent_rx.recv().await {
@@ -3855,7 +3861,7 @@ async fn server_tool_blocks_render_as_tool_events_without_dispatch() {
         other => panic!("expected only the client tool's result, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3920,7 +3926,7 @@ async fn web_fetch_blocks_render_as_tool_events_without_dispatch() {
         seen_messages: seen_messages.clone(),
         seen_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3932,7 +3938,6 @@ async fn web_fetch_blocks_render_as_tool_events_without_dispatch() {
     ));
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     let mut events = Vec::new();
     while let Some(ev) = agent_rx.recv().await {
@@ -3971,7 +3976,7 @@ async fn web_fetch_blocks_render_as_tool_events_without_dispatch() {
         other => panic!("expected only the client tool's result, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3995,7 +4000,7 @@ async fn context_cleared_notice_shows_only_when_it_changes() {
         seen_messages: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         seen_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -4009,7 +4014,6 @@ async fn context_cleared_notice_shows_only_when_it_changes() {
     for _ in 0..3 {
         ui_tx
             .send((None, UiEvent::UserMessage { text: "go".into() }))
-            .await
             .unwrap();
         while let Some(ev) = agent_rx.recv().await {
             match ev {
@@ -4021,7 +4025,7 @@ async fn context_cleared_notice_shows_only_when_it_changes() {
     }
     assert_eq!(notices, ["cleared 1", "caps unknown", "cleared 2"]);
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -4087,7 +4091,7 @@ async fn pause_turn_continuations_carry_the_turns_container() {
         ]),
         seen_containers: seen_containers.clone(),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -4100,7 +4104,6 @@ async fn pause_turn_continuations_carry_the_turns_container() {
     for _ in 0..3 {
         ui_tx
             .send((None, UiEvent::UserMessage { text: "go".into() }))
-            .await
             .unwrap();
         while let Some(ev) = agent_rx.recv().await {
             if matches!(ev, AgentEvent::TurnComplete) {
@@ -4115,7 +4118,7 @@ async fn pause_turn_continuations_carry_the_turns_container() {
         [None, container_1.clone(), container_1, None, None, None]
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -4138,7 +4141,7 @@ async fn code_execution_blocks_render_as_one_notice_without_cards() {
         }]),
         seen_containers: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -4150,7 +4153,6 @@ async fn code_execution_blocks_render_as_one_notice_without_cards() {
     ));
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     let mut events = Vec::new();
     while let Some(ev) = agent_rx.recv().await {
@@ -4172,7 +4174,7 @@ async fn code_execution_blocks_render_as_one_notice_without_cards() {
         ]
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -4196,7 +4198,7 @@ async fn consecutive_text_blocks_emit_one_assistant_text_per_run() {
         }]),
         seen_containers: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -4208,7 +4210,6 @@ async fn consecutive_text_blocks_emit_one_assistant_text_per_run() {
     ));
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     let mut events = Vec::new();
     while let Some(ev) = agent_rx.recv().await {
@@ -4230,7 +4231,7 @@ async fn consecutive_text_blocks_emit_one_assistant_text_per_run() {
         ]
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -4245,7 +4246,7 @@ fn session_who(session_id: &str) -> ClientIdentity {
 #[tokio::test]
 async fn duplicate_edges_to_one_session_report_replace_and_reject() {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let (reg_tx, reg_rx) = mpsc::unbounded_channel();
     let task = tokio::spawn(run_agent(
@@ -4287,7 +4288,7 @@ async fn duplicate_edges_to_one_session_report_replace_and_reject() {
         }
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -4316,7 +4317,7 @@ async fn bare_connect_peer(
 ) -> (Vec<String>, Vec<crate::core::SessionChoice>) {
     let (session, dir) = mk_session();
     let session_lister = lister(&session.id);
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -4329,7 +4330,7 @@ async fn bare_connect_peer(
             ..mk_io(ui_rx, agent_tx, peers, None)
         },
     ));
-    send_command(&ui_tx, "/connect-peer").await;
+    send_command(&ui_tx, "/connect-peer");
     let mut notices = Vec::new();
     let sessions = loop {
         match agent_rx.recv().await {
@@ -4339,7 +4340,7 @@ async fn bare_connect_peer(
             None => panic!("loop ended without a picker reply"),
         }
     };
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
     (notices, sessions)
@@ -4397,13 +4398,12 @@ async fn bare_connect_peer_with_nothing_to_list_sends_a_notice_and_an_empty_pick
 #[tokio::test]
 async fn a_picker_request_queued_mid_turn_is_answered_after_the_turn() {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
-    send_command(&ui_tx, "/connect-peer").await;
+    send_command(&ui_tx, "/connect-peer");
     let task = tokio::spawn(run_agent(
         mk_cfg(),
         FakeProvider,
@@ -4432,7 +4432,7 @@ async fn a_picker_request_queued_mid_turn_is_answered_after_the_turn() {
     }
     assert_eq!(pickers, 1);
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -4468,7 +4468,7 @@ impl Provider for FirstRequestProvider {
 async fn an_edge_queued_with_the_task_is_usable_from_the_first_request() {
     for _ in 0..16 {
         let (session, dir) = mk_session();
-        let (ui_tx, ui_rx) = mpsc::channel(16);
+        let (ui_tx, ui_rx) = mpsc::unbounded_channel();
         let (agent_tx, mut agent_rx) = mpsc::channel(64);
         let (reg_tx, reg_rx) = mpsc::unbounded_channel();
         let (parent_ctrl, _ev_tx, _ui_rx) = fake_peer();
@@ -4486,7 +4486,6 @@ async fn an_edge_queued_with_the_task_is_usable_from_the_first_request() {
                     text: "task".into(),
                 },
             ))
-            .await
             .unwrap();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
         let task = tokio::spawn(run_agent(
@@ -4503,7 +4502,7 @@ async fn an_edge_queued_with_the_task_is_usable_from_the_first_request() {
         assert!(tools.iter().any(|t| t == "MessagePeer"), "tools: {tools:?}");
         assert!(system.contains("parent (your parent)"), "system: {system}");
 
-        ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+        ui_tx.send((None, UiEvent::Quit)).unwrap();
         task.await.unwrap().unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -4551,7 +4550,7 @@ async fn message_to_a_peer_gone_mid_turn_fails_and_the_peer_is_reaped() {
         ]),
         seen: seen.clone(),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -4563,7 +4562,6 @@ async fn message_to_a_peer_gone_mid_turn_fails_and_the_peer_is_reaped() {
     ));
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     let mut reaped = false;
     loop {
@@ -4604,7 +4602,7 @@ async fn message_to_a_peer_gone_mid_turn_fails_and_the_peer_is_reaped() {
         requests[1].0
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -4685,7 +4683,7 @@ async fn run_counted_turn(
         count,
         counted: counted.clone(),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -4697,7 +4695,6 @@ async fn run_counted_turn(
     ));
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     let mut events = Vec::new();
     loop {
@@ -4707,7 +4704,7 @@ async fn run_counted_turn(
             None => panic!("loop ended early"),
         }
     }
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
     let counted = counted.lock().unwrap().clone();
@@ -4759,4 +4756,47 @@ async fn a_failed_resume_count_is_skipped_and_the_turn_still_runs() {
             .iter()
             .any(|e| matches!(e, AgentEvent::AssistantText { text } if text == "ok"))
     );
+}
+
+// The loop reads its queue only between turns. More queued input than a bounded channel
+// holds used to park the broker on the send, so nobody could attach until the turn ended.
+#[tokio::test]
+async fn a_backlog_behind_a_running_turn_never_stalls_the_broker() {
+    let (session, dir) = mk_session();
+    let (provider, mut gate) = parked(FakeProvider);
+    let host = SessionHost::spawn(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        Vec::new(),
+        crate::core::PeerWiring::default(),
+    );
+    let ctrl = host.attach(ClientIdentity::human("h")).await.unwrap();
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    gate.parked().await;
+
+    let late = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for i in 0..200 {
+            ctrl.ui_tx
+                .send(UiEvent::UserMessage {
+                    text: i.to_string(),
+                })
+                .await
+                .unwrap();
+        }
+        host.attach(ClientIdentity::human("late")).await
+    })
+    .await
+    .expect("the broker stalled behind the running turn");
+    assert!(late.is_some());
+
+    // The first turn, then one turn for the coalesced backlog.
+    gate.release(2);
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
 }
