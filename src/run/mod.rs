@@ -116,13 +116,10 @@ pub async fn host(cli: Cli) -> Result<()> {
         max_tokens: MAX_TOKENS,
         max_iterations: config.max_iterations,
         thinking_display,
-        models: Vec::new(),
     };
     let provider = llm::AnthropicProvider::new(config.anthropic_api_key);
 
     ui_cfg.models = resolve_models(&provider, MODELS).await;
-    let mut cfg = cfg;
-    cfg.models = ui_cfg.models.clone();
 
     // Failures are skipped; a TUI user also sees them as Notices, since the log is out of view.
     let mut startup_errors = Vec::new();
@@ -161,7 +158,7 @@ pub async fn host(cli: Cli) -> Result<()> {
 
     let role = subagent_role(parent.is_some());
     let mut backend =
-        coding::CodingBackend::new(session.cwd.clone(), mcp, skills, config.web_search);
+        coding::CodingBackend::new(session.cwd.clone(), mcp.clone(), skills, config.web_search);
     let state = core::SessionMeta {
         model: config.model.clone(),
         mode: session_mode,
@@ -191,8 +188,8 @@ pub async fn host(cli: Cli) -> Result<()> {
         1,
         core::ControllerEvent::Capabilities {
             commands: core::agent::command_catalog(),
-            models: cfg.models.clone(),
-            mcp: backend.mcp_catalog(),
+            models: ui_cfg.models.clone(),
+            mcp: core::McpControl::catalog(&mcp),
             peers: Vec::new(),
         },
     );
@@ -255,6 +252,8 @@ pub async fn host(cli: Cli) -> Result<()> {
             seed,
             state,
             store: coding::open_store()?,
+            mcp: std::sync::Arc::new(mcp),
+            models: ui_cfg.models.clone(),
         },
         core::PeerWiring {
             factory,

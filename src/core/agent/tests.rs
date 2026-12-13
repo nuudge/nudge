@@ -5,7 +5,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::supervision::peer_notice;
 use super::{AgentConfig, AgentIo, Backend, LoopInput, run_agent};
-use crate::core::control::{ControlInit, SessionMeta};
+use crate::core::control::{ControlInit, McpControl, SessionMeta};
 use crate::core::events::{AgentEvent, ControllerEvent, SenderRole, UiEvent};
 use crate::core::host::Controller;
 use crate::core::identity::{Author, ClientIdentity, ClientKind};
@@ -207,15 +207,56 @@ impl Backend for FakeBackend {
     ) -> Result<String> {
         Ok(String::new())
     }
-    async fn handle_mcp(
-        &mut self,
-        _cmd: &super::McpCommand,
-        _notify: &mpsc::Sender<AgentEvent>,
-    ) -> String {
-        String::new()
+}
+
+// One server, `srv`. Each load waits for a permit, so a test can hold one open.
+#[derive(Clone)]
+struct FakeMcp {
+    loaded: std::sync::Arc<std::sync::Mutex<bool>>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+}
+impl FakeMcp {
+    fn with_permits(permits: usize) -> Self {
+        Self {
+            loaded: Default::default(),
+            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(permits)),
+        }
     }
-    fn mcp_catalog(&self) -> Vec<crate::core::McpServerInfo> {
-        Vec::new()
+}
+impl McpControl for FakeMcp {
+    fn catalog(&self) -> Vec<crate::core::McpServerInfo> {
+        vec![crate::core::McpServerInfo {
+            name: "srv".into(),
+            description: Some("fake".into()),
+            loaded: *self.loaded.lock().unwrap(),
+        }]
+    }
+    fn status(&self) -> String {
+        let state = if *self.loaded.lock().unwrap() {
+            "loaded (1 tools)"
+        } else {
+            "available"
+        };
+        format!("[mcp] servers:\n  srv — {state}")
+    }
+    fn unload(&self, name: &str) -> String {
+        if std::mem::take(&mut *self.loaded.lock().unwrap()) {
+            format!("[mcp] unloaded '{name}'")
+        } else {
+            format!("[mcp] unload '{name}' failed: server '{name}' is not loaded")
+        }
+    }
+    fn load(
+        &self,
+        name: String,
+        _notify: mpsc::Sender<AgentEvent>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>> {
+        let fake = self.clone();
+        Box::pin(async move {
+            fake.permits.acquire().await.unwrap().forget();
+            *fake.loaded.lock().unwrap() = true;
+            format!("[mcp] loaded '{name}' (1 tools) — available next turn")
+        })
     }
 }
 
@@ -224,7 +265,6 @@ fn mk_cfg() -> AgentConfig {
         max_tokens: 64,
         max_iterations: 4,
         thinking_display: "omitted".into(),
-        models: Vec::new(),
     }
 }
 
@@ -249,6 +289,8 @@ fn mk_control(dir: &std::path::Path, mode: SessionMode) -> ControlInit {
         seed: Vec::new(),
         state: mk_state(mode),
         store: SessionStore::open(&dir.join("nudge.db")).unwrap(),
+        mcp: std::sync::Arc::new(FakeMcp::with_permits(tokio::sync::Semaphore::MAX_PERMITS)),
+        models: Vec::new(),
     }
 }
 
@@ -2360,11 +2402,11 @@ async fn peer_change_reemits_capabilities_roster() {
     reg_tx
         .send(PeerRegistration::new(peer_ctrl, agent_who("child-1")))
         .unwrap();
-    // Registration emits a connect Notice before the Capabilities roster.
+    // Registration emits a connect Notice before the roster.
     let mut saw_roster = false;
     for _ in 0..4 {
         match agent_rx.recv().await {
-            Some(AgentEvent::Capabilities { peers, .. }) => {
+            Some(AgentEvent::PeerRoster { peers }) => {
                 assert_eq!(peers.len(), 1);
                 assert_eq!(peers[0].name, "child-1");
                 assert!(!peers[0].supervised);
@@ -2375,13 +2417,13 @@ async fn peer_change_reemits_capabilities_roster() {
             None => break,
         }
     }
-    assert!(saw_roster, "expected Capabilities after registration");
+    assert!(saw_roster, "expected a roster after registration");
 
     drop(peer_ev);
     let mut saw_empty_roster = false;
     for _ in 0..4 {
         match agent_rx.recv().await {
-            Some(AgentEvent::Capabilities { peers, .. }) => {
+            Some(AgentEvent::PeerRoster { peers }) => {
                 assert!(peers.is_empty(), "roster empties after the reap");
                 saw_empty_roster = true;
                 break;
@@ -2390,10 +2432,7 @@ async fn peer_change_reemits_capabilities_roster() {
             None => break,
         }
     }
-    assert!(
-        saw_empty_roster,
-        "expected a Capabilities re-emit after reap"
-    );
+    assert!(saw_empty_roster, "expected a roster re-report after reap");
 
     ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
@@ -4984,6 +5023,126 @@ async fn a_derived_rename_never_blocks_the_broker() {
         .unwrap()
         .unwrap();
     assert_eq!(row.name.as_deref(), Some("fix-the-login-bug"));
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// A whole session whose MCP control and runtime peer registrations the test supplies.
+async fn live_mcp<P: Provider + Send + Sync + 'static>(
+    provider: P,
+    mcp: FakeMcp,
+    register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
+) -> (SessionHost, Controller, PathBuf) {
+    let (session, dir) = mk_session();
+    let host = SessionHost::spawn(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        ControlInit {
+            mcp: std::sync::Arc::new(mcp),
+            ..mk_control(&dir, SessionMode::Normal)
+        },
+        crate::core::PeerWiring {
+            register_rx,
+            ..Default::default()
+        },
+    );
+    let ctrl = host.attach(ClientIdentity::human("h")).await.unwrap();
+    (host, ctrl, dir)
+}
+
+fn mcp_capabilities(loaded: bool) -> impl Fn(&ControllerEvent) -> bool {
+    move |ev| {
+        matches!(ev, ControllerEvent::Capabilities { mcp, .. }
+            if mcp.len() == 1 && mcp[0].name == "srv" && mcp[0].loaded == loaded)
+    }
+}
+
+// Load and unload re-emit Capabilities, as they did from the loop.
+#[tokio::test]
+async fn mcp_commands_answer_while_a_turn_runs() {
+    let (provider, mut gate) = parked(FakeProvider);
+    let mcp = FakeMcp::with_permits(tokio::sync::Semaphore::MAX_PERMITS);
+    let (host, mut ctrl, dir) = live_mcp(provider, mcp, None).await;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    gate.parked().await;
+
+    command(&ctrl, "/mcp").await;
+    next_event(&mut ctrl, notice_with("srv — available")).await;
+    command(&ctrl, "/mcp load srv").await;
+    next_event(&mut ctrl, notice_with("[mcp] loaded 'srv'")).await;
+    next_event(&mut ctrl, mcp_capabilities(true)).await;
+    command(&ctrl, "/mcp unload srv").await;
+    next_event(&mut ctrl, notice_with("[mcp] unloaded 'srv'")).await;
+    next_event(&mut ctrl, mcp_capabilities(false)).await;
+    command(&ctrl, "/mcp reload").await;
+    next_event(&mut ctrl, notice_with("usage: /mcp")).await;
+
+    gate.release(1);
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// A load can wait minutes on OAuth; it runs off the broker, which keeps answering.
+#[tokio::test]
+async fn an_mcp_load_never_blocks_the_broker() {
+    let mcp = FakeMcp::with_permits(0);
+    let permits = mcp.permits.clone();
+    let (host, mut ctrl, dir) = live_mcp(FakeProvider, mcp, None).await;
+
+    command(&ctrl, "/mcp load srv").await;
+    command(&ctrl, "/mcp").await;
+    next_event(&mut ctrl, notice_with("srv — available")).await;
+
+    permits.add_permits(1);
+    next_event(&mut ctrl, notice_with("[mcp] loaded 'srv'")).await;
+    next_event(&mut ctrl, mcp_capabilities(true)).await;
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// The broker joins the loop's roster with the catalog it controls, so neither half
+// goes stale when the other changes.
+#[tokio::test]
+async fn capabilities_join_the_loops_roster_and_the_mcp_catalog() {
+    let (reg_tx, reg_rx) = mpsc::unbounded_channel();
+    let mcp = FakeMcp::with_permits(tokio::sync::Semaphore::MAX_PERMITS);
+    let (host, mut ctrl, dir) = live_mcp(FakeProvider, mcp, Some(reg_rx)).await;
+
+    command(&ctrl, "/mcp load srv").await;
+    next_event(&mut ctrl, mcp_capabilities(true)).await;
+
+    let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
+    reg_tx
+        .send(PeerRegistration::new(peer_ctrl, agent_who("child-1")))
+        .unwrap();
+    match next_event(
+        &mut ctrl,
+        |ev| matches!(ev, ControllerEvent::Capabilities { peers, .. } if !peers.is_empty()),
+    )
+    .await
+    {
+        ControllerEvent::Capabilities { peers, mcp, .. } => {
+            assert_eq!(peers[0].name, "child-1");
+            assert!(mcp[0].loaded, "the roster update keeps the loaded server");
+        }
+        _ => unreachable!(),
+    }
+
+    command(&ctrl, "/mcp unload srv").await;
+    match next_event(&mut ctrl, mcp_capabilities(false)).await {
+        ControllerEvent::Capabilities { peers, .. } => {
+            assert_eq!(peers.len(), 1, "the MCP update keeps the roster")
+        }
+        _ => unreachable!(),
+    }
 
     host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();

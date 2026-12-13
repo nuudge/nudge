@@ -143,6 +143,9 @@ impl SessionHost {
         let (plane, outcomes) = ControlPlane::new(
             state_tx,
             control.store,
+            control.mcp,
+            control.models,
+            peers.initial_peers.infos(),
             session.id.clone(),
             session.cwd.clone(),
             peers.factory.is_some(),
@@ -444,7 +447,9 @@ fn translate(ev: AgentEvent, pending: &mut HashMap<String, PendingPrompt>) -> Co
             ControllerEvent::Error { message }
         }
         AgentEvent::SessionPicker { sessions } => ControllerEvent::SessionPicker { sessions },
-        AgentEvent::GitBranch { .. } => unreachable!("the broker applies it to session state"),
+        AgentEvent::GitBranch { .. } | AgentEvent::PeerRoster { .. } => {
+            unreachable!("the broker applies it to session state")
+        }
     }
 }
 
@@ -537,7 +542,7 @@ async fn broker(
     mut ctl_rx: mpsc::UnboundedReceiver<HostCommand>,
     seed: Vec<ControllerEvent>,
     multi_driver: Arc<AtomicBool>,
-    control: ControlPlane,
+    mut control: ControlPlane,
     mut outcomes: mpsc::UnboundedReceiver<Outcome>,
 ) {
     let mut attached: HashMap<ControllerId, ControllerChannels> = HashMap::new();
@@ -626,6 +631,10 @@ async fn broker(
                         if let Some(ev) = control.set_branch(branch) {
                             record(translate(ev, &mut pending), &mut buffer, &mut attached);
                         }
+                    }
+                    Some(AgentEvent::PeerRoster { peers }) => {
+                        let ev = control.set_peers(peers);
+                        record(translate(ev, &mut pending), &mut buffer, &mut attached);
                     }
                     Some(ev) => match translate(ev, &mut pending) {
                         // An empty list is reported by the loop's Notice instead.
@@ -778,12 +787,36 @@ pub(crate) struct BareBroker {
     pub multi_driver: Arc<AtomicBool>,
 }
 
-// A session that can't spawn and whose model calls fail, so a derived rename falls back.
+// A session that can't spawn, has no MCP servers and whose model calls fail, so a
+// derived rename falls back.
 #[cfg(test)]
 pub(crate) fn spawn_bare_broker(seed: Vec<ControllerEvent>) -> BareBroker {
-    use super::control::SessionMeta;
+    use super::control::{McpControl, SessionMeta};
+    use super::events::McpServerInfo;
     use super::session::SessionMode;
     use super::store::SessionStore;
+
+    struct NoMcp;
+    impl McpControl for NoMcp {
+        fn catalog(&self) -> Vec<McpServerInfo> {
+            Vec::new()
+        }
+        fn status(&self) -> String {
+            "[mcp] servers:\n  (no MCP servers)".into()
+        }
+        fn unload(&self, name: &str) -> String {
+            format!("[mcp] unload '{name}' failed: server '{name}' is not loaded")
+        }
+        fn load(
+            &self,
+            name: String,
+            _notify: mpsc::Sender<AgentEvent>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = String> + Send>> {
+            Box::pin(
+                async move { format!("[mcp] load '{name}' failed: no MCP server named '{name}'") },
+            )
+        }
+    }
 
     let (loop_ui_tx, loop_ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, loop_agent_rx) = mpsc::channel(CHANNEL_CAPACITY);
@@ -800,6 +833,9 @@ pub(crate) fn spawn_bare_broker(seed: Vec<ControllerEvent>) -> BareBroker {
     let (control, outcomes) = ControlPlane::new(
         state,
         store,
+        Arc::new(NoMcp),
+        Vec::new(),
+        Vec::new(),
         "bare".into(),
         "/bare".into(),
         false,
@@ -1322,12 +1358,12 @@ mod tests {
         }
 
         h_ui.send(UiEvent::Command {
-            line: "/mcp".into(),
+            line: "/peers".into(),
         })
         .await
         .unwrap();
         match loop_ui_rx.recv().await {
-            Some((_, UiEvent::Command { line })) => assert_eq!(line, "/mcp"),
+            Some((_, UiEvent::Command { line })) => assert_eq!(line, "/peers"),
             other => panic!("loop expected human Command, got {other:?}"),
         }
 

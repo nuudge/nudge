@@ -10,7 +10,7 @@ pub mod session;
 pub mod store;
 
 pub use agent::{AgentConfig, Backend};
-pub use control::{ControlInit, SessionMeta};
+pub use control::{ControlInit, McpControl, SessionMeta};
 pub use events::{
     AgentEvent, ControllerEvent, McpServerInfo, ModelInfo, SenderRole, SessionChoice, UiEvent,
 };

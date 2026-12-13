@@ -22,7 +22,7 @@ mod supervision;
 mod tests;
 mod types;
 
-pub use command::{McpCommand, command_catalog};
+pub use command::command_catalog;
 pub(crate) use command::{pre_approves_permissions, requests_session_picker};
 pub use types::{AgentConfig, AgentIo, Backend, LoopInput};
 
@@ -132,7 +132,7 @@ async fn run_loop<P: Provider, B: Backend>(
                     },
                     reg = recv_registration(&mut peer_register_rx) => {
                         match reg {
-                            Some(reg) => take_registration(reg, &mut peers, &agent_tx, &cfg, &backend).await,
+                            Some(reg) => take_registration(reg, &mut peers, &agent_tx).await,
                             None => peer_register_rx = None,
                         }
                         continue;
@@ -160,9 +160,7 @@ async fn run_loop<P: Provider, B: Backend>(
                             .await?;
                         }
                         if peers.roster() != roster_before {
-                            let _ = agent_tx
-                                .send(capabilities_event(&cfg, &backend, &peers))
-                                .await;
+                            let _ = agent_tx.send(roster_event(&peers)).await;
                         }
                         continue;
                     }
@@ -173,8 +171,6 @@ async fn run_loop<P: Provider, B: Backend>(
                 (_, UiEvent::Command { line }) => {
                     dispatch_command(
                         &line,
-                        &cfg,
-                        &mut backend,
                         &session.id,
                         &peers,
                         &agent_tx,
@@ -238,7 +234,7 @@ async fn run_loop<P: Provider, B: Backend>(
             // A child's return edge is queued alongside its task, and select! may take
             // the task first; an edge must be usable from the next request, not next turn.
             while let Some(reg) = peer_register_rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
-                take_registration(reg, &mut peers, &agent_tx, &cfg, &backend).await;
+                take_registration(reg, &mut peers, &agent_tx).await;
             }
             let gone = peers.reap_closed();
             for name in &gone {
@@ -250,9 +246,7 @@ async fn run_loop<P: Provider, B: Backend>(
                     .await;
             }
             if !gone.is_empty() {
-                let _ = agent_tx
-                    .send(capabilities_event(&cfg, &backend, &peers))
-                    .await;
+                let _ = agent_tx.send(roster_event(&peers)).await;
             }
             let req = turn_request(
                 &cfg,
@@ -453,9 +447,7 @@ async fn run_loop<P: Provider, B: Backend>(
             )
             .await;
             if peers.roster() != roster_before {
-                let _ = agent_tx
-                    .send(capabilities_event(&cfg, &backend, &peers))
-                    .await;
+                let _ = agent_tx.send(roster_event(&peers)).await;
             }
             messages.push(assistant_msg);
 
@@ -481,8 +473,6 @@ async fn run_loop<P: Provider, B: Backend>(
                         (_, UiEvent::Command { line }) => {
                             dispatch_command(
                                 &line,
-                                &cfg,
-                                &mut backend,
                                 &session.id,
                                 &peers,
                                 &agent_tx,
@@ -588,12 +578,10 @@ impl Snapshot {
 }
 
 // Resolves the "connecting…" line on both sides.
-async fn take_registration<B: Backend>(
+async fn take_registration(
     reg: PeerRegistration,
     peers: &mut PeerSet,
     agent_tx: &tokio::sync::mpsc::Sender<AgentEvent>,
-    cfg: &AgentConfig,
-    backend: &B,
 ) {
     let name = reg.who.name.clone();
     let session = reg.who.session_id.clone();
@@ -624,14 +612,12 @@ async fn take_registration<B: Backend>(
         ),
     };
     let _ = agent_tx.send(AgentEvent::Notice { log: true, text }).await;
-    let _ = agent_tx.send(capabilities_event(cfg, backend, peers)).await;
+    let _ = agent_tx.send(roster_event(peers)).await;
 }
 
-fn capabilities_event<B: Backend>(cfg: &AgentConfig, backend: &B, peers: &PeerSet) -> AgentEvent {
-    AgentEvent::Capabilities {
-        commands: command_catalog(),
-        models: cfg.models.clone(),
-        mcp: backend.mcp_catalog(),
+// The broker builds `Capabilities` from this and the MCP catalog it controls.
+fn roster_event(peers: &PeerSet) -> AgentEvent {
+    AgentEvent::PeerRoster {
         peers: peers.infos(),
     }
 }
@@ -671,11 +657,8 @@ fn turn_request<'a, B: Backend>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_command<B: Backend>(
+async fn dispatch_command(
     line: &str,
-    cfg: &AgentConfig,
-    backend: &mut B,
     session_id: &str,
     peers: &PeerSet,
     agent_tx: &tokio::sync::mpsc::Sender<AgentEvent>,
@@ -689,14 +672,8 @@ async fn dispatch_command<B: Backend>(
         | Command::Yolo
         | Command::SetModel(_)
         | Command::ModelUsage
-        | Command::Rename(_) => {}
-        Command::Mcp(mcp) => {
-            let text = backend.handle_mcp(&mcp, agent_tx).await;
-            let _ = agent_tx.send(AgentEvent::Notice { log: true, text }).await;
-            if matches!(mcp, McpCommand::Load(_) | McpCommand::Unload(_)) {
-                let _ = agent_tx.send(capabilities_event(cfg, backend, peers)).await;
-            }
-        }
+        | Command::Rename(_)
+        | Command::Mcp(_) => {}
         Command::Peers => {
             let infos = peers.infos();
             let text = if infos.is_empty() {

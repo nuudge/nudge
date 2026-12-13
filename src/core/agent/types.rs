@@ -4,13 +4,11 @@ use std::future::Future;
 use tokio::sync::mpsc;
 
 use crate::core::control::SessionMeta;
-use crate::core::events::{AgentEvent, McpServerInfo, ModelInfo, UiEvent};
+use crate::core::events::{AgentEvent, UiEvent};
 use crate::core::host::BrokerHandle;
 use crate::core::identity::Author;
 use crate::core::peer::{PeerDialer, PeerFactory, PeerRegistration, PeerSet, SessionLister};
 use crate::llm::SystemBlock;
-
-use super::command::McpCommand;
 
 pub struct AgentConfig {
     pub max_tokens: u32,
@@ -18,7 +16,6 @@ pub struct AgentConfig {
     // "summarized" shows thinking text; "omitted" sends only the signature (faster TTFT,
     // same cost).
     pub thinking_display: String,
-    pub models: Vec<ModelInfo>,
 }
 
 // Keeps the loop unaware of tools, MCP, AGENTS.md and cwd concerns, so this module
@@ -26,6 +23,7 @@ pub struct AgentConfig {
 pub trait Backend {
     // Rebuilt each turn so volatile context (env, git, dir listing) stays fresh.
     fn system_blocks(&self) -> Vec<SystemBlock>;
+    // Read per request, so an MCP load or unload mid-turn changes the next request's tools.
     // The usize is the stable/dynamic cache-boundary index (None = no caching).
     fn tool_schemas(&self) -> (Vec<Value>, Option<usize>);
     fn web_search(&self) -> bool {
@@ -40,12 +38,6 @@ pub trait Backend {
         input: &Value,
         notify: &mpsc::Sender<AgentEvent>,
     ) -> impl Future<Output = Result<String>> + Send;
-    fn handle_mcp(
-        &mut self,
-        cmd: &McpCommand,
-        notify: &mpsc::Sender<AgentEvent>,
-    ) -> impl Future<Output = String> + Send;
-    fn mcp_catalog(&self) -> Vec<McpServerInfo>;
     // Re-read each turn boundary so a mid-session `git checkout` reaches the header.
     fn git_branch(&self) -> Option<String> {
         None

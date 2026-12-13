@@ -82,13 +82,16 @@ graph LR
   `PermissionResponse`, `Quit`. One command surface for every client — the grammar
   lives in one place, not re-implemented per front-end. The broker answers the
   commands that only touch session state (`/auto`, `/yolo`, `/model`,
-  `/session-rename`, in `core/control/`) without waiting for the loop, so they work
-  mid-turn; the rest are forwarded to the loop.
+  `/session-rename`, `/mcp`, in `core/control/`) without waiting for the loop, so
+  they work mid-turn; the rest are forwarded to the loop. Slow work (a derived
+  name, an MCP connect) runs in spawned tasks whose results re-enter the broker.
 - **`AgentEvent`** - loop → broker: assistant text/thinking, tool start/result,
-  usage, `PermissionRequest` (carries a `oneshot` reply slot), `Capabilities` (the
-  daemon's command/model/MCP catalog), `Notice`, `Error`, and `GitBranch` (read at
-  each turn end for the broker's session state). The broker emits `SessionInfo`
-  whenever that state changes. Deliberately **not** serializable.
+  usage, `PermissionRequest` (carries a `oneshot` reply slot), `Notice`, `Error`,
+  `GitBranch` (read at each turn end) and `PeerRoster` (after each peer change).
+  The broker folds the last two into its session state: it emits `SessionInfo`
+  when that state changes, and `Capabilities` (the command/model/MCP catalog plus
+  the roster) after a roster change or an MCP load or unload. Deliberately **not**
+  serializable.
 - **`ControllerEvent`** - broker → front-end: a `Clone + Serialize` mirror of
   `AgentEvent` with the `oneshot` terminated and `UserMessage` echoes +
   `PermissionResolved` markers injected, so any controller (live or
@@ -235,7 +238,9 @@ tools. It owns:
   `TodoWrite`) auto-allow; the rest gate on a per-call permission prompt.
 - **`mcp/`** - one lazy catalog of built-in servers and those from layered
   `.mcp.json` files (`~/.nudge/`, then `/` down to the cwd); nothing connects
-  until `load_tool` or `/mcp load`.
+  until `load_tool` or `/mcp load`. The loop's backend and the broker (through
+  the core `McpControl` trait) share one registry, which never holds its lock
+  across a connect or a tool call, so an unload lets an in-flight call finish.
 - **`prompt` / `context`** - assembles the system prompt with fresh env, git,
   and directory context each turn.
 - **`file_state`** - tracks read files to enforce the read-before-edit

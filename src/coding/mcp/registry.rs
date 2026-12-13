@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Result, anyhow};
@@ -12,7 +14,7 @@ use tokio::sync::mpsc;
 use super::catalog;
 use super::config::ServerSpec;
 use super::connect::{connect_one, flatten_content, sanitize, tool_to_schema};
-use crate::core::AgentEvent;
+use crate::core::{AgentEvent, McpControl, McpServerInfo};
 
 /// The API restricts tool names to `^[a-zA-Z0-9_-]{1,64}$`, so no `.` or `/`.
 const SEP: &str = "__";
@@ -226,6 +228,44 @@ impl McpRegistry {
         } else {
             Ok(text)
         }
+    }
+}
+
+impl McpControl for McpRegistry {
+    fn catalog(&self) -> Vec<McpServerInfo> {
+        self.catalog()
+            .into_iter()
+            .map(|(name, description, loaded)| McpServerInfo {
+                name,
+                description,
+                loaded,
+            })
+            .collect()
+    }
+
+    fn status(&self) -> String {
+        format!("[mcp] servers:\n{}", self.status_lines().join("\n"))
+    }
+
+    fn unload(&self, name: &str) -> String {
+        match McpRegistry::unload(self, name) {
+            Ok(()) => format!("[mcp] unloaded '{name}'"),
+            Err(e) => format!("[mcp] unload '{name}' failed: {e:#}"),
+        }
+    }
+
+    fn load(
+        &self,
+        name: String,
+        notify: mpsc::Sender<AgentEvent>,
+    ) -> Pin<Box<dyn Future<Output = String> + Send>> {
+        let registry = self.clone();
+        Box::pin(async move {
+            match registry.load(&name, &notify).await {
+                Ok(n) => format!("[mcp] loaded '{name}' ({n} tools) — available next turn"),
+                Err(e) => format!("[mcp] load '{name}' failed: {e:#}"),
+            }
+        })
     }
 }
 

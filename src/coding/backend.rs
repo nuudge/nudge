@@ -11,9 +11,8 @@ use crate::coding::mcp::{LOAD_TOOL_NAME, McpRegistry};
 use crate::coding::prompt::system_prompt_body;
 use crate::coding::skills::{SkillRegistry, USE_SKILL_NAME};
 use crate::coding::tools;
-use crate::core::agent::McpCommand;
 use crate::core::session::Session;
-use crate::core::{AgentConfig, AgentEvent, Backend, McpServerInfo};
+use crate::core::{AgentConfig, AgentEvent, Backend};
 use crate::llm::{ContentBlock, Message, Provider, Request, SystemBlock};
 
 pub struct CodingBackend {
@@ -126,35 +125,6 @@ impl Backend for CodingBackend {
         } else {
             tools::dispatch(name, input, &self.file_state).await
         }
-    }
-
-    async fn handle_mcp(&mut self, cmd: &McpCommand, notify: &mpsc::Sender<AgentEvent>) -> String {
-        match cmd {
-            McpCommand::Load(name) => match self.mcp.load(name, notify).await {
-                Ok(n) => format!("[mcp] loaded '{name}' ({n} tools) — available next turn"),
-                Err(e) => format!("[mcp] load '{name}' failed: {e:#}"),
-            },
-            McpCommand::Unload(name) => match self.mcp.unload(name) {
-                Ok(()) => format!("[mcp] unloaded '{name}'"),
-                Err(e) => format!("[mcp] unload '{name}' failed: {e:#}"),
-            },
-            McpCommand::List => {
-                format!("[mcp] servers:\n{}", self.mcp.status_lines().join("\n"))
-            }
-            McpCommand::Usage => "usage: /mcp [load|unload <name>]".into(),
-        }
-    }
-
-    fn mcp_catalog(&self) -> Vec<McpServerInfo> {
-        self.mcp
-            .catalog()
-            .into_iter()
-            .map(|(name, description, loaded)| McpServerInfo {
-                name,
-                description,
-                loaded,
-            })
-            .collect()
     }
 }
 
@@ -314,6 +284,94 @@ pub async fn print_preamble<P: Provider>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coding::mcp::fake;
+    use crate::core::McpControl;
+    use std::time::Duration;
+
+    // A backend and the control plane's handle on one registry, as the composition root
+    // wires them, with the fake `srv` server available.
+    fn shared(dir: &std::path::Path) -> (CodingBackend, McpRegistry) {
+        let reg = McpRegistry::new(vec![fake::server(&dir.join("gate"), &dir.join("log"))]);
+        let backend = CodingBackend::new(
+            dir.to_path_buf(),
+            reg.clone(),
+            SkillRegistry::discover(dir, None),
+            false,
+        );
+        (backend, reg)
+    }
+
+    fn temp_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("nudge-backend-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn tool_names(backend: &CodingBackend) -> Vec<String> {
+        backend
+            .tool_schemas()
+            .0
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(String::from))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn racing_load_tool_and_mcp_load_connect_once() {
+        let dir = temp_dir();
+        let (mut backend, reg) = shared(&dir);
+        let (notify, _rx) = mpsc::channel(8);
+        let input = serde_json::json!({"server": "srv"});
+        let (tool, command) = tokio::join!(
+            backend.execute(LOAD_TOOL_NAME, &input, &notify),
+            McpControl::load(&reg, "srv".into(), notify.clone()),
+        );
+        let refused = |text: &str| text.contains("already loading");
+        match &tool {
+            Ok(_) => assert!(refused(&command), "{command}"),
+            Err(e) => {
+                assert!(refused(&e.to_string()), "{e}");
+                assert!(command.contains("loaded 'srv'"), "{command}");
+            }
+        }
+        assert_eq!(fake::count(&dir.join("log"), "started"), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // The loop's tool call holds no lock, so /mcp answers and an unload lets the call
+    // finish on its server; the next request's tool list no longer has the server.
+    #[tokio::test]
+    async fn an_in_flight_mcp_call_holds_up_no_mcp_command() {
+        let dir = temp_dir();
+        let (mut backend, reg) = shared(&dir);
+        let (notify, _rx) = mpsc::channel(8);
+        let loaded = McpControl::load(&reg, "srv".into(), notify.clone()).await;
+        assert!(loaded.contains("loaded 'srv'"), "{loaded}");
+        assert!(tool_names(&backend).contains(&"srv__wait".to_string()));
+
+        let call = tokio::spawn(async move {
+            let out = backend
+                .execute("srv__wait", &serde_json::json!({}), &notify)
+                .await;
+            (out, backend)
+        });
+        fake::until_called(&dir.join("log")).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(McpControl::status(&reg).contains("srv — loaded"));
+            assert_eq!(McpControl::unload(&reg, "srv"), "[mcp] unloaded 'srv'");
+        })
+        .await
+        .expect("/mcp waited on the in-flight call");
+
+        std::fs::write(dir.join("gate"), "").unwrap();
+        let (out, backend) = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("the in-flight call never finished")
+            .unwrap();
+        assert_eq!(out.unwrap(), "done");
+        assert!(!tool_names(&backend).contains(&"srv__wait".to_string()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[tokio::test]
     async fn into_subagent_puts_the_role_block_before_agents_md() {

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch};
 
-use crate::core::agent::command::{self, Command};
-use crate::core::events::{AgentEvent, ControllerEvent};
+use crate::core::agent::command::{self, Command, McpCommand};
+use crate::core::events::{AgentEvent, ControllerEvent, McpServerInfo, ModelInfo, PeerInfo};
 use crate::core::session::{SessionMode, tilde_path};
 use crate::core::store::SessionStore;
 use crate::llm::{ContentBlock, Message, Provider, Request, Response};
@@ -31,6 +31,24 @@ pub struct ControlInit {
     pub state: SessionMeta,
     // The control plane's own connection; the executor's `Session` keeps another.
     pub store: SessionStore,
+    pub mcp: Arc<dyn McpControl>,
+    pub models: Vec<ModelInfo>,
+}
+
+// The control plane's handle on the MCP registry, which the loop shares for tool calls.
+// Supplied by the composition root because `core` doesn't name the registry. Each
+// method returns the text the user sees.
+pub trait McpControl: Send + Sync {
+    fn catalog(&self) -> Vec<McpServerInfo>;
+    fn status(&self) -> String;
+    fn unload(&self, name: &str) -> String;
+    // Connecting can spawn a process or wait on an OAuth browser flow, so it runs off
+    // the broker; `notify` carries an authorize URL out meanwhile.
+    fn load(
+        &self,
+        name: String,
+        notify: mpsc::Sender<AgentEvent>,
+    ) -> Pin<Box<dyn Future<Output = String> + Send>>;
 }
 
 // One prompt to the model with the given id, run off the broker.
@@ -71,11 +89,18 @@ pub(crate) enum Outcome {
         name: String,
         branch: Option<String>,
     },
+    // Raised by the work while it runs, e.g. an OAuth authorize URL.
+    Event(AgentEvent),
+    McpLoaded(String),
 }
 
 pub(crate) struct ControlPlane {
     state: watch::Sender<SessionMeta>,
     store: SessionStore,
+    mcp: Arc<dyn McpControl>,
+    models: Vec<ModelInfo>,
+    // The loop's roster as of its last report; peers live in the loop until they move here.
+    peers: Vec<PeerInfo>,
     session_id: String,
     cwd: PathBuf,
     // Auto and yolo mode delegate through Spawn, so a session that can't spawn can't use either.
@@ -85,9 +110,13 @@ pub(crate) struct ControlPlane {
 }
 
 impl ControlPlane {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         state: watch::Sender<SessionMeta>,
         store: SessionStore,
+        mcp: Arc<dyn McpControl>,
+        models: Vec<ModelInfo>,
+        peers: Vec<PeerInfo>,
         session_id: String,
         cwd: PathBuf,
         can_spawn: bool,
@@ -97,6 +126,9 @@ impl ControlPlane {
         let plane = Self {
             state,
             store,
+            mcp,
+            models,
+            peers,
             session_id,
             cwd,
             can_spawn,
@@ -118,6 +150,17 @@ impl ControlPlane {
             Command::SetModel(model) => self.update(|s| s.model = model).into_iter().collect(),
             Command::ModelUsage => vec![notice("usage: /model <id>".into())],
             Command::Rename(requested) => self.rename(requested, history),
+            Command::Mcp(McpCommand::List) => vec![notice(self.mcp.status())],
+            Command::Mcp(McpCommand::Usage) => {
+                vec![notice("usage: /mcp [load|unload <name>]".into())]
+            }
+            Command::Mcp(McpCommand::Unload(name)) => {
+                vec![notice(self.mcp.unload(&name)), self.capabilities()]
+            }
+            Command::Mcp(McpCommand::Load(name)) => {
+                self.load_mcp(name);
+                Vec::new()
+            }
             _ => return None,
         })
     }
@@ -125,11 +168,50 @@ impl ControlPlane {
     pub(crate) fn apply(&self, outcome: Outcome) -> Vec<AgentEvent> {
         match outcome {
             Outcome::Named { name, branch } => self.finish_rename(name, branch),
+            Outcome::Event(ev) => vec![ev],
+            Outcome::McpLoaded(text) => vec![notice(text), self.capabilities()],
         }
     }
 
     pub(crate) fn set_branch(&self, branch: Option<String>) -> Option<AgentEvent> {
         self.update(|s| s.branch = branch)
+    }
+
+    // The loop reports its roster wherever it used to emit Capabilities itself.
+    pub(crate) fn set_peers(&mut self, peers: Vec<PeerInfo>) -> AgentEvent {
+        self.peers = peers;
+        self.capabilities()
+    }
+
+    fn capabilities(&self) -> AgentEvent {
+        AgentEvent::Capabilities {
+            commands: command::command_catalog(),
+            models: self.models.clone(),
+            mcp: self.mcp.catalog(),
+            peers: self.peers.clone(),
+        }
+    }
+
+    fn load_mcp(&self, name: String) {
+        let mcp = self.mcp.clone();
+        let outcomes = self.outcomes.clone();
+        tokio::spawn(async move {
+            let (notify, mut raised) = mpsc::channel(8);
+            let load = mcp.load(name, notify);
+            tokio::pin!(load);
+            let text = loop {
+                tokio::select! {
+                    text = &mut load => break text,
+                    Some(ev) = raised.recv() => {
+                        let _ = outcomes.send(Outcome::Event(ev));
+                    }
+                }
+            };
+            while let Ok(ev) = raised.try_recv() {
+                let _ = outcomes.send(Outcome::Event(ev));
+            }
+            let _ = outcomes.send(Outcome::McpLoaded(text));
+        });
     }
 
     fn toggle(&self, target: SessionMode, name: &str) -> Vec<AgentEvent> {
