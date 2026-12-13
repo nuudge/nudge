@@ -4523,14 +4523,12 @@ impl Provider for FirstRequestProvider {
     }
 }
 
-// A child's return edge and its task are both queued when its loop starts and select!
-// takes either first, so the race is repeated until both orders have surely occurred.
+// A child's return edge and its task are both queued when its session starts, and the
+// broker's select! may take either first; it registers queued edges before forwarding a
+// message. Repeated until both orders have surely occurred.
 #[tokio::test]
 async fn an_edge_queued_with_the_task_is_usable_from_the_first_request() {
     for _ in 0..16 {
-        let (session, dir) = mk_session();
-        let (ui_tx, ui_rx) = mpsc::unbounded_channel();
-        let (agent_tx, mut agent_rx) = mpsc::channel(64);
         let (reg_tx, reg_rx) = mpsc::unbounded_channel();
         let (parent_ctrl, _ev_tx, _ui_rx) = fake_peer();
         reg_tx
@@ -4540,31 +4538,23 @@ async fn an_edge_queued_with_the_task_is_usable_from_the_first_request() {
                 true,
             ))
             .unwrap();
-        ui_tx
-            .send((
-                Some(author(agent_who("parent"))),
-                UiEvent::UserMessage {
-                    text: "task".into(),
-                },
-            ))
-            .unwrap();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let task = tokio::spawn(run_agent(
-            mk_cfg(),
-            FirstRequestProvider { seen: seen.clone() },
-            FakeBackend,
-            session,
-            Vec::new(),
-            mk_io(ui_rx, agent_tx, PeerSet::default(), Some(reg_rx)),
-        ));
-        drain_until(&mut agent_rx, |ev| matches!(ev, AgentEvent::TurnComplete)).await;
+        let provider = FirstRequestProvider { seen: seen.clone() };
+        let (host, mut ctrl, dir) =
+            live_mcp(provider, FakeMcp::with_permits(0), Some(reg_rx)).await;
+        ctrl.ui_tx
+            .send(UiEvent::UserMessage {
+                text: "task".into(),
+            })
+            .await
+            .unwrap();
+        next_event(&mut ctrl, |ev| matches!(ev, ControllerEvent::TurnComplete)).await;
 
         let (tools, system) = seen.lock().unwrap().take().unwrap();
         assert!(tools.iter().any(|t| t == "MessagePeer"), "tools: {tools:?}");
         assert!(system.contains("parent (your parent)"), "system: {system}");
 
-        ui_tx.send((None, UiEvent::Quit)).unwrap();
-        task.await.unwrap().unwrap();
+        host.shutdown().await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 }
@@ -5175,6 +5165,117 @@ async fn capabilities_join_the_loops_roster_and_the_mcp_catalog() {
         }
         _ => unreachable!(),
     }
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// A whole session that already supervises `child-1`, with the child's far ends.
+async fn live_with_child<P: Provider + Send + Sync + 'static>(
+    provider: P,
+) -> (
+    SessionHost,
+    Controller,
+    PathBuf,
+    mpsc::UnboundedSender<ControllerEvent>,
+    mpsc::Receiver<UiEvent>,
+) {
+    let (session, dir) = mk_session();
+    let peers = PeerSet::default();
+    let (child_ctrl, child_ev, child_ui) = fake_peer();
+    peers.register(supervised_reg(child_ctrl, agent_who("child-1")));
+    let host = SessionHost::spawn(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
+        crate::core::PeerWiring {
+            initial_peers: peers,
+            ..Default::default()
+        },
+    );
+    let ctrl = host.attach(ClientIdentity::human("h")).await.unwrap();
+    (host, ctrl, dir, child_ev, child_ui)
+}
+
+// Narration and a disconnect reach clients while the turn is still running.
+#[tokio::test]
+async fn peer_narration_and_disconnects_arrive_while_a_turn_runs() {
+    let (provider, mut gate) = parked(FakeProvider);
+    let (host, mut ctrl, dir, child_ev, _child_ui) = live_with_child(provider).await;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    gate.parked().await;
+
+    child_ev
+        .send(ControllerEvent::AssistantText {
+            text: "halfway there".into(),
+        })
+        .unwrap();
+    next_event(&mut ctrl, notice_with("[peer child-1] halfway there")).await;
+    drop(child_ev);
+    next_event(&mut ctrl, notice_with("[peer child-1] disconnected")).await;
+
+    gate.release(1);
+    next_event(&mut ctrl, |ev| matches!(ev, ControllerEvent::TurnComplete)).await;
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// A check-in raised mid-turn is announced at once but decided after the turn: steering
+// adds to the conversation, which mid-turn would split a tool_use from its tool_result.
+#[tokio::test]
+async fn a_check_in_raised_mid_turn_is_decided_after_the_turn() {
+    let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (provider, mut gate) = parked(ScriptedProvider {
+        responses: std::sync::Mutex::new(vec![
+            tool_use_response("FreeTool", serde_json::json!({})),
+            end_turn_response("turn done"),
+            tool_use_response("RespondToPeer", serde_json::json!({"verdict": "approve"})),
+        ]),
+        seen_messages: seen_messages.clone(),
+        seen_tools: Default::default(),
+    });
+    let (host, mut ctrl, dir, child_ev, mut child_ui) = live_with_child(provider).await;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    gate.parked().await;
+
+    child_ev
+        .send(ControllerEvent::PermissionRequest {
+            tool_use_id: "t1".into(),
+            tool_name: "Bash".into(),
+            summary: "run ls".into(),
+        })
+        .unwrap();
+    next_event(&mut ctrl, notice_with("[peer child-1] checks in")).await;
+
+    gate.release(3);
+    match child_ui.recv().await {
+        Some(UiEvent::PermissionResponse { tool_use_id, allow }) => {
+            assert_eq!(tool_use_id, "t1");
+            assert!(allow);
+        }
+        other => panic!("expected the verdict routed to the child, got {other:?}"),
+    }
+    // The steering request's transcript: the whole turn, then the check-in.
+    let transcript = seen_messages.lock().unwrap().clone();
+    let roles: Vec<&str> = transcript.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(roles, ["user", "assistant", "user", "assistant", "user"]);
+    assert!(matches!(
+        &transcript[3].content[..],
+        [ContentBlock::Text { text }] if text == "turn done"
+    ));
+    assert!(matches!(
+        &transcript[4].content[..],
+        [ContentBlock::Text { text }] if text.contains("[check-in from peer child-1]")
+    ));
 
     host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
