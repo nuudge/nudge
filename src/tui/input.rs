@@ -433,6 +433,7 @@ impl App {
             Some("/help") => self.help_open = true,
             Some("/vim") => self.toggle_vim(),
             _ => {
+                self.auto_scroll = true;
                 let _ = ui_tx.try_send(UiEvent::Command {
                     line: cmd.to_string(),
                 });
@@ -1337,6 +1338,67 @@ mod tests {
             let rows = render_rows(&mut app, 20);
             assert!(rows.iter().any(|r| r.contains(hint)), "{rows:#?}");
         }
+    }
+
+    #[test]
+    fn wheel_up_stops_following_and_wheel_back_to_the_bottom_resumes_it() {
+        let wheel = |kind| MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        let mut app = test_app();
+        for i in 0..40 {
+            app.push(LogEntry::Info(format!("line {i}")));
+        }
+        render_rows(&mut app, 20);
+        let bottom = app.scroll;
+
+        app.handle_mouse(wheel(MouseEventKind::ScrollUp));
+        app.push(LogEntry::Info("new".into()));
+        render_rows(&mut app, 20);
+        assert!(!app.auto_scroll);
+        assert_eq!(app.scroll, bottom - 3);
+
+        for _ in 0..2 {
+            app.handle_mouse(wheel(MouseEventKind::ScrollDown));
+        }
+        render_rows(&mut app, 20);
+        assert!(app.auto_scroll);
+        let caught_up = app.scroll;
+        app.push(LogEntry::Info("newer".into()));
+        render_rows(&mut app, 20);
+        assert_eq!(app.scroll, caught_up + 1);
+    }
+
+    #[tokio::test]
+    async fn incoming_events_leave_a_scrolled_reader_in_place_until_they_act() {
+        use crate::core::ControllerEvent;
+        let mut app = test_app();
+        for i in 0..40 {
+            app.push(LogEntry::Info(format!("line {i}")));
+        }
+        render_rows(&mut app, 20);
+        app.auto_scroll = false;
+        app.scroll = 5;
+
+        app.handle_agent_event(ControllerEvent::Notice {
+            text: "[peer ab12] uses Bash: ls".into(),
+        });
+        app.handle_agent_event(ControllerEvent::Warn { text: "w".into() });
+        app.handle_agent_event(ControllerEvent::PermissionResolved {
+            tool_name: "Bash".into(),
+            allow: true,
+        });
+        echo(&mut app, "from a peer", "ab12");
+        render_rows(&mut app, 20);
+        assert!(!app.auto_scroll);
+        assert_eq!(app.scroll, 5);
+
+        let (tx, _rx) = mpsc::channel(4);
+        submit(&mut app, "/sessions", &tx);
+        assert!(app.auto_scroll);
     }
 
     #[tokio::test]

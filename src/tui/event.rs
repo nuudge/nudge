@@ -57,7 +57,6 @@ impl App {
                 } else {
                     LogEntry::Deny(tool_name)
                 });
-                self.auto_scroll = true;
             }
             ControllerEvent::UserMessage { text, sender, role } => {
                 // Rendered from the broker's echo, so live input and replay share one path;
@@ -71,7 +70,6 @@ impl App {
                 }
                 self.push(LogEntry::User { text, sender, role });
                 self.push(LogEntry::Blank);
-                self.auto_scroll = true;
             }
             ControllerEvent::ToolResult {
                 id,
@@ -117,12 +115,10 @@ impl App {
                     self.push(LogEntry::Info(line.to_string()));
                 }
                 self.push(LogEntry::Blank);
-                self.auto_scroll = true;
             }
             ControllerEvent::Warn { text } => {
                 self.push(LogEntry::Warn(text));
                 self.push(LogEntry::Blank);
-                self.auto_scroll = true;
             }
             ControllerEvent::Error { message } => {
                 self.push(LogEntry::Error(message));
