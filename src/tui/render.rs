@@ -1,7 +1,7 @@
-use ratatui::layout::{Constraint, Direction, Layout, Position};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
 
 use crate::coding::tools;
 use crate::core::{HandoffStatus, ModelInfo, SenderRole};
@@ -207,17 +207,9 @@ impl App {
             out.push(Line::from(vec![indent(), Span::styled("nudge", accent)]));
             below(&mut out);
         } else {
-            let logo = LOGO.iter().map(|row| {
+            let logo = self.logo_lines().into_iter().map(|row| {
                 let mut spans = vec![indent()];
-                if *TRUECOLOR {
-                    spans.extend(row.chars().enumerate().map(|(i, c)| {
-                        let t = i as f32 / (logo_width - 1) as f32;
-                        let color = gradient(&self.theme.gradient, t);
-                        Span::styled(c.to_string(), Style::default().fg(color))
-                    }));
-                } else {
-                    spans.push(Span::styled(*row, self.theme.logo));
-                }
+                spans.extend(row);
                 spans
             });
             let side_room = width - INDENT - logo_width;
@@ -255,6 +247,154 @@ impl App {
             }
         }
         out.push(Line::from(""));
+        out
+    }
+
+    fn logo_lines(&self) -> Vec<Vec<Span<'static>>> {
+        let logo_width = LOGO[0].chars().count();
+        LOGO.iter()
+            .map(|row| {
+                if *TRUECOLOR {
+                    row.chars()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            let t = i as f32 / (logo_width - 1) as f32;
+                            let color = gradient(&self.theme.gradient, t);
+                            Span::styled(c.to_string(), Style::default().fg(color))
+                        })
+                        .collect()
+                } else {
+                    vec![Span::styled(*row, self.theme.logo)]
+                }
+            })
+            .collect()
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        self.models
+            .iter()
+            .find(|m| m.id == self.model)
+            .and_then(|m| m.context_window)
+    }
+
+    fn card_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let value_width = width.saturating_sub(LABEL_WIDTH).max(1);
+        // Hand-wrapped so continuation rows stay under the value column.
+        let row = |out: &mut Vec<Line<'static>>, label: &str, value: &str, style: Style| {
+            let chars: Vec<char> = sanitize_span_text(value).chars().collect();
+            let mut chunks = chars.chunks(value_width).map(String::from_iter);
+            let first = chunks.next().unwrap_or_default();
+            for (label, chunk) in std::iter::once((label, first)).chain(chunks.map(|c| ("", c))) {
+                out.push(Line::from(vec![
+                    Span::styled(format!("{label:<LABEL_WIDTH$}"), self.theme.keys),
+                    Span::styled(chunk, style),
+                ]));
+            }
+        };
+        let heading = |out: &mut Vec<Line<'static>>, title: &'static str| {
+            out.push(Line::from(""));
+            out.push(Line::from(Span::styled(title, self.theme.accent)));
+        };
+        let none = || Line::from(Span::styled("none", self.theme.hint));
+        let hint = self.theme.hint;
+
+        let mut out = Vec::new();
+        if width >= LOGO[0].chars().count() {
+            out.extend(self.logo_lines().into_iter().map(Line::from));
+        }
+        out.push(Line::from(vec![
+            Span::styled("nudge", self.theme.accent),
+            Span::styled(concat!(" v", env!("CARGO_PKG_VERSION")), self.theme.muted),
+        ]));
+
+        heading(&mut out, "Session");
+        let name = self.session_name.as_deref().unwrap_or("unnamed");
+        row(&mut out, "name", name, hint);
+        row(&mut out, "id", &self.session_id, hint);
+        let role = if self.is_owner { "owner" } else { "guest" };
+        row(
+            &mut out,
+            "you",
+            &format!("{role} · {}", self.self_name),
+            hint,
+        );
+        let modes: Vec<&str> = [("auto", self.auto), ("yolo", self.yolo)]
+            .into_iter()
+            .filter_map(|(name, on)| on.then_some(name))
+            .collect();
+        let mode = if modes.is_empty() {
+            "normal".to_string()
+        } else {
+            modes.join(" + ")
+        };
+        row(&mut out, "mode", &mode, hint);
+
+        heading(&mut out, "Model");
+        let model = match self.models.iter().find(|m| m.id == self.model) {
+            Some(m) => format!("{} ({})", m.label, m.id),
+            None => self.model.clone(),
+        };
+        row(&mut out, "model", &model, self.theme.header_model);
+        row(&mut out, "thinking", &self.thinking_display, hint);
+        let used = tokens(self.context_tokens);
+        let context = match self.context_window().filter(|w| *w > 0) {
+            Some(w) => format!(
+                "{used} / {} ({}%)",
+                tokens(w),
+                (self.context_tokens * 100 + w / 2) / w
+            ),
+            None => used,
+        };
+        row(&mut out, "context", &context, hint);
+
+        heading(&mut out, "Workspace");
+        row(&mut out, "dir", &self.cwd_display, hint);
+        match &self.git_branch {
+            Some(branch) => row(&mut out, "git", branch, self.theme.header_branch),
+            None => row(&mut out, "git", "not a repo", self.theme.muted),
+        }
+        row(&mut out, "platform", &self.platform, hint);
+
+        heading(&mut out, "Peers");
+        if self.peers.is_empty() {
+            out.push(none());
+        }
+        for peer in &self.peers {
+            let (label, style) = if peer.supervised {
+                ("supervised", self.theme.sender_supervised)
+            } else {
+                ("unsupervised", self.theme.sender_peer)
+            };
+            out.push(Line::from(vec![
+                Span::styled(sanitize_span_text(&peer.name), self.theme.keys),
+                Span::raw("  "),
+                Span::styled(label, style),
+            ]));
+            if let Some(id) = &peer.session_id {
+                row(&mut out, "session", id, hint);
+            }
+            if let Some(task) = &peer.task {
+                let task = truncate_chars(first_content_line(task), value_width);
+                row(&mut out, "task", &task, hint);
+            }
+        }
+
+        heading(&mut out, "MCP servers");
+        if self.mcp.is_empty() {
+            out.push(none());
+        }
+        for server in &self.mcp {
+            let (state, style) = if server.loaded {
+                ("loaded", self.theme.success)
+            } else {
+                ("not loaded", self.theme.muted)
+            };
+            out.push(Line::from(vec![
+                Span::styled(sanitize_span_text(&server.name), self.theme.keys),
+                Span::raw("  "),
+                Span::styled(state, style),
+            ]));
+        }
         out
     }
 
@@ -413,21 +553,12 @@ impl App {
         if self.yolo {
             spans.push(Span::styled(" YOLO ", self.theme.badge_yolo));
         }
-        let git = match &self.git_branch {
-            Some(branch) => Span::styled(format!("git:{branch}"), self.theme.header_branch),
-            None => Span::styled("no git", self.theme.muted),
-        };
         let session_label = self.session_name.as_deref().unwrap_or(&self.session_id);
         spans.extend([
             Span::raw(" "),
             Span::styled("nudge", self.theme.accent),
             Span::raw(format!(" · {session_label} · ")),
-            Span::styled(self.cwd_display.clone(), self.theme.muted),
-            Span::raw(" · "),
-            git,
-            Span::raw(" · "),
             Span::styled(self.model.clone(), self.theme.header_model),
-            Span::raw(format!(" · {}", self.platform)),
         ]);
         Line::from(spans)
     }
@@ -537,12 +668,26 @@ impl App {
             .scroll((self.scroll, 0));
         f.render_widget(log, log_area);
 
-        let window = self
-            .models
-            .iter()
-            .find(|m| m.id == self.model)
-            .and_then(|m| m.context_window);
-        let mut status = ctx_pill(self.context_tokens, window, &self.theme);
+        if self.card_open {
+            let width = (f.area().width * 35 / 100).max(44).min(f.area().width);
+            let area = Rect {
+                x: log_area.right() - width,
+                width,
+                ..log_area
+            };
+            let block = self
+                .panel("Session")
+                .title_bottom(Line::styled("Ctrl-S / Esc close", self.theme.muted).right_aligned())
+                .padding(Padding::horizontal(1));
+            let body = self.card_lines(block.inner(area).width as usize);
+            f.render_widget(Clear, area);
+            f.render_widget(
+                Paragraph::new(body).wrap(Wrap { trim: false }).block(block),
+                area,
+            );
+        }
+
+        let mut status = ctx_pill(self.context_tokens, self.context_window(), &self.theme);
         status.push(Span::raw(" "));
         if !self.status.is_empty() {
             let frame = SPINNER_FRAMES[self.spinner_frame % SPINNER_FRAMES.len()];
@@ -828,6 +973,7 @@ const LOGO: [&str; 5] = [
 
 const INDENT: usize = 2;
 const INFO_GAP: usize = 3;
+const LABEL_WIDTH: usize = 10;
 
 const TIPS: [(&str, &str); 6] = [
     ("/connect-peer", "connect to another agent session"),
@@ -854,9 +1000,10 @@ const LOCAL_COMMANDS: [(&str, &str); 6] = [
     ("exit", "quit"),
 ];
 
-const KEYS: [(&str, &str); 5] = [
+const KEYS: [(&str, &str); 6] = [
     ("Ctrl-O", "expand or collapse tool output and thinking"),
     ("Ctrl-G", "open the conversation in your editor"),
+    ("Ctrl-S", "show or hide the session card"),
     ("PgUp / PgDn", "scroll the log (the mouse wheel too)"),
     ("Ctrl-C", "quit"),
     ("Ctrl-D", "quit, when the message box is empty"),
@@ -1268,17 +1415,139 @@ mod tests {
         let mut app = app(false);
         let buf = draw(&mut app, 100, 10);
         let theme = super::super::theme::Theme::builtin(true);
-        for (needle, style) in [
-            ("nudge", theme.accent),
-            ("~/proj", theme.muted),
-            ("git:main", theme.header_branch),
-            ("claude-x", theme.header_model),
-        ] {
+        for (needle, style) in [("nudge", theme.accent), ("claude-x", theme.header_model)] {
             let cell = cell_of(&buf, 0, needle);
             assert_eq!(cell.fg, style.fg.unwrap(), "{needle}");
             assert_eq!(cell.modifier, style.add_modifier, "{needle}");
         }
         assert_eq!(cell_of(&buf, 0, "─").fg, theme.border.fg.unwrap());
+    }
+
+    #[test]
+    fn header_leaves_the_directory_branch_and_platform_to_the_card() {
+        let mut app = app(false);
+        let buf = draw(&mut app, 160, 10);
+        let header: String = (0..160).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(header.contains(" owner  nudge · s · claude-x─"), "{header}");
+        for gone in ["~/proj", "main", &app.platform] {
+            assert!(!header.contains(gone), "{gone}: {header}");
+        }
+    }
+
+    fn card_app() -> App {
+        use crate::core::events::{McpServerInfo, PeerInfo};
+        let mut app = app(false);
+        app.card_open = true;
+        app.session_name = Some("card-demo".into());
+        app.session_id = "0193f6a2-7c1e-7d2b-9a4f-3e5b8c1d2f60".into();
+        app.models = vec![ModelInfo {
+            id: "claude-x".into(),
+            label: "Claude X".into(),
+            context_window: Some(200_000),
+        }];
+        app.context_tokens = 84_000;
+        app.thinking_display = "summarized".into();
+        let peer = |name: &str, supervised, task: Option<&str>| PeerInfo {
+            name: name.into(),
+            kind: crate::core::ClientKind::Agent,
+            supervised,
+            session_id: Some(format!("{name}-session-id")),
+            task: task.map(Into::into),
+        };
+        app.peers = vec![
+            peer(
+                "worker",
+                true,
+                Some("fix the flaky tests in the relay crate and report back\nsecond line"),
+            ),
+            peer("alice", false, None),
+        ];
+        app.mcp = vec![
+            McpServerInfo {
+                name: "xerj".into(),
+                description: None,
+                loaded: true,
+            },
+            McpServerInfo {
+                name: "everything".into(),
+                description: None,
+                loaded: false,
+            },
+        ];
+        app
+    }
+
+    fn rows_of(buf: &ratatui::buffer::Buffer) -> Vec<String> {
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn the_card_is_a_right_side_panel_with_logo_metadata_peers_and_mcp() {
+        let mut app = card_app();
+        app.push(LogEntry::Info("log line under the card".into()));
+        let buf = draw(&mut app, 120, 40);
+        let rows = rows_of(&buf);
+        // 35% of 120 is 42, so the 44-column minimum wins.
+        let left: Vec<String> = rows.iter().map(|r| r.chars().take(76).collect()).collect();
+        let card: Vec<String> = rows.iter().map(|r| r.chars().skip(76).collect()).collect();
+        assert!(card[0].starts_with("╭Session"), "{}", card[0]);
+        assert!(card[0].ends_with('╮'), "{}", card[0]);
+        assert!(
+            left[1].starts_with("ℹ log line under the card"),
+            "{}",
+            left[1]
+        );
+        assert_eq!(card[1], format!("│ {:<40} │", LOGO[0]));
+        assert_eq!(card[5], format!("│ {:<40} │", LOGO[4]));
+        let text = card.join("\n");
+        for needle in [
+            &format!("nudge {VERSION}"),
+            "name      card-demo",
+            "id        0193f6a2-7c1e-7d2b-9a4f-3e5b8c",
+            "          1d2f60",
+            "you       owner · u",
+            "mode      normal",
+            "model     Claude X (claude-x)",
+            "context   84k / 200k (42%)",
+            "dir       ~/proj",
+            "git       main",
+            "worker  supervised",
+            "session   worker-session-id",
+            "task      fix the flaky tests in the re…",
+            "alice  unsupervised",
+            "xerj  loaded",
+            "everything  not loaded",
+            "Ctrl-S / Esc close╯",
+        ] {
+            assert!(text.contains(needle), "{needle} missing:\n{text}");
+        }
+        assert!(!text.contains("second line"), "{text}");
+    }
+
+    #[test]
+    fn an_empty_card_says_none_and_widens_with_the_frame() {
+        let mut app = app(false);
+        app.card_open = true;
+        let buf = draw(&mut app, 200, 50);
+        let rows = rows_of(&buf);
+        assert_eq!(rows[0].chars().nth(130), Some('╭'), "35% of 200 is 70");
+        let text = rows.join("\n");
+        assert_eq!(text.matches("none").count(), 2, "{text}");
+        assert!(text.contains("git       main"), "{text}");
+    }
+
+    #[test]
+    fn the_card_fits_a_frame_narrower_than_its_minimum() {
+        let mut app = card_app();
+        let rows = rows_of(&draw(&mut app, 30, 20));
+        assert!(rows[0].starts_with("╭Session"), "{}", rows[0]);
+        assert!(
+            rows[1].contains("nudge"),
+            "the logo is skipped: {}",
+            rows[1]
+        );
     }
 
     #[test]

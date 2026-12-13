@@ -1,4 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
+use edtui::EditorMode;
 use tokio::sync::mpsc;
 
 use crate::core::store::InputMode;
@@ -327,6 +328,17 @@ impl App {
             // Ctrl+Shift+G arrives as 'G', as 'g'+SHIFT, or (without kitty) as plain Ctrl+G.
             KeyCode::Char('g') | KeyCode::Char('G') if ctrl => {
                 self.view_requested = true;
+            }
+            KeyCode::Char('s') if ctrl => self.card_open = !self.card_open,
+            // Vim keeps Esc until it is in normal mode, so leaving insert mode still works.
+            KeyCode::Esc
+                if self.card_open
+                    && self
+                        .vim
+                        .as_ref()
+                        .is_none_or(|v| v.state.mode == EditorMode::Normal) =>
+            {
+                self.card_open = false;
             }
             KeyCode::PageUp => {
                 self.auto_scroll = false;
@@ -958,6 +970,7 @@ mod tests {
             "Ctrl-W",
             "Ctrl-O",
             "Ctrl-G",
+            "Ctrl-S",
             "PgUp / PgDn",
             "Esc close",
         ] {
@@ -1399,6 +1412,57 @@ mod tests {
         let (tx, _rx) = mpsc::channel(4);
         submit(&mut app, "/sessions", &tx);
         assert!(app.auto_scroll);
+    }
+
+    #[tokio::test]
+    async fn ctrl_s_toggles_the_card_and_typing_still_edits_the_input() {
+        let mut app = test_app();
+        let (tx, mut rx) = mpsc::channel(4);
+        app.handle_key(ctrl('s'), &tx);
+        assert!(app.card_open);
+        type_keys(&mut app, "hi", &tx);
+        assert_eq!(app.input, "hi");
+        assert!(app.card_open, "the card is not modal");
+        app.handle_key(ctrl('s'), &tx);
+        assert!(!app.card_open);
+
+        app.handle_key(ctrl('s'), &tx);
+        app.handle_key(press(KeyCode::Esc), &tx);
+        assert!(!app.card_open);
+        assert_eq!(app.input, "hi");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn vim_ctrl_s_toggles_the_card_and_esc_leaves_insert_mode_before_closing_it() {
+        let mut app = vim_app();
+        let (tx, _rx) = mpsc::channel(4);
+        app.handle_key(ctrl('s'), &tx);
+        assert!(app.card_open);
+        type_keys(&mut app, "hi", &tx);
+        assert_eq!(vim_text(&app), "hi");
+
+        app.handle_key(press(KeyCode::Esc), &tx);
+        assert_eq!(vim_mode(&app), edtui::EditorMode::Normal);
+        assert!(app.card_open);
+        app.handle_key(press(KeyCode::Esc), &tx);
+        assert!(!app.card_open);
+
+        app.handle_key(ctrl('s'), &tx);
+        assert!(app.card_open);
+        app.handle_key(ctrl('s'), &tx);
+        assert!(!app.card_open);
+    }
+
+    #[tokio::test]
+    async fn esc_closes_a_picker_before_the_card() {
+        let mut app = test_app();
+        let (tx, _rx) = mpsc::channel(4);
+        app.card_open = true;
+        app.help_open = true;
+        app.handle_key(press(KeyCode::Esc), &tx);
+        assert!(!app.help_open);
+        assert!(app.card_open);
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-use crate::core::events::{CommandInfo, ModelInfo};
+use crate::core::events::{CommandInfo, McpServerInfo, ModelInfo, PeerInfo};
 use crate::core::store::InputMode;
 use crate::core::{HandoffStatus, SenderRole, SessionChoice};
 
@@ -95,6 +95,9 @@ pub(super) struct App {
     // The daemon's slash commands, for /help; a guest gets the host's.
     pub(super) commands: Vec<CommandInfo>,
     pub(super) help_open: bool,
+    pub(super) card_open: bool,
+    pub(super) mcp: Vec<McpServerInfo>,
+    pub(super) peers: Vec<PeerInfo>,
     // (rows, selected); opened by the daemon's reply to a bare /connect-peer.
     pub(super) session_picker: Option<(Vec<SessionChoice>, usize)>,
     pub(super) mode: Mode,
@@ -194,6 +197,9 @@ impl App {
             model_picker: None,
             commands: Vec::new(),
             help_open: false,
+            card_open: false,
+            mcp: Vec::new(),
+            peers: Vec::new(),
             session_picker: None,
             mode: Mode::Foreground,
             pending_transition: None,
