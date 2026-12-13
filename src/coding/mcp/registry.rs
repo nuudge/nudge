@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -9,7 +9,7 @@ use rmcp::{
     service::{RoleClient, RunningService},
 };
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::catalog;
 use super::config::ServerSpec;
@@ -43,8 +43,28 @@ struct Registry {
     /// Keyed by namespaced tool name.
     routes: HashMap<String, Route>,
     available: BTreeMap<String, Arc<ServerSpec>>,
-    /// Connecting now, so a second load of the same server is refused, not doubled.
-    loading: HashSet<String>,
+    /// Connecting now. A second load of the same server waits on this for the first
+    /// one's outcome instead of connecting again.
+    loading: HashMap<String, watch::Receiver<Option<LoadOutcome>>>,
+}
+
+// The error as text, so every waiter gets the same message.
+type LoadOutcome = std::result::Result<usize, String>;
+
+// Clears the `loading` entry if the connecting load is dropped mid-connect; the dropped
+// sender then tells waiters it was cancelled.
+struct Connecting<'a> {
+    registry: &'a McpRegistry,
+    name: &'a str,
+    armed: bool,
+}
+
+impl Drop for Connecting<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.registry.lock().loading.remove(self.name);
+        }
+    }
 }
 
 /// One registry shared by the loop (tool calls, `load_tool`) and the control plane
@@ -67,7 +87,7 @@ impl McpRegistry {
                     .chain(config)
                     .map(|s| (s.name.clone(), Arc::new(s)))
                     .collect(),
-                loading: HashSet::new(),
+                loading: HashMap::new(),
             })),
         }
     }
@@ -76,29 +96,58 @@ impl McpRegistry {
         self.inner.lock().unwrap()
     }
 
-    /// `notify` carries an OAuth authorize URL out to the TUI.
+    /// `notify` carries an OAuth authorize URL out to the TUI. A load racing one that's
+    /// already connecting shares its outcome.
     pub async fn load(&self, name: &str, notify: &mpsc::Sender<AgentEvent>) -> Result<usize> {
-        let spec = {
+        let started = {
             let mut reg = self.lock();
             if reg.servers.contains_key(name) {
                 return Err(anyhow!("server '{name}' is already loaded"));
             }
-            if reg.loading.contains(name) {
-                return Err(anyhow!("server '{name}' is already loading"));
+            match reg.loading.get(name) {
+                Some(outcome) => Err(outcome.clone()),
+                None => {
+                    let spec = reg
+                        .available
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| anyhow!("no MCP server named '{name}'"))?;
+                    let (published, outcome) = watch::channel(None);
+                    reg.loading.insert(name.to_string(), outcome);
+                    Ok((spec, published))
+                }
             }
-            let spec = reg
-                .available
-                .get(name)
-                .cloned()
-                .ok_or_else(|| anyhow!("no MCP server named '{name}'"))?;
-            reg.loading.insert(name.to_string());
-            spec
+        };
+        let (spec, published) = match started {
+            Ok(started) => started,
+            Err(outcome) => return Self::wait_for(outcome, name).await,
+        };
+        let mut connecting = Connecting {
+            registry: self,
+            name,
+            armed: true,
         };
         let connected = connect_one(&spec, notify).await;
-        let mut reg = self.lock();
-        reg.loading.remove(name);
-        let (client, tools) = connected?;
-        Ok(reg.register(name, client, &tools))
+        let outcome = {
+            let mut reg = self.lock();
+            connecting.armed = false;
+            reg.loading.remove(name);
+            connected
+                .map(|(client, tools)| reg.register(name, client, &tools))
+                .map_err(|e| format!("{e:#}"))
+        };
+        published.send_replace(Some(outcome.clone()));
+        outcome.map_err(|e| anyhow!(e))
+    }
+
+    async fn wait_for(
+        mut outcome: watch::Receiver<Option<LoadOutcome>>,
+        name: &str,
+    ) -> Result<usize> {
+        match outcome.wait_for(Option::is_some).await {
+            Ok(done) => done.clone().unwrap().map_err(|e| anyhow!(e)),
+            Err(_) => Err(anyhow!("loading '{name}' was cancelled")),
+        }
     }
 
     pub fn unload(&self, name: &str) -> Result<()> {
@@ -160,7 +209,7 @@ impl McpRegistry {
                  this when the task needs a capability the current tools don't \
                  cover but one of the dormant servers below provides — loading is \
                  cheap and keeps unused tools out of context until needed. The \
-                 server's tools appear in your tool list on your next turn; call \
+                 server's tools appear in your tool list from your next response; call \
                  them then. Loading may require a one-time interactive \
                  authorization. Available dormant servers:{listing}"
             ),
@@ -262,7 +311,9 @@ impl McpControl for McpRegistry {
         let registry = self.clone();
         Box::pin(async move {
             match registry.load(&name, &notify).await {
-                Ok(n) => format!("[mcp] loaded '{name}' ({n} tools) — available next turn"),
+                Ok(n) => format!(
+                    "[mcp] loaded '{name}' ({n} tools) — available from the agent's next request"
+                ),
                 Err(e) => format!("[mcp] load '{name}' failed: {e:#}"),
             }
         })
@@ -401,7 +452,7 @@ mod shared_tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::coding::mcp::config::tests::tmp;
+    use crate::coding::mcp::config::tests::{spec, tmp};
 
     async fn loaded(dir: &std::path::Path) -> McpRegistry {
         let reg = McpRegistry::new(vec![fake::server(&dir.join("gate"), &dir.join("log"))]);
@@ -450,8 +501,54 @@ mod shared_tests {
         let (notify, _) = mpsc::channel(8);
         let (a, b) = tokio::join!(reg.load("srv", &notify), reg.load("srv", &notify));
         assert_eq!(a.unwrap(), 1);
-        assert!(b.unwrap_err().to_string().contains("already loading"));
+        assert_eq!(b.unwrap(), 1, "the second load shares the first's outcome");
         assert_eq!(fake::count(&dir.join("log"), "started"), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // A server that exits at once, so its handshake fails.
+    fn dead_server(log: &std::path::Path) -> ServerSpec {
+        spec(json!({
+            "command": "sh",
+            "args": ["-c", format!("echo started >> {}", log.display())]
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_failed_connect_gives_the_waiter_the_same_error() {
+        let dir = tmp();
+        let reg = McpRegistry::new(vec![dead_server(&dir.join("log"))]);
+        let (notify, _) = mpsc::channel(8);
+        let (a, b) = tokio::join!(reg.load("srv", &notify), reg.load("srv", &notify));
+        let (a, b) = (a.unwrap_err().to_string(), b.unwrap_err().to_string());
+        assert_eq!(a, b);
+        assert_eq!(fake::count(&dir.join("log"), "started"), 1);
+        assert!(reg.lock().loading.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // The connecting load can be dropped (e.g. at shutdown); a waiter must not hang.
+    #[tokio::test]
+    async fn a_dropped_connect_tells_the_waiter_it_was_cancelled() {
+        let dir = tmp();
+        let reg = McpRegistry::new(vec![fake::server(&dir.join("gate"), &dir.join("log"))]);
+        let (notify, _) = mpsc::channel(8);
+        let mut first = Box::pin(reg.load("srv", &notify));
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut second = Box::pin(reg.load("srv", &notify));
+        assert!(
+            futures::poll!(&mut second).is_pending(),
+            "it waits on the first"
+        );
+
+        drop(first);
+        assert!(reg.lock().loading.is_empty());
+        let err = tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .expect("the waiter hung")
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
     }
 

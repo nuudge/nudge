@@ -255,7 +255,7 @@ impl McpControl for FakeMcp {
         Box::pin(async move {
             fake.permits.acquire().await.unwrap().forget();
             *fake.loaded.lock().unwrap() = true;
-            format!("[mcp] loaded '{name}' (1 tools) — available next turn")
+            format!("[mcp] loaded '{name}' (1 tools) — available from the agent's next request")
         })
     }
 }

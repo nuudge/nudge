@@ -326,14 +326,9 @@ mod tests {
             backend.execute(LOAD_TOOL_NAME, &input, &notify),
             McpControl::load(&reg, "srv".into(), notify.clone()),
         );
-        let refused = |text: &str| text.contains("already loading");
-        match &tool {
-            Ok(_) => assert!(refused(&command), "{command}"),
-            Err(e) => {
-                assert!(refused(&e.to_string()), "{e}");
-                assert!(command.contains("loaded 'srv'"), "{command}");
-            }
-        }
+        let tool = tool.unwrap();
+        assert!(tool.starts_with("Loaded MCP server 'srv'"), "{tool}");
+        assert!(command.contains("loaded 'srv'"), "{command}");
         assert_eq!(fake::count(&dir.join("log"), "started"), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
