@@ -2,6 +2,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::coding::tools;
 use crate::core::{HandoffStatus, ModelInfo, SenderRole};
@@ -278,18 +279,12 @@ impl App {
     }
 
     fn card_lines(&self, width: usize) -> Vec<Line<'static>> {
-        let value_width = width.saturating_sub(LABEL_WIDTH).max(1);
-        // Hand-wrapped so continuation rows stay under the value column.
         let row = |out: &mut Vec<Line<'static>>, label: &str, value: &str, style: Style| {
-            let chars: Vec<char> = sanitize_span_text(value).chars().collect();
-            let mut chunks = chars.chunks(value_width).map(String::from_iter);
-            let first = chunks.next().unwrap_or_default();
-            for (label, chunk) in std::iter::once((label, first)).chain(chunks.map(|c| ("", c))) {
-                out.push(Line::from(vec![
-                    Span::styled(format!("{label:<LABEL_WIDTH$}"), self.theme.keys),
-                    Span::styled(chunk, style),
-                ]));
-            }
+            let spans = vec![
+                Span::styled(format!("{label:<LABEL_WIDTH$}"), self.theme.keys),
+                Span::styled(sanitize_span_text(value), style),
+            ];
+            out.extend(wrap_spans(spans, width, LABEL_WIDTH));
         };
         let heading = |out: &mut Vec<Line<'static>>, title: &'static str| {
             out.push(Line::from(""));
@@ -365,16 +360,20 @@ impl App {
             } else {
                 ("unsupervised", self.theme.sender_peer)
             };
-            out.push(Line::from(vec![
-                Span::styled(sanitize_span_text(&peer.name), self.theme.keys),
-                Span::raw("  "),
-                Span::styled(label, style),
-            ]));
+            out.extend(wrap_spans(
+                vec![
+                    Span::styled(sanitize_span_text(&peer.name), self.theme.keys),
+                    Span::raw("  "),
+                    Span::styled(label, style),
+                ],
+                width,
+                2,
+            ));
             if let Some(id) = &peer.session_id {
                 row(&mut out, "session", id, hint);
             }
             if let Some(task) = &peer.task {
-                let task = truncate_chars(first_content_line(task), value_width);
+                let task = task.split_whitespace().collect::<Vec<_>>().join(" ");
                 row(&mut out, "task", &task, hint);
             }
         }
@@ -389,11 +388,15 @@ impl App {
             } else {
                 ("not loaded", self.theme.muted)
             };
-            out.push(Line::from(vec![
-                Span::styled(sanitize_span_text(&server.name), self.theme.keys),
-                Span::raw("  "),
-                Span::styled(state, style),
-            ]));
+            out.extend(wrap_spans(
+                vec![
+                    Span::styled(sanitize_span_text(&server.name), self.theme.keys),
+                    Span::raw("  "),
+                    Span::styled(state, style),
+                ],
+                width,
+                2,
+            ));
         }
         out
     }
@@ -675,14 +678,25 @@ impl App {
                 width,
                 ..log_area
             };
-            let block = self
-                .panel("Session")
-                .title_bottom(Line::styled("Ctrl-S / Esc close", self.theme.muted).right_aligned())
-                .padding(Padding::horizontal(1));
-            let body = self.card_lines(block.inner(area).width as usize);
+            let panel = self.panel("Session").padding(Padding::horizontal(1));
+            let inner = panel.inner(area);
+            let body = self.card_lines(inner.width as usize);
+            let max_scroll = (body.len() as u16).saturating_sub(inner.height);
+            self.card_scroll = self.card_scroll.min(max_scroll);
+            self.card_area = area;
+            let mut block = panel
+                .title_bottom(Line::styled("Ctrl-S / Esc close", self.theme.muted).right_aligned());
+            if self.card_scroll > 0 {
+                block = block.title(Line::styled("↑ more", self.theme.muted).right_aligned());
+            }
+            if self.card_scroll < max_scroll {
+                block = block.title_bottom(Line::styled("↓ more", self.theme.muted));
+            }
             f.render_widget(Clear, area);
             f.render_widget(
-                Paragraph::new(body).wrap(Wrap { trim: false }).block(block),
+                Paragraph::new(body)
+                    .scroll((self.card_scroll, 0))
+                    .block(block),
                 area,
             );
         }
@@ -1000,10 +1014,11 @@ const LOCAL_COMMANDS: [(&str, &str); 6] = [
     ("exit", "quit"),
 ];
 
-const KEYS: [(&str, &str); 6] = [
+const KEYS: [(&str, &str); 7] = [
     ("Ctrl-O", "expand or collapse tool output and thinking"),
     ("Ctrl-G", "open the conversation in your editor"),
     ("Ctrl-S", "show or hide the session card"),
+    ("Alt-↑ / Alt-↓", "scroll the session card"),
     ("PgUp / PgDn", "scroll the log (the mouse wheel too)"),
     ("Ctrl-C", "quit"),
     ("Ctrl-D", "quit, when the message box is empty"),
@@ -1036,6 +1051,65 @@ fn gradient(stops: &[[u8; 3]], t: f32) -> Color {
     let (a, b) = (stops[i], stops[i + 1]);
     let mix = |k: usize| (a[k] as f32 + (b[k] as f32 - a[k] as f32) * f) as u8;
     Color::Rgb(mix(0), mix(1), mix(2))
+}
+
+// Greedy word wrap that keeps span styles. Continuation rows start `indent` columns in;
+// only a word wider than a whole row is broken mid-word.
+fn wrap_spans(spans: Vec<Span<'static>>, width: usize, indent: usize) -> Vec<Line<'static>> {
+    let new_row = |lines: &mut Vec<Line<'static>>, line: &mut Vec<Span<'static>>| {
+        lines.push(Line::from(std::mem::take(line)));
+        line.push(Span::raw(" ".repeat(indent)));
+    };
+    let mut lines = Vec::new();
+    let mut line = Vec::new();
+    let mut used = 0;
+    let mut fresh = true;
+    let mut gap = Span::default();
+    for span in spans {
+        let mut rest: &str = &span.content;
+        while !rest.is_empty() {
+            let trimmed = rest.trim_start();
+            if trimmed.len() < rest.len() {
+                gap = Span::styled(
+                    format!("{}{}", gap.content, &rest[..rest.len() - trimmed.len()]),
+                    span.style,
+                );
+                rest = trimmed;
+                continue;
+            }
+            let (word, tail) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
+            rest = tail;
+            let gap_width = if fresh { 0 } else { gap.width() };
+            let fits_a_row = word.width() <= width.saturating_sub(indent);
+            if !fresh && used + gap_width + word.width() > width && fits_a_row {
+                new_row(&mut lines, &mut line);
+                used = indent;
+                fresh = true;
+            }
+            let pending = std::mem::take(&mut gap);
+            if !fresh {
+                used += gap_width;
+                line.push(pending);
+            }
+            let mut row_start = if lines.is_empty() { 0 } else { indent };
+            let mut piece = String::new();
+            for c in word.chars() {
+                let w = c.width().unwrap_or(0);
+                if used + w > width && used > row_start {
+                    line.push(Span::styled(std::mem::take(&mut piece), span.style));
+                    new_row(&mut lines, &mut line);
+                    used = indent;
+                    row_start = indent;
+                }
+                piece.push(c);
+                used += w;
+            }
+            line.push(Span::styled(piece, span.style));
+            fresh = false;
+        }
+    }
+    lines.push(Line::from(line));
+    lines
 }
 
 fn truncate_chars_left(s: &str, max: usize) -> String {
@@ -1487,7 +1561,7 @@ mod tests {
     fn the_card_is_a_right_side_panel_with_logo_metadata_peers_and_mcp() {
         let mut app = card_app();
         app.push(LogEntry::Info("log line under the card".into()));
-        let buf = draw(&mut app, 120, 40);
+        let buf = draw(&mut app, 120, 50);
         let rows = rows_of(&buf);
         // 35% of 120 is 42, so the 44-column minimum wins.
         let left: Vec<String> = rows.iter().map(|r| r.chars().take(76).collect()).collect();
@@ -1515,7 +1589,9 @@ mod tests {
             "git       main",
             "worker  supervised",
             "session   worker-session-id",
-            "task      fix the flaky tests in the re…",
+            "task      fix the flaky tests in the",
+            "          relay crate and report back",
+            "          second line",
             "alice  unsupervised",
             "xerj  loaded",
             "everything  not loaded",
@@ -1523,7 +1599,97 @@ mod tests {
         ] {
             assert!(text.contains(needle), "{needle} missing:\n{text}");
         }
-        assert!(!text.contains("second line"), "{text}");
+        assert!(!text.contains("more"), "everything fits: {text}");
+    }
+
+    #[test]
+    fn an_overflowing_card_clamps_its_scroll_and_marks_the_hidden_side() {
+        let mut app = card_app();
+        let card = |app: &mut App| -> Vec<String> {
+            rows_of(&draw(app, 120, 30))
+                .iter()
+                .map(|r| r.chars().skip(76).collect())
+                .collect()
+        };
+        let rows = card(&mut app);
+        assert!(rows[0].starts_with("╭Session──"), "{}", rows[0]);
+        assert!(rows[25].starts_with("╰↓ more──"), "{}", rows[25]);
+
+        app.card_scroll = u16::MAX;
+        let rows = card(&mut app);
+        assert!(
+            app.card_scroll > 0 && app.card_scroll < 100,
+            "{}",
+            app.card_scroll
+        );
+        assert!(rows[0].ends_with("↑ more╮"), "{}", rows[0]);
+        assert!(rows[25].starts_with("╰───"), "{}", rows[25]);
+        assert!(rows[24].contains("everything  not loaded"), "{}", rows[24]);
+    }
+
+    fn wrapped(spans: Vec<Span<'static>>, width: usize, indent: usize) -> Vec<String> {
+        wrap_spans(spans, width, indent)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn card_rows_wrap_at_words_under_the_value_column() {
+        let row = |value: &str| vec![Span::raw("task      "), Span::raw(value.to_string())];
+        assert_eq!(
+            wrapped(row("alpha beta gamma delta"), 20, LABEL_WIDTH),
+            ["task      alpha beta", "          gamma", "          delta"]
+        );
+
+        let words: Vec<String> = (0..40).map(|i| format!("word{i}")).collect();
+        let rows = wrapped(row(&words.join(" ")), 30, LABEL_WIDTH);
+        assert!(rows.len() > 5);
+        for r in &rows[1..] {
+            assert!(
+                r.starts_with("          ") && !r[10..].starts_with(' '),
+                "{r}"
+            );
+        }
+        assert!(rows.iter().all(|r| r.chars().count() <= 30), "{rows:#?}");
+        let back: Vec<&str> = rows
+            .iter()
+            .flat_map(|r| r.split_whitespace())
+            .skip(1)
+            .collect();
+        assert_eq!(back, words);
+
+        assert_eq!(
+            wrapped(
+                vec![
+                    Span::raw("id        "),
+                    Span::raw("0193f6a2-7c1e-7d2b-9a4f-3e5b8c1d2f60"),
+                ],
+                30,
+                LABEL_WIDTH
+            ),
+            [
+                "id        0193f6a2-7c1e-7d2b-9",
+                "          a4f-3e5b8c1d2f60"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_wrapped_peer_header_hangs_by_two_and_keeps_its_styles() {
+        let style = Style::default().fg(Color::Green);
+        let lines = wrap_spans(
+            vec![
+                Span::raw("a-very-long-peer-name"),
+                Span::raw("  "),
+                Span::styled("unsupervised", style),
+            ],
+            24,
+            2,
+        );
+        let rows: Vec<String> = lines.iter().map(ToString::to_string).collect();
+        assert_eq!(rows, ["a-very-long-peer-name", "  unsupervised"]);
+        assert_eq!(lines[1].spans.last().unwrap().style, style);
     }
 
     #[test]

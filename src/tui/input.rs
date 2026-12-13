@@ -1,5 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use edtui::EditorMode;
+use ratatui::layout::Position;
 use tokio::sync::mpsc;
 
 use crate::core::store::InputMode;
@@ -317,6 +318,7 @@ impl App {
     // Keys nudge keeps in both input modes. Returns whether the key was taken.
     fn handle_global_key(&mut self, key: KeyEvent, ui_tx: &mpsc::Sender<UiEvent>) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Char('d') if ctrl && self.input_is_empty() => {
                 let _ = ui_tx.try_send(UiEvent::Quit);
@@ -329,7 +331,16 @@ impl App {
             KeyCode::Char('g') | KeyCode::Char('G') if ctrl => {
                 self.view_requested = true;
             }
-            KeyCode::Char('s') if ctrl => self.card_open = !self.card_open,
+            KeyCode::Char('s') if ctrl => {
+                self.card_open = !self.card_open;
+                self.card_scroll = 0;
+            }
+            KeyCode::Up if alt && self.card_open => {
+                self.card_scroll = self.card_scroll.saturating_sub(1);
+            }
+            KeyCode::Down if alt && self.card_open => {
+                self.card_scroll = self.card_scroll.saturating_add(1);
+            }
             // Vim keeps Esc until it is in normal mode, so leaving insert mode still works.
             KeyCode::Esc
                 if self.card_open
@@ -484,6 +495,19 @@ impl App {
                 }
                 MouseEventKind::ScrollDown => {
                     pending.scroll = pending.scroll.saturating_add(3);
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        if self.card_open && self.card_area.contains(Position::new(ev.column, ev.row)) {
+            match ev.kind {
+                MouseEventKind::ScrollUp => {
+                    self.card_scroll = self.card_scroll.saturating_sub(3);
+                    return true;
+                }
+                MouseEventKind::ScrollDown => {
+                    self.card_scroll = self.card_scroll.saturating_add(3);
                     return true;
                 }
                 _ => return false,
@@ -971,6 +995,7 @@ mod tests {
             "Ctrl-O",
             "Ctrl-G",
             "Ctrl-S",
+            "Alt-↑ / Alt-↓",
             "PgUp / PgDn",
             "Esc close",
         ] {
@@ -1463,6 +1488,68 @@ mod tests {
         app.handle_key(press(KeyCode::Esc), &tx);
         assert!(!app.help_open);
         assert!(app.card_open);
+    }
+
+    #[test]
+    fn the_wheel_over_the_card_scrolls_the_card_and_elsewhere_the_log() {
+        let wheel = |kind, column| MouseEvent {
+            kind,
+            column,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        };
+        let mut app = test_app();
+        app.card_open = true;
+        app.card_area = ratatui::layout::Rect::new(76, 0, 44, 36);
+        app.scroll = 20;
+        app.handle_mouse(wheel(MouseEventKind::ScrollDown, 80));
+        assert_eq!((app.card_scroll, app.scroll), (3, 20));
+        app.handle_mouse(wheel(MouseEventKind::ScrollUp, 80));
+        assert_eq!((app.card_scroll, app.scroll), (0, 20));
+        app.handle_mouse(wheel(MouseEventKind::ScrollUp, 10));
+        assert_eq!((app.card_scroll, app.scroll), (0, 17));
+        app.card_open = false;
+        app.handle_mouse(wheel(MouseEventKind::ScrollDown, 80));
+        assert_eq!((app.card_scroll, app.scroll), (0, 20));
+    }
+
+    #[tokio::test]
+    async fn alt_arrows_scroll_the_open_card_and_it_reopens_at_the_top() {
+        let alt = |code| KeyEvent::new(code, KeyModifiers::ALT);
+        let mut app = test_app();
+        app.history = vec!["older".into()];
+        let (tx, _rx) = mpsc::channel(4);
+        app.handle_key(ctrl('s'), &tx);
+        app.handle_key(alt(KeyCode::Up), &tx);
+        assert_eq!(app.card_scroll, 0);
+        app.handle_key(alt(KeyCode::Down), &tx);
+        app.handle_key(alt(KeyCode::Down), &tx);
+        app.handle_key(alt(KeyCode::Up), &tx);
+        assert_eq!(app.card_scroll, 1);
+        assert_eq!(
+            app.input, "",
+            "Alt-arrows don't recall history while the card is open"
+        );
+        app.handle_key(press(KeyCode::Up), &tx);
+        assert_eq!(app.input, "older", "plain Up still does");
+
+        app.handle_key(alt(KeyCode::Down), &tx);
+        app.handle_key(ctrl('s'), &tx);
+        app.handle_key(ctrl('s'), &tx);
+        assert_eq!(app.card_scroll, 0);
+    }
+
+    #[tokio::test]
+    async fn vim_alt_arrows_scroll_the_card_without_touching_the_editor() {
+        let alt = |code| KeyEvent::new(code, KeyModifiers::ALT);
+        let mut app = vim_app();
+        let (tx, _rx) = mpsc::channel(4);
+        type_keys(&mut app, "hi", &tx);
+        app.handle_key(ctrl('s'), &tx);
+        app.handle_key(alt(KeyCode::Down), &tx);
+        assert_eq!(app.card_scroll, 1);
+        assert_eq!(vim_text(&app), "hi");
+        assert_eq!(vim_mode(&app), edtui::EditorMode::Insert);
     }
 
     #[tokio::test]

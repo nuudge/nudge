@@ -1,3 +1,5 @@
+use ratatui::layout::Rect;
+
 use crate::core::events::{CommandInfo, McpServerInfo, ModelInfo, PeerInfo};
 use crate::core::store::InputMode;
 use crate::core::{HandoffStatus, SenderRole, SessionChoice};
@@ -96,6 +98,9 @@ pub(super) struct App {
     pub(super) commands: Vec<CommandInfo>,
     pub(super) help_open: bool,
     pub(super) card_open: bool,
+    pub(super) card_scroll: u16,
+    // Where the card was last drawn, so the wheel over it scrolls the card.
+    pub(super) card_area: Rect,
     pub(super) mcp: Vec<McpServerInfo>,
     pub(super) peers: Vec<PeerInfo>,
     // (rows, selected); opened by the daemon's reply to a bare /connect-peer.
@@ -198,6 +203,8 @@ impl App {
             commands: Vec::new(),
             help_open: false,
             card_open: false,
+            card_scroll: 0,
+            card_area: Rect::default(),
             mcp: Vec::new(),
             peers: Vec::new(),
             session_picker: None,
