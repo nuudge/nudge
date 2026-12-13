@@ -735,6 +735,7 @@ pub(crate) struct BareBroker {
     pub agent_tx: mpsc::Sender<AgentEvent>,
     pub loop_ui_rx: mpsc::Receiver<LoopInput>,
     pub task: JoinHandle<()>,
+    pub multi_driver: Arc<AtomicBool>,
 }
 
 #[cfg(test)]
@@ -742,18 +743,20 @@ pub(crate) fn spawn_bare_broker(seed: Vec<ControllerEvent>) -> BareBroker {
     let (loop_ui_tx, loop_ui_rx) = mpsc::channel(CHANNEL_CAPACITY);
     let (agent_tx, loop_agent_rx) = mpsc::channel(CHANNEL_CAPACITY);
     let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+    let multi_driver = Arc::new(AtomicBool::new(false));
     let task = tokio::spawn(broker(
         loop_ui_tx,
         loop_agent_rx,
         ctl_rx,
         seed,
-        Arc::new(AtomicBool::new(false)),
+        multi_driver.clone(),
     ));
     BareBroker {
         handle: BrokerHandle { ctl_tx },
         agent_tx,
         loop_ui_rx,
         task,
+        multi_driver,
     }
 }
 
@@ -1013,16 +1016,13 @@ mod tests {
     // The trailing AssistantText proves the agent's stream skipped the Notice, not stalled.
     #[tokio::test]
     async fn notices_are_withheld_from_agent_controllers() {
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: loop_agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut human, _h_ui) = try_attach(&ctl_tx).await;
         let (mut agent, _a_ui) = try_attach_agent(&ctl_tx).await;
@@ -1054,16 +1054,14 @@ mod tests {
 
     #[tokio::test]
     async fn quit_is_gated_to_human_clients() {
-        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            mut loop_ui_rx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut agent, a_ui) = try_attach_agent(&ctl_tx).await;
         let (_human, h_ui) = try_attach(&ctl_tx).await;
@@ -1087,16 +1085,13 @@ mod tests {
     // Otherwise a child could rubber-stamp its parent's gate under first-responder-wins.
     #[tokio::test]
     async fn agent_peer_cannot_answer_permissions_but_human_can() {
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: loop_agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut agent, a_ui) = try_attach_with(&ctl_tx, ClientProfile::agent_peer()).await;
         let (mut human, h_ui) = try_attach(&ctl_tx).await;
@@ -1147,16 +1142,13 @@ mod tests {
 
     #[tokio::test]
     async fn supervisor_can_answer_permissions() {
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: loop_agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut supervisor, s_ui) = try_attach_with(&ctl_tx, ClientProfile::supervisor()).await;
 
@@ -1208,16 +1200,13 @@ mod tests {
             mcp: Vec::new(),
             peers: Vec::new(),
         }];
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            seed,
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(seed);
+        let ctl_tx = handle.ctl_tx;
 
         let (mut human, _h_ui) = try_attach(&ctl_tx).await;
         let (mut agent, _a_ui) = try_attach_agent(&ctl_tx).await;
@@ -1247,16 +1236,14 @@ mod tests {
 
     #[tokio::test]
     async fn commands_are_gated_by_profile() {
-        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            mut loop_ui_rx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut agent, a_ui) = try_attach_agent(&ctl_tx).await;
         let (_human, h_ui) = try_attach(&ctl_tx).await;
@@ -1288,16 +1275,14 @@ mod tests {
     // /auto pre-approves Spawn prompts, so it needs more than command rights.
     #[tokio::test]
     async fn auto_needs_the_right_to_answer_permissions() {
-        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            mut loop_ui_rx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut peer, p_ui) = try_attach_with(&ctl_tx, ClientProfile::agent()).await;
         let (_human, h_ui) = try_attach(&ctl_tx).await;
@@ -1339,16 +1324,14 @@ mod tests {
     // supervising parent may switch it on.
     #[tokio::test]
     async fn yolo_is_refused_from_peers_and_supervisors() {
-        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            mut loop_ui_rx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         for profile in [ClientProfile::agent(), ClientProfile::supervisor()] {
             let (mut client, ui) = try_attach_with(&ctl_tx, profile).await;
@@ -1380,16 +1363,14 @@ mod tests {
 
     #[tokio::test]
     async fn watch_only_cannot_send_messages_but_still_observes() {
-        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            mut loop_ui_rx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut watcher, w_ui) = try_attach_with(&ctl_tx, ClientProfile::watch_only()).await;
         let (_driver, d_ui) = try_attach(&ctl_tx).await;
@@ -1423,16 +1404,14 @@ mod tests {
 
     #[tokio::test]
     async fn forwards_echoes_and_correlates_permission() {
-        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: loop_agent_tx,
+            mut loop_ui_rx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut a_events, a_ui_tx) = try_attach(&ctl_tx).await;
 
@@ -1494,16 +1473,13 @@ mod tests {
 
     #[tokio::test]
     async fn fan_out_reaches_all_controllers() {
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: loop_agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut a, _a_ui) = try_attach(&ctl_tx).await;
         let (mut b, _b_ui) = try_attach(&ctl_tx).await;
@@ -1521,16 +1497,14 @@ mod tests {
 
     #[tokio::test]
     async fn either_controller_drives_all_see_echo() {
-        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            mut loop_ui_rx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut a, a_ui) = try_attach(&ctl_tx).await;
         let (mut b, _b_ui) = try_attach(&ctl_tx).await;
@@ -1556,16 +1530,14 @@ mod tests {
 
     #[tokio::test]
     async fn user_message_echo_is_attributed_to_sender() {
-        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            mut loop_ui_rx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut a, a_ui) = try_attach_as(&ctl_tx, "alice").await;
         let (mut b, _b_ui) = try_attach_as(&ctl_tx, "bob").await;
@@ -1599,16 +1571,13 @@ mod tests {
 
     #[tokio::test]
     async fn permission_first_responder_wins() {
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: loop_agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut a, a_ui) = try_attach(&ctl_tx).await;
         let (mut b, b_ui) = try_attach(&ctl_tx).await;
@@ -1669,16 +1638,13 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_one_controller_keeps_the_rest() {
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: loop_agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (a, a_ui) = try_attach(&ctl_tx).await;
         let (mut b, _b_ui) = try_attach(&ctl_tx).await;
@@ -1704,16 +1670,14 @@ mod tests {
 
     #[tokio::test]
     async fn slow_controller_does_not_block_others_or_the_loop() {
-        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: loop_agent_tx,
+            mut loop_ui_rx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         // Bound but never drained.
         let (_a_slow, _a_ui) = try_attach(&ctl_tx).await;
@@ -1747,16 +1711,13 @@ mod tests {
 
     #[tokio::test]
     async fn late_attach_replays_with_others_present() {
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: loop_agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut a, _a_ui) = try_attach(&ctl_tx).await;
         loop_agent_tx
@@ -1794,17 +1755,14 @@ mod tests {
 
     #[tokio::test]
     async fn multi_driver_flips_on_second_distinct_driving_attach() {
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let multi = Arc::new(AtomicBool::new(false));
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            multi.clone(),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            task: broker_task,
+            multi_driver: multi,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (_a, _a_ui) = try_attach_as(&ctl_tx, "alice").await;
         assert!(!multi.load(Ordering::Relaxed), "one driver → solo");
@@ -1840,17 +1798,14 @@ mod tests {
                 role: SenderRole::Supervisor,
             },
         ];
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let multi = Arc::new(AtomicBool::new(false));
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            seed,
-            multi.clone(),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            task: broker_task,
+            multi_driver: multi,
+            ..
+        } = spawn_bare_broker(seed);
+        let ctl_tx = handle.ctl_tx;
 
         // The flag is set before the select loop; one attach round-trip proves it ran.
         let (_a, _a_ui) = try_attach(&ctl_tx).await;
