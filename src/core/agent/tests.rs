@@ -324,13 +324,15 @@ fn mk_io(
     ui_rx: mpsc::UnboundedReceiver<LoopInput>,
     agent_tx: mpsc::Sender<AgentEvent>,
     peers: PeerSet,
-    peer_register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
+    register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
 ) -> AgentIo {
+    let (checkins, checkin_rx) = mpsc::unbounded_channel();
+    pump_peers(peers.clone(), register_rx, agent_tx.downgrade(), checkins);
     AgentIo {
         ui_rx,
+        checkin_rx,
         agent_tx,
         peers,
-        peer_register_rx,
         peer_factory: None,
         peer_dialer: None,
         session_lister: None,
@@ -338,6 +340,58 @@ fn mk_io(
         multi_driver: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         state: fixed_state(SessionMode::Normal),
     }
+}
+
+// The broker's peer half for a loop driven without a broker: it reads the edges,
+// narrates, registers, and hands check-ins over after their notice. Ends with the loop.
+fn pump_peers(
+    peers: PeerSet,
+    mut register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
+    agent_tx: mpsc::WeakSender<AgentEvent>,
+    checkins: mpsc::UnboundedSender<super::supervision::CheckIn>,
+) {
+    use super::supervision::{recv_registration, supervise_peer_event, take_registration};
+    use crate::core::peer::{PeerSignal, PeerStreams};
+
+    let mut streams = PeerStreams::new(peers.clone());
+    tokio::spawn(async move {
+        loop {
+            let (events, checkin) = tokio::select! {
+                // The loop dropped its check-in receiver: it ended.
+                _ = checkins.closed() => return,
+                signal = streams.next() => match signal {
+                    PeerSignal::RosterChanged => (
+                        vec![AgentEvent::Capabilities {
+                            commands: Vec::new(),
+                            models: Vec::new(),
+                            mcp: Vec::new(),
+                            peers: peers.infos(),
+                        }],
+                        None,
+                    ),
+                    PeerSignal::Event(pid, ev) => supervise_peer_event(&peers, pid, ev),
+                },
+                reg = recv_registration(&mut register_rx) => match reg {
+                    Some(reg) => (vec![take_registration(reg, &peers)], None),
+                    None => {
+                        register_rx = None;
+                        (Vec::new(), None)
+                    }
+                },
+            };
+            let Some(tx) = agent_tx.upgrade() else {
+                return;
+            };
+            for ev in events {
+                if tx.send(ev).await.is_err() {
+                    return;
+                }
+            }
+            if let Some(checkin) = checkin {
+                let _ = checkins.send(checkin);
+            }
+        }
+    });
 }
 
 // The loop's Controller, plus far ends to inject peer events and see what the loop sends.
@@ -658,7 +712,7 @@ async fn supervised_check_in_is_steered_to_approval() {
         seen_tools: seen_tools.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
@@ -781,7 +835,7 @@ async fn steering_deny_redirects_the_peer() {
         seen_tools: seen_tools.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
@@ -835,7 +889,7 @@ async fn steering_escalates_to_the_human() {
         seen_tools: seen_tools.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
@@ -923,7 +977,7 @@ async fn steering_without_verdict_retries_then_escalates() {
         seen_tools: seen_tools.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
@@ -992,7 +1046,7 @@ async fn steering_retries_a_missing_verdict() {
         seen_tools: seen_tools.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
@@ -1039,7 +1093,7 @@ async fn unsupervised_check_in_is_not_answered() {
     let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(PeerRegistration::new(peer_ctrl, agent_who("parent-1")));
 
@@ -1087,7 +1141,7 @@ async fn unsupervised_check_in_is_not_answered() {
 
 #[tokio::test]
 async fn relayed_peer_content_is_kept_out_of_the_log() {
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
     peers.register(PeerRegistration::forward(
         peer_ctrl,
@@ -1095,7 +1149,6 @@ async fn relayed_peer_content_is_kept_out_of_the_log() {
         true,
     ));
     let pid = peers.find("child-1").unwrap().unwrap();
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
 
     for ev in [
         ControllerEvent::AssistantText {
@@ -1112,9 +1165,9 @@ async fn relayed_peer_content_is_kept_out_of_the_log() {
             summary: "rm -rf build".into(),
         },
     ] {
-        super::supervision::supervise_peer_event(&mut peers, &agent_tx, pid, Some(ev)).await;
-        match agent_rx.try_recv() {
-            Ok(AgentEvent::Notice { log, .. }) => assert!(!log),
+        let (notices, _) = super::supervision::supervise_peer_event(&peers, pid, Some(ev));
+        match notices.as_slice() {
+            [AgentEvent::Notice { log, .. }] => assert!(!log),
             other => panic!("expected a Notice, got {other:?}"),
         }
     }
@@ -1134,7 +1187,7 @@ async fn dismiss_peer_drops_the_supervised_edge() {
         seen_tools: seen_tools.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, _peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
@@ -1248,7 +1301,7 @@ async fn dismiss_refuses_an_unsupervised_peer() {
         seen_tools: seen_tools.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (parent_ctrl, parent_ev, _parent_ui) = fake_peer();
     peers.register(PeerRegistration::new(parent_ctrl, agent_who("parent-1")));
     // A supervised peer must exist for the DismissPeer schema to be offered at all.
@@ -1507,7 +1560,7 @@ async fn message_peer_tool_drives_the_named_peer() {
         seen_tools: seen_tools.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, _peer_ev, mut peer_ui) = fake_peer();
     peers.register(PeerRegistration::new(peer_ctrl, agent_who("child-1")));
 
@@ -1569,7 +1622,7 @@ async fn message_peer_unknown_name_lists_roster() {
         seen_tools: seen_tools.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
     peers.register(PeerRegistration::new(peer_ctrl, agent_who("child-1")));
 
@@ -1724,7 +1777,7 @@ async fn reviving_a_held_child_reuses_its_edge_without_the_factory() {
         seen_messages: seen_messages.clone(),
         seen_tools: Default::default(),
     };
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (held, _held_ev, mut held_ui) = fake_peer();
     peers.register(supervised_reg(held, session_who("child-sess")));
     let (unused, _unused_ev, _unused_ui) = fake_peer();
@@ -1807,16 +1860,8 @@ async fn spawn_tool_gates_then_registers_the_child() {
         session,
         Vec::new(),
         AgentIo {
-            ui_rx,
-            agent_tx,
-            peers: PeerSet::default(),
-            peer_register_rx: None,
             peer_factory: Some(stub_factory(slot)),
-            peer_dialer: None,
-            session_lister: None,
-            self_handle: crate::core::host::spawn_bare_broker(Vec::new()).handle,
-            multi_driver: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            state: fixed_state(SessionMode::Normal),
+            ..mk_io(ui_rx, agent_tx, PeerSet::default(), None)
         },
     ));
 
@@ -2131,7 +2176,7 @@ async fn provider_error_midturn_leaves_no_phantom_log_entry() {
 #[tokio::test]
 async fn steering_failure_leaves_no_checkin_in_the_log() {
     let (session, dir) = mk_session();
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
@@ -2314,7 +2359,7 @@ async fn peers_command_reports_the_roster() {
     let (session, dir) = mk_session();
     let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
     let task = tokio::spawn(run_agent(
@@ -2383,59 +2428,46 @@ async fn peers_command_with_no_peers_says_so() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+// The broker reads the edges live, so the roster in Capabilities follows a registration
+// and a disconnect without the loop doing anything.
 #[tokio::test]
 async fn peer_change_reemits_capabilities_roster() {
-    let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let (reg_tx, reg_rx) = mpsc::unbounded_channel();
-    let task = tokio::spawn(run_agent(
-        mk_cfg(),
-        FakeProvider,
-        FakeBackend,
-        session,
-        Vec::new(),
-        mk_io(ui_rx, agent_tx, PeerSet::default(), Some(reg_rx)),
-    ));
+    let mcp = FakeMcp::with_permits(0);
+    let (host, mut ctrl, dir) = live_mcp(FakeProvider, mcp, Some(reg_rx)).await;
 
     let (peer_ctrl, peer_ev, _peer_ui) = fake_peer();
     reg_tx
         .send(PeerRegistration::new(peer_ctrl, agent_who("child-1")))
         .unwrap();
-    // Registration emits a connect Notice before the roster.
-    let mut saw_roster = false;
-    for _ in 0..4 {
-        match agent_rx.recv().await {
-            Some(AgentEvent::PeerRoster { peers }) => {
-                assert_eq!(peers.len(), 1);
-                assert_eq!(peers[0].name, "child-1");
-                assert!(!peers[0].supervised);
-                saw_roster = true;
-                break;
-            }
-            Some(_) => continue,
-            None => break,
+    next_event(&mut ctrl, notice_with("connected to peer child-1")).await;
+    match next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::Capabilities { .. })
+    })
+    .await
+    {
+        ControllerEvent::Capabilities { peers, .. } => {
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0].name, "child-1");
+            assert!(!peers[0].supervised);
         }
+        _ => unreachable!(),
     }
-    assert!(saw_roster, "expected a roster after registration");
 
     drop(peer_ev);
-    let mut saw_empty_roster = false;
-    for _ in 0..4 {
-        match agent_rx.recv().await {
-            Some(AgentEvent::PeerRoster { peers }) => {
-                assert!(peers.is_empty(), "roster empties after the reap");
-                saw_empty_roster = true;
-                break;
-            }
-            Some(_) => continue,
-            None => break,
+    next_event(&mut ctrl, notice_with("[peer child-1] disconnected")).await;
+    match next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::Capabilities { .. })
+    })
+    .await
+    {
+        ControllerEvent::Capabilities { peers, .. } => {
+            assert!(peers.is_empty(), "roster empties after the disconnect")
         }
+        _ => unreachable!(),
     }
-    assert!(saw_empty_roster, "expected a roster re-report after reap");
 
-    ui_tx.send((None, UiEvent::Quit)).unwrap();
-    task.await.unwrap().unwrap();
+    host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -2443,7 +2475,7 @@ async fn peer_change_reemits_capabilities_roster() {
 fn roster_system_text_lists_held_peers() {
     use super::peer_tools::roster_system_text;
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     assert!(roster_system_text(&peers).is_none(), "peerless → no block");
 
     let (a_ctrl, _a_ev, _a_ui) = fake_peer();
@@ -2724,7 +2756,7 @@ fn child_of_spawner() -> (
     mpsc::UnboundedSender<ControllerEvent>,
     mpsc::Receiver<UiEvent>,
 ) {
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, peer_ui) = fake_peer();
     peers.register(PeerRegistration::back(
         peer_ctrl,
@@ -3249,7 +3281,7 @@ async fn auto_mode_never_prompts_the_human() {
         seen_tools,
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
@@ -3320,7 +3352,7 @@ async fn auto_mode_deny_without_message_tells_the_child_to_skip_and_report() {
         seen_tools,
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
@@ -3371,7 +3403,7 @@ async fn auto_mode_unjudged_check_in_is_skipped_not_escalated() {
         seen_tools,
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
@@ -3426,7 +3458,7 @@ async fn auto_mode_unjudged_check_in_is_skipped_not_escalated() {
 
 #[test]
 fn auto_mode_respond_to_peer_offers_no_escalate() {
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
     let verdicts = |auto| {
@@ -3631,7 +3663,7 @@ async fn yolo_mode_check_in_carries_the_yolo_block_and_can_escalate() {
         seen_system: seen_system.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
@@ -4377,7 +4409,7 @@ async fn bare_connect_peer(
 
 #[tokio::test]
 async fn bare_connect_peer_lists_other_sessions_and_marks_connected_ones() {
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (ctrl, _ev, _ui) = fake_peer();
     peers.register(PeerRegistration::new(
         ctrl,
@@ -4564,7 +4596,7 @@ impl Provider for DisconnectingProvider {
 #[tokio::test]
 async fn message_to_a_peer_gone_mid_turn_fails_and_the_peer_is_reaped() {
     let (session, dir) = mk_session();
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, _peer_ev, peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -4639,7 +4671,7 @@ async fn message_to_a_peer_gone_mid_turn_fails_and_the_peer_is_reaped() {
 #[tokio::test]
 async fn a_reference_to_a_dropped_peer_says_it_disconnected() {
     let self_handle = crate::core::host::spawn_bare_broker(Vec::new()).handle;
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     for name in ["gone", "dismissed"] {
         let (ctrl, _ev, _ui) = fake_peer();
         peers.register(supervised_reg(ctrl, agent_who(name)));
@@ -4647,14 +4679,14 @@ async fn a_reference_to_a_dropped_peer_says_it_disconnected() {
     let gone = peers.find("gone").unwrap().unwrap();
     peers.disconnect(gone);
     let dismissed = serde_json::json!({"peer": "dismissed"});
-    super::peer_tools::execute("DismissPeer", &dismissed, &mut peers, &None, &self_handle)
+    super::peer_tools::execute("DismissPeer", &dismissed, &peers, &None, &self_handle)
         .await
         .unwrap();
 
     for tool in ["MessagePeer", "DismissPeer"] {
-        let mut error = async |peer: &str| {
+        let error = async |peer: &str| {
             let input = serde_json::json!({"peer": peer, "message": "hi"});
-            super::peer_tools::execute(tool, &input, &mut peers, &None, &self_handle)
+            super::peer_tools::execute(tool, &input, &peers, &None, &self_handle)
                 .await
                 .unwrap_err()
                 .to_string()

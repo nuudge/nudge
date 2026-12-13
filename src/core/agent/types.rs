@@ -7,8 +7,10 @@ use crate::core::control::SessionMeta;
 use crate::core::events::{AgentEvent, UiEvent};
 use crate::core::host::BrokerHandle;
 use crate::core::identity::Author;
-use crate::core::peer::{PeerDialer, PeerFactory, PeerRegistration, PeerSet, SessionLister};
+use crate::core::peer::{PeerDialer, PeerFactory, PeerSet, SessionLister};
 use crate::llm::SystemBlock;
+
+use super::supervision::CheckIn;
 
 pub struct AgentConfig {
     pub max_tokens: u32,
@@ -48,17 +50,18 @@ pub trait Backend {
 // the loop can trust it. `None` marks broker-internal sends such as the final Quit.
 pub type LoopInput = (Option<Author>, UiEvent);
 
-// `peers` are agents this loop is a client of; `peer_register_rx` delivers ones added at
-// runtime (e.g. a spawned child).
+// `peers` is shared with the broker, which reads every edge's events and registers the
+// edges added at runtime (e.g. a dialed peer).
 pub struct AgentIo {
     pub ui_rx: mpsc::UnboundedReceiver<LoopInput>,
+    // Supervised peers' permission requests, forwarded by the broker.
+    pub checkin_rx: mpsc::UnboundedReceiver<CheckIn>,
     pub agent_tx: mpsc::Sender<AgentEvent>,
     pub peers: PeerSet,
-    pub peer_register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
     // None = this agent may not spawn.
     pub peer_factory: Option<PeerFactory>,
     // None = this session may not dial peers (e.g. a spawned child). The dial runs
-    // spawned so the loop never blocks; the edge returns via `peer_register_rx`.
+    // spawned so the loop never blocks; the edge returns via the broker's registrar.
     pub peer_dialer: Option<PeerDialer>,
     // None = no session picker; set alongside `peer_dialer`.
     pub session_lister: Option<SessionLister>,

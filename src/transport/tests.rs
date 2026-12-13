@@ -11,7 +11,7 @@ use super::wire::{ClientFrame, ServerFrame};
 use super::{RelayClient, RelayLeg, SocketClient, bind_listener, run_relay_daemon, serve_socket};
 use crate::core::BrokerHandle;
 use crate::core::host::spawn_bare_broker;
-use crate::core::peer::{PeerRegistration, PeerSet, Registered};
+use crate::core::peer::{PeerRegistration, PeerSet, PeerStreams, Registered};
 use crate::core::{
     AgentEvent, ClientIdentity, ClientKind, ClientProfile, Controller, ControllerEvent, SenderRole,
     SessionHandle, UiEvent,
@@ -209,18 +209,20 @@ async fn socket_peer_of_a_human_attended_session_is_unsupervised() {
     );
     assert!(!peer_a.spawner, "a plain peer is not the target's spawner");
 
-    let mut peers_a = PeerSet::default();
-    let mut peers_b = PeerSet::default();
+    let peers_a = PeerSet::default();
+    let peers_b = PeerSet::default();
     peers_a.register(peer_b);
     peers_b.register(peer_a);
-    for (tx, peers, text) in [
-        (&bb_b.agent_tx, &mut peers_a, "from-b"),
-        (&bb_a.agent_tx, &mut peers_b, "from-a"),
+    let mut streams_a = PeerStreams::new(peers_a);
+    let mut streams_b = PeerStreams::new(peers_b);
+    for (tx, streams, text) in [
+        (&bb_b.agent_tx, &mut streams_a, "from-b"),
+        (&bb_a.agent_tx, &mut streams_b, "from-a"),
     ] {
         tx.send(AgentEvent::AssistantText { text: text.into() })
             .await
             .unwrap();
-        match timeout(Duration::from_secs(5), peers.recv())
+        match timeout(Duration::from_secs(5), streams.next_event())
             .await
             .expect("observe timeout")
         {
@@ -898,14 +900,16 @@ async fn duplex_peer_edge_mutual_drive_and_observe_over_one_socket() {
         "the target reports stalls up to its supervisor"
     );
 
-    let mut peers_a = PeerSet::default();
-    let mut peers_b = PeerSet::default();
+    let peers_a = PeerSet::default();
+    let peers_b = PeerSet::default();
     let Registered::Added(id_b) = peers_a.register(peer_b) else {
         unreachable!()
     };
     let Registered::Added(id_a) = peers_b.register(peer_a) else {
         unreachable!()
     };
+    let mut streams_a = PeerStreams::new(peers_a.clone());
+    let mut streams_b = PeerStreams::new(peers_b.clone());
 
     bb_b.agent_tx
         .send(AgentEvent::AssistantText {
@@ -913,7 +917,7 @@ async fn duplex_peer_edge_mutual_drive_and_observe_over_one_socket() {
         })
         .await
         .unwrap();
-    match timeout(Duration::from_secs(5), peers_a.recv())
+    match timeout(Duration::from_secs(5), streams_a.next_event())
         .await
         .expect("A observe timeout")
     {
@@ -952,7 +956,7 @@ async fn duplex_peer_edge_mutual_drive_and_observe_over_one_socket() {
         })
         .await
         .unwrap();
-    match timeout(Duration::from_secs(5), peers_b.recv())
+    match timeout(Duration::from_secs(5), streams_b.next_event())
         .await
         .expect("B observe timeout")
     {

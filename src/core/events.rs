@@ -80,11 +80,6 @@ pub enum AgentEvent {
     GitBranch {
         branch: Option<String>,
     },
-    // The loop's peers after a change; the broker folds them into `Capabilities`.
-    // Never reaches a controller.
-    PeerRoster {
-        peers: Vec<PeerInfo>,
-    },
     Capabilities {
         commands: Vec<CommandInfo>,
         models: Vec<ModelInfo>,

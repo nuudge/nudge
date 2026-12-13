@@ -2,10 +2,10 @@ use tokio::sync::mpsc;
 
 use crate::core::events::{AgentEvent, ControllerEvent};
 use crate::core::identity::{ClientIdentity, ClientKind};
-use crate::core::peer::{PeerId, PeerRegistration, PeerSet};
+use crate::core::peer::{PeerId, PeerRegistration, PeerSet, Registered};
 
 // Pends forever without a registrar, so the select arm stays quiet for a peerless session.
-pub(super) async fn recv_registration(
+pub(crate) async fn recv_registration(
     rx: &mut Option<mpsc::UnboundedReceiver<PeerRegistration>>,
 ) -> Option<PeerRegistration> {
     match rx {
@@ -40,67 +40,62 @@ pub(super) fn attribute_message(
     }
 }
 
-// A check-in is returned rather than handled: steering needs the whole loop state.
-pub(super) enum Observed {
-    Handled,
-    CheckIn(CheckIn),
-}
-
-pub(super) struct CheckIn {
+// A check-in is handed to the loop rather than handled here: steering needs its
+// conversation, so it runs there, between turns.
+pub(crate) struct CheckIn {
     pub pid: PeerId,
     pub tool_use_id: String,
     pub tool_name: String,
     pub summary: String,
 }
 
-// Only a supervised peer's permission requests are answered here; answering others would
-// let e.g. a child rubber-stamp its parent's gated calls via first-responder-wins.
-pub(super) async fn supervise_peer_event(
-    peers: &mut PeerSet,
-    agent_tx: &mpsc::Sender<AgentEvent>,
+// Runs in the broker on every peer event. Only a supervised peer's permission requests
+// become check-ins; answering others would let e.g. a child rubber-stamp its parent's
+// gated calls via first-responder-wins.
+pub(crate) fn supervise_peer_event(
+    peers: &PeerSet,
     pid: PeerId,
     ev: Option<ControllerEvent>,
-) -> Observed {
+) -> (Vec<AgentEvent>, Option<CheckIn>) {
     let name = peers.display_name(pid);
     match ev {
-        None => {
-            peers.disconnect(pid);
-            let _ = agent_tx
-                .send(AgentEvent::Notice {
+        // `None` from `disconnect`: the edge was dismissed or replaced, not lost.
+        None => match peers.disconnect(pid) {
+            Some(name) => (
+                vec![AgentEvent::Notice {
                     log: true,
                     text: format!("[peer {name}] disconnected"),
-                })
-                .await;
-            Observed::Handled
-        }
+                }],
+                None,
+            ),
+            None => (Vec::new(), None),
+        },
         Some(ControllerEvent::PermissionRequest {
             tool_use_id,
             tool_name,
             summary,
         }) => {
-            if peers.is_supervised(pid) {
-                tracing::info!(
-                    peer = %name,
-                    session = peers.session_id(pid).map(tracing::field::display),
-                    tool = %tool_name,
-                    tool_use_id = %tool_use_id,
-                    "check-in requested"
-                );
-                let _ = agent_tx
-                    .send(AgentEvent::Notice {
-                        log: false,
-                        text: format!("[peer {name}] checks in — {tool_name}: {summary}"),
-                    })
-                    .await;
-                Observed::CheckIn(CheckIn {
-                    pid,
-                    tool_use_id,
-                    tool_name,
-                    summary,
-                })
-            } else {
-                Observed::Handled
+            if !peers.is_supervised(pid) {
+                return (Vec::new(), None);
             }
+            tracing::info!(
+                peer = %name,
+                session = peers.session_id(pid).map(tracing::field::display),
+                tool = %tool_name,
+                tool_use_id = %tool_use_id,
+                "check-in requested"
+            );
+            let notice = AgentEvent::Notice {
+                log: false,
+                text: format!("[peer {name}] checks in — {tool_name}: {summary}"),
+            };
+            let checkin = CheckIn {
+                pid,
+                tool_use_id,
+                tool_name,
+                summary,
+            };
+            (vec![notice], Some(checkin))
         }
         Some(other) => {
             if let Some(line) = activity_line(&other) {
@@ -110,27 +105,60 @@ pub(super) async fn supervise_peer_event(
             // would flood this session's clients. Errors are rare and always surfaced.
             let narrate =
                 peers.is_supervised(pid) || matches!(other, ControllerEvent::Error { .. });
-            if narrate && let Some(text) = peer_notice(&name, &other) {
-                let (kind, tool) = match &other {
-                    ControllerEvent::AssistantText { .. } => ("text", None),
-                    ControllerEvent::ToolUseStart { name, .. } => ("tool_use", Some(name)),
-                    ControllerEvent::PermissionResolved { tool_name, .. } => {
-                        ("permission_resolved", Some(tool_name))
-                    }
-                    _ => ("error", None),
-                };
-                tracing::info!(
-                    peer = %name,
-                    session = peers.session_id(pid).map(tracing::field::display),
-                    kind,
-                    tool = tool.map(tracing::field::display),
-                    "peer activity"
-                );
-                let _ = agent_tx.send(AgentEvent::Notice { log: false, text }).await;
-            }
-            Observed::Handled
+            let Some(text) = narrate.then(|| peer_notice(&name, &other)).flatten() else {
+                return (Vec::new(), None);
+            };
+            let (kind, tool) = match &other {
+                ControllerEvent::AssistantText { .. } => ("text", None),
+                ControllerEvent::ToolUseStart { name, .. } => ("tool_use", Some(name)),
+                ControllerEvent::PermissionResolved { tool_name, .. } => {
+                    ("permission_resolved", Some(tool_name))
+                }
+                _ => ("error", None),
+            };
+            tracing::info!(
+                peer = %name,
+                session = peers.session_id(pid).map(tracing::field::display),
+                kind,
+                tool = tool.map(tracing::field::display),
+                "peer activity"
+            );
+            (vec![AgentEvent::Notice { log: false, text }], None)
         }
     }
+}
+
+// Resolves the "connecting…" line on both sides.
+pub(crate) fn take_registration(reg: PeerRegistration, peers: &PeerSet) -> AgentEvent {
+    let name = reg.who.name.clone();
+    let session = reg.who.session_id.clone();
+    let supervised = reg.supervised;
+    let registered = peers.register(reg);
+    tracing::info!(
+        peer = %name,
+        session = session.as_deref().map(tracing::field::display),
+        supervised,
+        outcome = match registered {
+            Registered::Added(_) => "added",
+            Registered::Replaced(_) => "replaced",
+            Registered::Rejected(_) => "rejected",
+        },
+        "peer edge registered"
+    );
+    let text = match registered {
+        Registered::Added(_) => format!("connected to peer {name}"),
+        Registered::Replaced(id) => format!(
+            "replaced the unsupervised edge to {} with a {} one",
+            peers.display_name(id),
+            peers.role(id)
+        ),
+        Registered::Rejected(id) => format!(
+            "already connected to {} ({})",
+            peers.display_name(id),
+            peers.role(id)
+        ),
+    };
+    AgentEvent::Notice { log: true, text }
 }
 
 // Unprefixed: the check-in header already names the peer.

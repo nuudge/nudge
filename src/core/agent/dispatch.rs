@@ -18,7 +18,7 @@ pub(super) async fn dispatch_tools<B: Backend>(
     cut_off: Option<&str>,
     agent_tx: &mpsc::Sender<AgentEvent>,
     backend: &mut B,
-    peers: &mut PeerSet,
+    peers: &PeerSet,
     factory: &Option<PeerFactory>,
     self_handle: &BrokerHandle,
     state: &watch::Receiver<SessionMeta>,

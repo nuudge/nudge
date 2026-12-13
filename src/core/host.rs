@@ -8,13 +8,16 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+use super::agent::supervision::{
+    CheckIn, recv_registration, supervise_peer_event, take_registration,
+};
 use super::agent::{AgentConfig, AgentIo, Backend, LoopInput, run_agent};
 use super::control::{
     ControlInit, ControlPlane, Outcome, ask_with, pre_approves_permissions, requests_session_picker,
 };
 use super::events::{AgentEvent, ControllerEvent, SenderRole, UiEvent};
 use super::identity::{Author, ClientIdentity, ClientKind};
-use super::peer::PeerWiring;
+use super::peer::{PeerRegistration, PeerSet, PeerSignal, PeerStreams, PeerWiring};
 use super::profile::{ClientProfile, CommandScope};
 use super::session::Session;
 use crate::llm::{Message, Provider};
@@ -144,12 +147,19 @@ impl SessionHost {
             control.store,
             control.mcp,
             control.models,
-            peers.initial_peers.infos(),
+            peers.initial_peers.clone(),
             session.id.clone(),
             session.cwd.clone(),
             peers.factory.is_some(),
             ask_with(provider.clone()),
         );
+        let (checkins, checkin_rx) = mpsc::unbounded_channel();
+        let broker_peers = BrokerPeers {
+            set: peers.initial_peers.clone(),
+            streams: PeerStreams::new(peers.initial_peers.clone()),
+            register_rx: peers.register_rx,
+            checkins,
+        };
 
         let agent_task = tokio::spawn(run_agent(
             cfg,
@@ -159,9 +169,9 @@ impl SessionHost {
             initial_messages,
             AgentIo {
                 ui_rx: loop_ui_rx,
+                checkin_rx,
                 agent_tx: loop_agent_tx,
                 peers: peers.initial_peers,
-                peer_register_rx: peers.register_rx,
                 peer_factory: peers.factory,
                 peer_dialer: peers.dialer,
                 session_lister: peers.lister,
@@ -181,6 +191,7 @@ impl SessionHost {
             multi_driver,
             plane,
             outcomes,
+            broker_peers,
         ));
 
         Self {
@@ -446,7 +457,7 @@ fn translate(ev: AgentEvent, pending: &mut HashMap<String, PendingPrompt>) -> Co
             ControllerEvent::Error { message }
         }
         AgentEvent::SessionPicker { sessions } => ControllerEvent::SessionPicker { sessions },
-        AgentEvent::GitBranch { .. } | AgentEvent::PeerRoster { .. } => {
+        AgentEvent::GitBranch { .. } => {
             unreachable!("the broker applies it to session state")
         }
     }
@@ -535,14 +546,38 @@ async fn recv_any_ui(
     }
 }
 
+// The broker's side of the peer edges: it reads every edge's events and registers the
+// edges added at runtime, so narration and disconnects are live mid-turn.
+struct BrokerPeers {
+    set: PeerSet,
+    streams: PeerStreams,
+    register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
+    // Check-ins wait for the loop's next idle moment.
+    checkins: mpsc::UnboundedSender<CheckIn>,
+}
+
+impl BrokerPeers {
+    // A child's return edge is queued alongside its task, so registrations are taken
+    // before any input is forwarded: the edge must be usable from the first request.
+    fn drain_registrations(&mut self) -> Vec<AgentEvent> {
+        let mut notices = Vec::new();
+        while let Some(reg) = self.register_rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
+            notices.push(take_registration(reg, &self.set));
+        }
+        notices
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn broker(
     loop_ui_tx: mpsc::UnboundedSender<LoopInput>,
     mut loop_agent_rx: mpsc::Receiver<AgentEvent>,
     mut ctl_rx: mpsc::UnboundedReceiver<HostCommand>,
     seed: Vec<ControllerEvent>,
     multi_driver: Arc<AtomicBool>,
-    mut control: ControlPlane,
+    control: ControlPlane,
     mut outcomes: mpsc::UnboundedReceiver<Outcome>,
+    mut peers: BrokerPeers,
 ) {
     let mut attached: HashMap<ControllerId, ControllerChannels> = HashMap::new();
     let mut next_id: ControllerId = 0;
@@ -631,10 +666,6 @@ async fn broker(
                             record(translate(ev, &mut pending), &mut buffer, &mut attached);
                         }
                     }
-                    Some(AgentEvent::PeerRoster { peers }) => {
-                        let ev = control.set_peers(peers);
-                        record(translate(ev, &mut pending), &mut buffer, &mut attached);
-                    }
                     Some(ev) => match translate(ev, &mut pending) {
                         // An empty list is reported by the loop's Notice instead.
                         ControllerEvent::SessionPicker { sessions } => {
@@ -655,6 +686,27 @@ async fn broker(
                     record(translate(ev, &mut pending), &mut buffer, &mut attached);
                 }
             }
+            signal = peers.streams.next() => match signal {
+                PeerSignal::RosterChanged => {
+                    record(translate(control.capabilities(), &mut pending), &mut buffer, &mut attached);
+                }
+                PeerSignal::Event(pid, ev) => {
+                    let (notices, checkin) = supervise_peer_event(&peers.set, pid, ev);
+                    for ev in notices {
+                        record(translate(ev, &mut pending), &mut buffer, &mut attached);
+                    }
+                    if let Some(checkin) = checkin {
+                        let _ = peers.checkins.send(checkin);
+                    }
+                }
+            },
+            reg = recv_registration(&mut peers.register_rx) => match reg {
+                Some(reg) => {
+                    let ev = take_registration(reg, &peers.set);
+                    record(translate(ev, &mut pending), &mut buffer, &mut attached);
+                }
+                None => peers.register_rx = None,
+            },
             (id, ui) = recv_any_ui(&mut attached) => {
                 match ui {
                     // First responder wins; a later answer finds nothing pending. The
@@ -701,6 +753,9 @@ async fn broker(
                                 refuse(c, "this client is watch-only and cannot send messages");
                             }
                         } else {
+                            for ev in peers.drain_registrations() {
+                                record(translate(ev, &mut pending), &mut buffer, &mut attached);
+                            }
                             let author = attached.get(&id).map(ControllerChannels::author);
                             let (sender, role) = author
                                 .as_ref()
@@ -829,12 +884,13 @@ pub(crate) fn spawn_bare_broker(seed: Vec<ControllerEvent>) -> BareBroker {
         name: None,
         branch: None,
     });
+    let peers = PeerSet::default();
     let (control, outcomes) = ControlPlane::new(
         state,
         store,
         Arc::new(NoMcp),
         Vec::new(),
-        Vec::new(),
+        peers.clone(),
         "bare".into(),
         "/bare".into(),
         false,
@@ -848,6 +904,12 @@ pub(crate) fn spawn_bare_broker(seed: Vec<ControllerEvent>) -> BareBroker {
         multi_driver.clone(),
         control,
         outcomes,
+        BrokerPeers {
+            set: peers.clone(),
+            streams: PeerStreams::new(peers),
+            register_rx: None,
+            checkins: mpsc::unbounded_channel().0,
+        },
     ));
     BareBroker {
         handle: BrokerHandle { ctl_tx },

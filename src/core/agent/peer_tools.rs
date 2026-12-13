@@ -289,7 +289,7 @@ pub(super) async fn wake_spawner(
         return;
     };
     let author_session = who.and_then(|a| a.who.session_id.as_deref());
-    if author_session.is_none() || author_session != peers.session_id(spawner) {
+    if author_session.is_none() || author_session != peers.session_id(spawner).as_deref() {
         return;
     }
     let reported = turn.iter().flat_map(|m| &m.content).any(|b| match b {
@@ -326,7 +326,7 @@ pub(super) async fn wake_spawner(
 pub(super) async fn execute(
     name: &str,
     input: &Value,
-    peers: &mut PeerSet,
+    peers: &PeerSet,
     factory: &Option<PeerFactory>,
     self_handle: &BrokerHandle,
 ) -> Result<String> {

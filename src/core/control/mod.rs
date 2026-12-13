@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch};
 
-use crate::core::events::{AgentEvent, ControllerEvent, McpServerInfo, ModelInfo, PeerInfo};
+use crate::core::events::{AgentEvent, ControllerEvent, McpServerInfo, ModelInfo};
+use crate::core::peer::PeerSet;
 use crate::core::session::{SessionMode, tilde_path};
 use crate::core::store::SessionStore;
 use crate::llm::{ContentBlock, Message, Provider, Request, Response};
@@ -102,8 +103,7 @@ pub(crate) struct ControlPlane {
     store: SessionStore,
     mcp: Arc<dyn McpControl>,
     models: Vec<ModelInfo>,
-    // The loop's roster as of its last report; peers live in the loop until they move here.
-    peers: Vec<PeerInfo>,
+    peers: PeerSet,
     session_id: String,
     cwd: PathBuf,
     // Auto and yolo mode delegate through Spawn, so a session that can't spawn can't use either.
@@ -119,7 +119,7 @@ impl ControlPlane {
         store: SessionStore,
         mcp: Arc<dyn McpControl>,
         models: Vec<ModelInfo>,
-        peers: Vec<PeerInfo>,
+        peers: PeerSet,
         session_id: String,
         cwd: PathBuf,
         can_spawn: bool,
@@ -180,18 +180,12 @@ impl ControlPlane {
         self.update(|s| s.branch = branch)
     }
 
-    // The loop reports its roster wherever it used to emit Capabilities itself.
-    pub(crate) fn set_peers(&mut self, peers: Vec<PeerInfo>) -> AgentEvent {
-        self.peers = peers;
-        self.capabilities()
-    }
-
-    fn capabilities(&self) -> AgentEvent {
+    pub(crate) fn capabilities(&self) -> AgentEvent {
         AgentEvent::Capabilities {
             commands: command::command_catalog(),
             models: self.models.clone(),
             mcp: self.mcp.catalog(),
-            peers: self.peers.clone(),
+            peers: self.peers.infos(),
         }
     }
 

@@ -3,9 +3,7 @@ use anyhow::Result;
 use super::events::{AgentEvent, UiEvent};
 use crate::core::host::BrokerHandle;
 use crate::core::identity::Author;
-use crate::core::peer::{
-    PeerDialer, PeerFactory, PeerRegistration, PeerSet, Registered, SessionLister,
-};
+use crate::core::peer::{PeerDialer, PeerFactory, PeerSet, SessionLister};
 use crate::core::session::{LoggedMessage, Session, SessionMode};
 use crate::llm::{
     CODE_EXECUTION_NOTICE, ContentBlock, Message, Provider, Request, WEB_FETCH_TOOL,
@@ -16,7 +14,7 @@ use crate::llm::{
 mod dispatch;
 mod peer_tools;
 mod steering;
-mod supervision;
+pub(crate) mod supervision;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -25,7 +23,7 @@ pub use types::{AgentConfig, AgentIo, Backend, LoopInput};
 
 use crate::core::control::command::{self, Command};
 use dispatch::dispatch_tools;
-use supervision::{attribute_message, recv_registration, supervise_peer_event};
+use supervision::attribute_message;
 
 pub async fn run_agent<P: Provider, B: Backend>(
     cfg: AgentConfig,
@@ -52,9 +50,9 @@ async fn run_loop<P: Provider, B: Backend>(
 ) -> Result<()> {
     let AgentIo {
         mut ui_rx,
+        mut checkin_rx,
         agent_tx,
-        mut peers,
-        mut peer_register_rx,
+        peers,
         peer_factory,
         peer_dialer,
         session_lister,
@@ -127,38 +125,25 @@ async fn run_loop<P: Provider, B: Backend>(
                         Some(input) => input,
                         None => return Ok(()),
                     },
-                    reg = recv_registration(&mut peer_register_rx) => {
-                        match reg {
-                            Some(reg) => take_registration(reg, &mut peers, &agent_tx).await,
-                            None => peer_register_rx = None,
-                        }
-                        continue;
-                    }
-                    (pid, ev) = peers.recv() => {
-                        let roster_before = peers.roster();
-                        if let supervision::Observed::CheckIn(checkin) =
-                            supervise_peer_event(&mut peers, &agent_tx, pid, ev).await
-                        {
-                            let snapshot = state.borrow().clone();
-                            steering::run_steering_turn(
-                                &cfg,
-                                &snapshot.model,
-                                &provider,
-                                &backend,
-                                session,
-                                &mut messages,
-                                &mut last_good_snapshot,
-                                &mut peers,
-                                &agent_tx,
-                                &peer_factory,
-                                snapshot.mode,
-                                checkin,
-                            )
-                            .await?;
-                        }
-                        if peers.roster() != roster_before {
-                            let _ = agent_tx.send(roster_event(&peers)).await;
-                        }
+                    // Read only here, between turns: steering adds to `messages`, which
+                    // mid-turn would split a tool_use from its tool_result.
+                    Some(checkin) = checkin_rx.recv() => {
+                        let snapshot = state.borrow().clone();
+                        steering::run_steering_turn(
+                            &cfg,
+                            &snapshot.model,
+                            &provider,
+                            &backend,
+                            session,
+                            &mut messages,
+                            &mut last_good_snapshot,
+                            &peers,
+                            &agent_tx,
+                            &peer_factory,
+                            snapshot.mode,
+                            checkin,
+                        )
+                        .await?;
                         continue;
                     }
                 },
@@ -228,22 +213,13 @@ async fn run_loop<P: Provider, B: Backend>(
         // Thinking blocks carry model-bound signatures, so a turn keeps one model.
         let model = state.borrow().model.clone();
         for iteration in 0..cfg.max_iterations {
-            // A child's return edge is queued alongside its task, and select! may take
-            // the task first; an edge must be usable from the next request, not next turn.
-            while let Some(reg) = peer_register_rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
-                take_registration(reg, &mut peers, &agent_tx).await;
-            }
-            let gone = peers.reap_closed();
-            for name in &gone {
+            for name in peers.reap_closed() {
                 let _ = agent_tx
                     .send(AgentEvent::Notice {
                         log: true,
                         text: format!("[peer {name}] disconnected"),
                     })
                     .await;
-            }
-            if !gone.is_empty() {
-                let _ = agent_tx.send(roster_event(&peers)).await;
             }
             let req = turn_request(
                 &cfg,
@@ -431,21 +407,17 @@ async fn run_loop<P: Provider, B: Backend>(
                     .await;
             }
 
-            let roster_before = peers.roster();
             let (mut tool_results, denied) = dispatch_tools(
                 &assistant_msg,
                 cut_off.as_ref().map(|(id, _)| id.as_str()),
                 &agent_tx,
                 &mut backend,
-                &mut peers,
+                &peers,
                 &peer_factory,
                 &self_handle,
                 &state,
             )
             .await;
-            if peers.roster() != roster_before {
-                let _ = agent_tx.send(roster_event(&peers)).await;
-            }
             messages.push(assistant_msg);
 
             // After a denial, wait for guidance and send it in the same tool_results turn.
@@ -571,51 +543,6 @@ impl Snapshot {
         if let Some(last) = messages.last_mut() {
             last.content.truncate(self.last_blocks);
         }
-    }
-}
-
-// Resolves the "connecting…" line on both sides.
-async fn take_registration(
-    reg: PeerRegistration,
-    peers: &mut PeerSet,
-    agent_tx: &tokio::sync::mpsc::Sender<AgentEvent>,
-) {
-    let name = reg.who.name.clone();
-    let session = reg.who.session_id.clone();
-    let supervised = reg.supervised;
-    let registered = peers.register(reg);
-    tracing::info!(
-        peer = %name,
-        session = session.as_deref().map(tracing::field::display),
-        supervised,
-        outcome = match registered {
-            Registered::Added(_) => "added",
-            Registered::Replaced(_) => "replaced",
-            Registered::Rejected(_) => "rejected",
-        },
-        "peer edge registered"
-    );
-    let text = match registered {
-        Registered::Added(_) => format!("connected to peer {name}"),
-        Registered::Replaced(id) => format!(
-            "replaced the unsupervised edge to {} with a {} one",
-            peers.display_name(id),
-            peers.role(id)
-        ),
-        Registered::Rejected(id) => format!(
-            "already connected to {} ({})",
-            peers.display_name(id),
-            peers.role(id)
-        ),
-    };
-    let _ = agent_tx.send(AgentEvent::Notice { log: true, text }).await;
-    let _ = agent_tx.send(roster_event(peers)).await;
-}
-
-// The broker builds `Capabilities` from this and the MCP catalog it controls.
-fn roster_event(peers: &PeerSet) -> AgentEvent {
-    AgentEvent::PeerRoster {
-        peers: peers.infos(),
     }
 }
 
