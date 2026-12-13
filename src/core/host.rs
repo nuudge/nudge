@@ -8,11 +8,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use super::agent::{
-    AgentConfig, AgentIo, Backend, LoopInput, pre_approves_permissions, requests_session_picker,
-    run_agent,
+use super::agent::{AgentConfig, AgentIo, Backend, LoopInput, run_agent};
+use super::control::{
+    ControlInit, ControlPlane, Outcome, ask_with, pre_approves_permissions, requests_session_picker,
 };
-use super::control::{ControlInit, ControlPlane, Outcome, ask_with};
 use super::events::{AgentEvent, ControllerEvent, SenderRole, UiEvent};
 use super::identity::{Author, ClientIdentity, ClientKind};
 use super::peer::PeerWiring;

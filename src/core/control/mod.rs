@@ -5,14 +5,17 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch};
 
-use crate::core::agent::command::{self, Command, McpCommand};
 use crate::core::events::{AgentEvent, ControllerEvent, McpServerInfo, ModelInfo, PeerInfo};
 use crate::core::session::{SessionMode, tilde_path};
 use crate::core::store::SessionStore;
 use crate::llm::{ContentBlock, Message, Provider, Request, Response};
 
+pub(crate) mod command;
 mod naming;
 
+pub use command::command_catalog;
+use command::{Command, McpCommand};
+pub(crate) use command::{pre_approves_permissions, requests_session_picker};
 use naming::{fallback_name, short_id, title_from_response, title_prompt};
 
 // What a session is, apart from its conversation (its lifecycle is `store::SessionState`).

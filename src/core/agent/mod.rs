@@ -13,7 +13,6 @@ use crate::llm::{
     web_search_query, web_search_results,
 };
 
-pub(crate) mod command;
 mod dispatch;
 mod peer_tools;
 mod steering;
@@ -22,11 +21,9 @@ mod supervision;
 mod tests;
 mod types;
 
-pub use command::command_catalog;
-pub(crate) use command::{pre_approves_permissions, requests_session_picker};
 pub use types::{AgentConfig, AgentIo, Backend, LoopInput};
 
-use command::Command;
+use crate::core::control::command::{self, Command};
 use dispatch::dispatch_tools;
 use supervision::{attribute_message, recv_registration, supervise_peer_event};
 

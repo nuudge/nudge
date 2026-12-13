@@ -187,7 +187,7 @@ pub async fn host(cli: Cli) -> Result<()> {
     seed.insert(
         1,
         core::ControllerEvent::Capabilities {
-            commands: core::agent::command_catalog(),
+            commands: core::control::command_catalog(),
             models: ui_cfg.models.clone(),
             mcp: core::McpControl::catalog(&mcp),
             peers: Vec::new(),

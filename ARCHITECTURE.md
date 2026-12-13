@@ -78,7 +78,7 @@ graph LR
 ### Event vocabulary (`core/events.rs`)
 
 - **`UiEvent`** - front-end → loop: `UserMessage`, `Command { line }` (a raw
-  `/…` slash-command line parsed server-side by `core/agent/command.rs`),
+  `/…` slash-command line parsed server-side by `core/control/command.rs`),
   `PermissionResponse`, `Quit`. One command surface for every client — the grammar
   lives in one place, not re-implemented per front-end. The broker answers the
   commands that only touch session state (`/auto`, `/yolo`, `/model`,
