@@ -5643,7 +5643,7 @@ impl Provider for Summarizer {
     async fn complete(&self, req: &Request<'_>) -> Result<Response> {
         let is_summary = matches!(
             req.messages[0].content.first(),
-            Some(ContentBlock::Text { text }) if text.contains("ONE short sentence")
+            Some(ContentBlock::Text { text }) if text.contains("Summarize the session")
         );
         if !is_summary {
             return Ok(end_turn_response("ok"));
@@ -5655,7 +5655,7 @@ impl Provider for Summarizer {
         };
         let _ = self.entered.send(());
         self.permits.acquire().await?.forget();
-        Ok(end_turn_response(&format!("Summary {n}.\nMore detail.")))
+        Ok(end_turn_response(&format!("Summary {n}.")))
     }
     async fn count_tokens(&self, _req: &Request<'_>) -> Result<u64> {
         Ok(0)
