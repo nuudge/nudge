@@ -132,13 +132,14 @@ impl App {
                 session_name,
                 auto,
                 yolo,
-                summary: _,
+                summary,
             } => {
                 self.model = model;
                 self.cwd_display = cwd;
                 self.git_branch = git_branch;
                 self.session_id = session_id;
                 self.session_name = session_name;
+                self.summary = summary;
                 self.auto = auto;
                 self.yolo = yolo;
             }
