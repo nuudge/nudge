@@ -402,7 +402,7 @@ mod tests {
     }
 
     // Import lands all rows; the first resume closes the dangling tool_use with an
-    // error result and a closing assistant turn, persisted after the imported rows.
+    // error result, persisted after the imported rows.
     #[test]
     fn resume_of_imported_session_closes_a_dangling_tool_use() {
         let root = temp_root();
@@ -426,8 +426,8 @@ mod tests {
 
         let resumed = Session::open("aaaa", PathBuf::from("/proj/alpha"), store).unwrap();
         assert_eq!(resumed.dropped, 0);
-        assert_eq!(resumed.added, 2);
-        assert_eq!(resumed.entries.len(), 6);
+        assert_eq!(resumed.added, 1);
+        assert_eq!(resumed.entries.len(), 5);
         match resumed.entries[4].message.content.as_slice() {
             [
                 ContentBlock::ToolResult {
@@ -438,13 +438,12 @@ mod tests {
             ] => assert_eq!(tool_use_id, "t1"),
             other => panic!("expected an error tool_result, got {other:?}"),
         }
-        assert_eq!(resumed.entries[5].message.role, "assistant");
 
         let conn = rusqlite::Connection::open(&db).unwrap();
         let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
         assert_eq!(
             count("SELECT COUNT(*) FROM messages WHERE session_id='aaaa'"),
-            6
+            5
         );
         assert_eq!(
             count("SELECT COUNT(*) FROM messages WHERE session_id='aaaa' AND superseded=1"),

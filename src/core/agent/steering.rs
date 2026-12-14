@@ -5,6 +5,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::peer_tools;
 use super::supervision::CheckIn;
 use super::types::{AgentConfig, Backend};
+use super::{Snapshot, push_user};
 use crate::core::events::{AgentEvent, UiEvent};
 use crate::core::peer::{PeerFactory, PeerSet};
 use crate::core::session::{Session, SessionMode};
@@ -33,7 +34,7 @@ pub(super) async fn run_steering_turn<P: Provider, B: Backend>(
     backend: &B,
     session: &mut Session,
     messages: &mut Vec<Message>,
-    last_good_snapshot: &mut usize,
+    last_good_snapshot: &mut Snapshot,
     peers: &mut PeerSet,
     agent_tx: &mpsc::Sender<AgentEvent>,
     factory: &Option<PeerFactory>,
@@ -61,11 +62,12 @@ pub(super) async fn run_steering_turn<P: Provider, B: Backend>(
         "\n\nDecide this check-in now by calling {} with your verdict; call no other tool.",
         peer_tools::RESPOND_TO_PEER
     ));
-    messages.push(Message {
+    let prompt = Message {
         role: "user".into(),
         content: vec![ContentBlock::Text { text }],
-    });
-    session.stage(messages.last().unwrap(), None);
+    };
+    session.stage(&prompt, None);
+    push_user(messages, prompt);
 
     let (mut tools, tool_cache_boundary) = backend.tool_schemas();
     tools.extend(peer_tools::schemas(peers, factory, auto));
@@ -224,7 +226,7 @@ pub(super) async fn run_steering_turn<P: Provider, B: Backend>(
         messages.push(msg);
         session.stage(messages.last().unwrap(), None);
     }
-    *last_good_snapshot = messages.len();
+    *last_good_snapshot = Snapshot::of(messages);
     session.commit()?;
 
     let _ = agent_tx
@@ -300,7 +302,7 @@ async fn ask_human(agent_tx: &mpsc::Sender<AgentEvent>, checkin: &CheckIn, name:
 async fn settle_unjudged(
     session: &mut Session,
     messages: &mut Vec<Message>,
-    last_good_snapshot: usize,
+    last_good_snapshot: Snapshot,
     peers: &mut PeerSet,
     agent_tx: &mpsc::Sender<AgentEvent>,
     checkin: &CheckIn,
@@ -308,7 +310,7 @@ async fn settle_unjudged(
     reason: &str,
     auto: bool,
 ) -> Result<()> {
-    messages.truncate(last_good_snapshot);
+    last_good_snapshot.restore(messages);
     session.rollback();
     tracing::error!(peer = %name, tool_use_id = %checkin.tool_use_id, reason, "check-in turn rolled back");
     if auto {

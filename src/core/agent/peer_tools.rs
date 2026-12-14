@@ -4,8 +4,9 @@ use serde_json::{Value, json};
 use super::super::events::UiEvent;
 use super::super::host::BrokerHandle;
 use super::super::peer::{PeerFactory, PeerSet, SpawnRequest};
+use crate::core::identity::Author;
 use crate::core::session::SessionMode;
-use crate::llm::SystemBlock;
+use crate::llm::{ContentBlock, Message, SystemBlock};
 
 pub(super) const MESSAGE_PEER: &str = "MessagePeer";
 pub(super) const SPAWN: &str = "Spawn";
@@ -274,6 +275,50 @@ fn truncated(s: &str, max: usize) -> String {
         t.push('…');
     }
     t
+}
+
+// Notices and plain text never reach the spawner's model, so a turn it asked for that
+// ends without a MessagePeer back would leave it idle. A human's turn isn't its business.
+pub(super) async fn wake_spawner(
+    peers: &PeerSet,
+    who: Option<&Author>,
+    turn: &[Message],
+    reason: &str,
+) {
+    let Some(spawner) = peers.spawner_id() else {
+        return;
+    };
+    let author_session = who.and_then(|a| a.who.session_id.as_deref());
+    if author_session.is_none() || author_session != peers.session_id(spawner) {
+        return;
+    }
+    let reported = turn.iter().flat_map(|m| &m.content).any(|b| match b {
+        ContentBlock::ToolUse { name, input, .. } if name == MESSAGE_PEER => input
+            .get("peer")
+            .and_then(Value::as_str)
+            .is_some_and(|p| matches!(peers.find(p), Ok(Some(id)) if id == spawner)),
+        _ => false,
+    });
+    if reported {
+        return;
+    }
+    let mut text = format!("My turn ended without a MessagePeer to you: {reason}.");
+    let last_text = turn
+        .iter()
+        .rev()
+        .filter(|m| m.role == "assistant")
+        .flat_map(|m| m.content.iter().rev())
+        .find_map(|b| match b {
+            ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        });
+    if let Some(last) = last_text {
+        text.push_str(&format!(
+            "\n\nMy last text:\n{}",
+            truncated(last.trim(), 400)
+        ));
+    }
+    let _ = peers.drive(spawner, UiEvent::UserMessage { text }).await;
 }
 
 // The Spawn tool_result is what makes the parent durably aware of its child. MessagePeer

@@ -71,7 +71,7 @@ async fn run_loop<P: Provider, B: Backend>(
     let mut messages: Vec<Message> = initial_messages;
     // Rollback point on a mid-turn API error: the API rejects consecutive user turns and
     // tool_use turns missing their tool_results.
-    let mut last_good_snapshot: usize = messages.len();
+    let mut last_good_snapshot = Snapshot::of(&messages);
 
     let mut last_session_ctx = (
         cfg.model.clone(),
@@ -219,16 +219,18 @@ async fn run_loop<P: Provider, B: Backend>(
                 .map(tracing::field::display),
             "turn started"
         );
-        messages.push(Message {
+        let mut prompt = Message {
             role: "user".into(),
             content: vec![ContentBlock::Text { text: user_text }],
-        });
-        session.stage(messages.last().unwrap(), who.as_ref());
+        };
+        session.stage(&prompt, who.as_ref());
         attribute_message(
             who.as_ref().map(|a| &a.who),
-            messages.last_mut().unwrap(),
+            &mut prompt,
             multi_driver.load(std::sync::atomic::Ordering::Relaxed),
         );
+        push_user(&mut messages, prompt);
+        let turn_start = messages.len();
 
         // A pause_turn during server-side code execution must resume in the same
         // container; a paused response may not repeat its id, so keep the latest.
@@ -277,7 +279,14 @@ async fn run_loop<P: Provider, B: Backend>(
                             message: format!("{e:#}"),
                         })
                         .await;
-                    messages.truncate(last_good_snapshot);
+                    peer_tools::wake_spawner(
+                        &peers,
+                        who.as_ref(),
+                        &messages[turn_start..],
+                        &format!("the API call failed ({e:#}) and the turn was rolled back"),
+                    )
+                    .await;
+                    last_good_snapshot.restore(&mut messages);
                     session.rollback();
                     break;
                 }
@@ -406,9 +415,16 @@ async fn run_loop<P: Provider, B: Backend>(
             };
             if resp.stop_reason != "tool_use" && cut_off.is_none() {
                 messages.push(assistant_msg);
-                last_good_snapshot = messages.len();
+                last_good_snapshot = Snapshot::of(&messages);
                 session.commit()?;
                 let _ = agent_tx.send(AgentEvent::TurnComplete).await;
+                peer_tools::wake_spawner(
+                    &peers,
+                    who.as_ref(),
+                    &messages[turn_start..],
+                    "I ended the turn",
+                )
+                .await;
                 emit_session_info_if_changed(
                     &agent_tx,
                     &cfg.model,
@@ -523,40 +539,28 @@ async fn run_loop<P: Provider, B: Backend>(
             messages.push(user_msg);
 
             if iteration == cfg.max_iterations - 1 {
-                // End on an assistant turn: two consecutive user turns are rejected.
-                let notice = format!(
-                    "I've reached the iteration limit ({}) for this turn. The work above is partial. Tell me how you'd like to proceed, or reply 'continue' to resume.",
-                    cfg.max_iterations
-                );
-                let synthetic = Message {
-                    role: "assistant".into(),
-                    content: vec![ContentBlock::Text {
-                        text: notice.clone(),
-                    }],
-                };
-                session.stage(&synthetic, None);
-                let _ = agent_tx
-                    .send(AgentEvent::AssistantText { text: notice })
-                    .await;
-                messages.push(synthetic);
-                last_good_snapshot = messages.len();
+                last_good_snapshot = Snapshot::of(&messages);
                 session.commit()?;
+                let _ = agent_tx
+                    .send(AgentEvent::Notice {
+                        log: true,
+                        text: format!(
+                            "reached the iteration limit ({}) for this turn; the work is partial. Reply 'continue' to resume.",
+                            cfg.max_iterations
+                        ),
+                    })
+                    .await;
                 let _ = agent_tx.send(AgentEvent::MaxIterations).await;
-                // Notices never reach a spawner's model, so wake it with a message or
-                // the child stalls until a human notices.
-                if let Some(spawner) = peers.spawner_id() {
-                    let _ = peers
-                        .drive(
-                            spawner,
-                            UiEvent::UserMessage {
-                                text: format!(
-                                    "I've hit my iteration limit ({}) for this turn; my work is paused and partial. Reply 'continue' via MessagePeer to let me resume, or ask me for a status report so you can decide what to do next.",
-                                    cfg.max_iterations
-                                ),
-                            },
-                        )
-                        .await;
-                }
+                peer_tools::wake_spawner(
+                    &peers,
+                    who.as_ref(),
+                    &messages[turn_start..],
+                    &format!(
+                        "I hit the iteration limit ({}) and my work is partial; reply 'continue' via MessagePeer to let me resume, or ask for a status report",
+                        cfg.max_iterations
+                    ),
+                )
+                .await;
                 emit_session_info_if_changed(
                     &agent_tx,
                     &cfg.model,
@@ -579,6 +583,38 @@ fn same_sender(a: &Option<Author>, b: &Option<Author>) -> bool {
         (Some(x), Some(y)) => x.who.name == y.who.name,
         (None, None) => true,
         _ => false,
+    }
+}
+
+// A turn may end on its tool_results, and the API rejects two user turns in a row, so a
+// prompt that follows one joins it. The log keeps them as separate entries.
+fn push_user(messages: &mut Vec<Message>, msg: Message) {
+    match messages.last_mut() {
+        Some(last) if last.role == "user" => last.content.extend(msg.content),
+        _ => messages.push(msg),
+    }
+}
+
+// The block count lets a rollback cut a prompt merged into the last committed message.
+#[derive(Clone, Copy)]
+struct Snapshot {
+    len: usize,
+    last_blocks: usize,
+}
+
+impl Snapshot {
+    fn of(messages: &[Message]) -> Self {
+        Self {
+            len: messages.len(),
+            last_blocks: messages.last().map_or(0, |m| m.content.len()),
+        }
+    }
+
+    fn restore(self, messages: &mut Vec<Message>) {
+        messages.truncate(self.len);
+        if let Some(last) = messages.last_mut() {
+            last.content.truncate(self.last_blocks);
+        }
     }
 }
 
@@ -903,12 +939,15 @@ pub fn resume_messages(entries: &[LoggedMessage]) -> Vec<Message> {
         .filter(|n| !n.is_empty())
         .collect();
     let multi = distinct.len() >= 2;
-    entries
-        .iter()
-        .map(|e| {
-            let mut msg = e.message.clone();
-            attribute_message(e.sender.as_ref(), &mut msg, multi);
-            msg
-        })
-        .collect()
+    let mut out = Vec::new();
+    for e in entries {
+        let mut msg = e.message.clone();
+        attribute_message(e.sender.as_ref(), &mut msg, multi);
+        if msg.role == "user" {
+            push_user(&mut out, msg);
+        } else {
+            out.push(msg);
+        }
+    }
+    out
 }
