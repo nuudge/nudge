@@ -1,6 +1,6 @@
 ---
 name: publish-release
-description: Publish a new nudge release end-to-end — version bump PR, v-tag, GitHub release with notes, and the CI pipeline that builds binaries/APK and updates Homebrew + AUR. Use when asked to release, publish, ship, or tag a new version. Encodes the exact merge-gate and notes-before-artifacts ordering, so no step needs rediscovering.
+description: Publish a new nudge release end-to-end — version bump PR, v-tag, GitHub release with notes, and the CI pipeline that builds binaries/APK and updates the Homebrew tap. Use when asked to release, publish, ship, or tag a new version. Encodes the exact merge-gate and notes-before-artifacts ordering, so no step needs rediscovering.
 ---
 # Publish a nudge release
 
@@ -8,9 +8,15 @@ The release is driven by an annotated `v*` tag on `main`: pushing it triggers
 `.github/workflows/release.yml`, which builds the relay (linux x86_64), the agent
 (linux x86_64 + macOS aarch64), and the signed Android APK, checksums everything,
 attaches it all to the tag's GitHub release, then updates the Homebrew tap
-(`nuudge/homebrew-tap`) and the AUR package. Everything below is runnable
+(`nuudge/homebrew-tap`). Everything below is runnable
 without manual intervention; steps are ordered — don't reorder 5 and 6
 (notes before artifacts, see why in step 6).
+
+**No AUR package is published.** The AUR currently doesn't accept new account
+registrations, so `nudge-agent-bin` (the planned name; see `HANDOFF-aur.md`) was
+never created and `release.yml` has no AUR job. The AUR's `nudge` and
+`nudge-bin` are an unrelated Electron app — don't check them or treat their
+version as ours.
 
 ## 0. Decide the version
 
@@ -103,9 +109,13 @@ gh run view <run-id>                                # all jobs green
 gh release view vX.Y.Z                              # binaries + .sha256 files attached
 ```
 
-Confirm the downstream publishes: the Homebrew formula version
-(`nuudge/homebrew-tap` repo, or `brew info nuudge/tap/nudge` after an update)
-and the AUR package version. If a build job failed, fix and re-run the failed
+Confirm the Homebrew formula was bumped (the `homebrew` job):
+
+```sh
+gh api repos/nuudge/homebrew-tap/contents/Formula/nudge.rb -q .content | base64 -d | grep -m2 -E 'version|url'
+```
+
+If a build job failed, fix and re-run the failed
 jobs from the run page — the tag and release stay in place; artifacts attach on
 re-run.
 
@@ -118,3 +128,6 @@ re-run.
   the wrong ref if the tag push was forgotten — always `--verify-tag`.
 - Tagging before the bump PR is merged releases the OLD version number baked
   into the binary; the tag must point at (or after) the bump commit on main.
+- Bumping with `sed '0,/^version/…'` silently does nothing on macOS (BSD sed has
+  no `0,/re/` address); edit the `[package]` line directly and re-check with the
+  `grep` from step 0 before committing.
