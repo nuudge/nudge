@@ -43,10 +43,28 @@ graph TD
 
 ## Runtime: the session host, broker, and front-ends
 
-A `SessionHost` owns two long-lived tokio tasks - the **agent loop**
-(`run_agent`) and a **broker** - plus the channels between them. The loop's
-channels terminate at the broker, not at any front-end, so a front-end attaching
-and detaching never ends the session. The loop ends only on an explicit `Quit`.
+A `SessionHost` owns two long-lived tokio tasks, plus the channels between them:
+
+- the **broker** — the session's **control plane** (`core/host.rs`, logic in
+  `core/control/`). It is always responsive: it attaches and detaches clients,
+  buffers and fans out the event stream, owns the session's state (`SessionMeta`:
+  model, mode, name, branch, summary — persisted on its own store connection),
+  answers every command, reads every peer edge, controls MCP, and keeps the
+  summary fresh. It never awaits slow work: model calls, MCP connects, peer dials
+  and the session lister run in spawned tasks whose results re-enter its `select!`.
+- the **agent loop** (`run_agent`) — the **turn executor**. It owns the
+  conversation (`messages`): model requests, tool execution, steering turns. Its
+  input is conversation only: user and peer messages (coalesced, capped per turn)
+  and supervised peers' check-ins, which it reads only between turns.
+
+The rule for where work goes: anything that reads or writes the conversation runs
+in the loop; everything else runs in the control plane. So nothing waits for a
+turn to end — `/peers`, `/mcp`, `/model` answer mid-turn, and peer activity is
+live. The loop reads settings as snapshots of `SessionMeta`: the mode per tool call
+(a mid-turn `/yolo` applies to the rest of that turn) and the model per turn
+(thinking blocks are signed per model). The loop's channels terminate at the
+broker, not at any front-end, so a front-end attaching and detaching never ends
+the session. The loop ends only on an explicit `Quit`.
 
 ```mermaid
 graph LR
@@ -250,17 +268,18 @@ tools. It owns:
 
 ## Module map
 
-Three long-lived tokio tasks connected by mpsc channels: the **agent task** runs the loop
+Three long-lived tokio tasks connected by channels: the **agent task** runs the loop
 and emits typed events (`AssistantText`, `ToolUseStart`, `ToolResult`, `PermissionRequest`,
-…); a **broker task** sits between the loop and the front-ends — it buffers the event
-stream, fans it out to **every attached client** (your terminal, your phone, a peer agent —
-each announces an identity at attach, and the shared transcript shows who said what), and
-keeps the loop alive while clients come and go; the **front-end task** (the TUI) renders
-events and sends user messages back. Because the loop talks only to the broker, the session
-outlives any one front-end — you can detach and reattach, locally or from another process
-over a socket — and the agent never touches stdin/stdout directly, so the UI is swappable.
-The same connection works in reverse: the loop can itself attach to *other agents'* brokers,
-which is all a subagent is.
+…); a **broker task** (the control plane) sits between the loop and the front-ends — it
+buffers the event stream, fans it out to **every attached client** (your terminal, your
+phone, a peer agent — each announces an identity at attach, and the shared transcript shows
+who said what), answers commands, and keeps the loop alive while clients come and go; the
+**front-end task** (the TUI) renders events and sends user messages back. Because the loop
+talks only to the broker, the session outlives any one front-end — you can detach and
+reattach, locally or from another process over a socket — and the agent never touches
+stdin/stdout directly, so the UI is swappable. The same connection works in reverse: a
+session's broker can itself attach to *other agents'* brokers as a client, which is all a
+subagent is.
 
 The code is layered into five modules with a downward dependency direction — `coding → core
 → llm`, plus `transport → core` and `tui` on top — so each layer can be understood (and
@@ -270,7 +289,7 @@ swapped) on its own:
 |---|---|
 | `src/main.rs`, `src/cli.rs`, `src/run/` | the composition root: CLI parsing, session create/resume, run-mode wiring (in-process / daemon / connect), and the subagent factory |
 | `src/llm/` | provider-agnostic LLM API: a neutral message model + `Provider` trait, with `AnthropicProvider` owning all Anthropic wire shaping (cache-breakpoint placement, the floating breakpoint, the HTTP calls) |
-| `src/core/` | the generic harness: the loop (build request → call provider → dispatch tools → repeat) + a `Backend` trait, the agent↔UI event contract, the multi-client broker that decouples the loop from front-ends, the peer system (holding/steering/messaging other agents), and the session mechanism (JSONL persistence, resume with strict truncation) — knows nothing about concrete tools or prompts |
+| `src/core/` | the generic harness: the turn executor (build request → call provider → dispatch tools → repeat) + a `Backend` trait, the agent↔UI event contract, the multi-client broker that is each session's control plane (session state, commands, MCP control, peer edges, summaries — `core/control/`), the peer system (holding/steering/messaging other agents), and the session mechanism (persistence, resume with strict truncation) — knows nothing about concrete tools or prompts |
 | `src/coding/` | the coding agent: implements `Backend` — system prompt, project/env context, the tool registry + dispatch + permission classification, the MCP client, file-state tracking, and the cwd-keyed session path policy |
 | `src/transport/` | lets a front-end drive a session from another process: a small framed wire protocol over a local socket, with daemon (host) and client ends behind a `SessionHandle` the TUI is generic over — so the same TUI code runs in-process or attached to a remote host |
 | `src/tui/` | ratatui app: semantic log entries, collapsed/expanded rendering, permission modal, session replay |
@@ -309,6 +328,15 @@ backend or a non-coding agent could reuse it untouched.
   optimistically on the keypress, so one code path serves both live input and replay — and
   `/background` plus the `--daemon`/`--attach` split fall out of it without the loop knowing
   which front-end, if any, is watching.
+- **A control plane separate from the turn executor.** A session is not one loop that
+  reads input between turns. The broker owns everything that isn't conversation —
+  settings, commands, MCP, peer edges, the summary — and never awaits slow work; the loop
+  owns only the conversation. So a command never queues behind a running turn, and peer
+  narration and disconnects arrive live. What must stay ordered with the conversation still
+  does: a supervised peer's check-in is decided by a steering turn between turns, never
+  between a `tool_use` and its `tool_result`. The split is symmetric: a peer edge is a
+  client of the peer's control plane exactly as a TUI is a client of yours, so local and
+  relay peers behave the same.
 - **A subagent is just another client.** There is no bespoke sub-agent runtime: spawning a
   child means starting a second session in its own process and mutually attaching over its
   socket — the parent attaches to the child the same way your phone attaches to the
