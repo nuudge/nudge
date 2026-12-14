@@ -132,6 +132,7 @@ impl App {
                 session_name,
                 auto,
                 yolo,
+                summary: _,
             } => {
                 self.model = model;
                 self.cwd_display = cwd;

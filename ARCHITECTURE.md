@@ -52,7 +52,7 @@ and detaching never ends the session. The loop ends only on an explicit `Quit`.
 graph LR
   subgraph host [SessionHost · one process]
     loop["agent loop · run_agent<br/>OUTER: per user turn<br/>INNER: model + tool calls<br/>until non-tool stop"]
-    broker["broker task (control plane)<br/>replay buffer · fan-out<br/>AgentEvent → ControllerEvent<br/>session state · settings commands"]
+    broker["broker task (control plane)<br/>replay buffer · fan-out<br/>AgentEvent → ControllerEvent<br/>session state · settings commands · summarizer"]
     session["Session<br/>append-only JSONL log<br/>~/.nudge/projects/&lt;cwd&gt;/"]
   end
 

@@ -68,6 +68,8 @@ struct Peer {
     // Capped and drained per check-in, so supervision cost scales with check-ins,
     // not the peer's verbosity.
     recent: VecDeque<String>,
+    // From the peer's latest SessionInfo.
+    summary: Option<String>,
 }
 
 const RECENT_LINES_CAP: usize = 10;
@@ -272,6 +274,18 @@ impl PeerSet {
             .unwrap_or_default()
     }
 
+    // A change counts as a roster change, so Capabilities carries it to clients.
+    pub fn set_summary(&self, id: PeerId, summary: Option<String>) {
+        let changed = self
+            .lock()
+            .peers
+            .get_mut(&id)
+            .is_some_and(|p| std::mem::replace(&mut p.summary, summary.clone()) != summary);
+        if changed {
+            self.roster_changed();
+        }
+    }
+
     pub async fn drive(&self, id: PeerId, ev: UiEvent) -> anyhow::Result<()> {
         let ui_tx = self.lock().peers.get(&id).map(|p| p.ui_tx.clone());
         let sent = match ui_tx {
@@ -365,6 +379,7 @@ impl PeerSet {
                 supervised: p.supervised,
                 session_id: p.who.session_id.clone(),
                 task: p.who.task.clone(),
+                summary: p.summary.clone(),
             })
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -408,6 +423,7 @@ impl PeerTable {
                 supervised: reg.supervised,
                 spawner: reg.spawner,
                 recent: VecDeque::new(),
+                summary: None,
             },
         );
         self.unclaimed.push((

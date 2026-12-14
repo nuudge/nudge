@@ -866,6 +866,7 @@ mod tests {
             session_name: None,
             auto,
             yolo,
+            summary: None,
         });
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 10)).unwrap();

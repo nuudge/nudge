@@ -729,6 +729,7 @@ async fn relay_client_reconnects_and_resumes_after_a_drop() {
             session_name: None,
             auto: false,
             yolo: false,
+            summary: None,
         },
         ControllerEvent::Capabilities {
             commands: Vec::new(),

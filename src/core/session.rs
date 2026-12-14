@@ -38,6 +38,7 @@ pub struct Resumed {
     // Metadata on the row only; the uuid stays the identity, so renaming never breaks resume.
     pub name: Option<String>,
     pub mode: SessionMode,
+    pub summary: Option<String>,
     pub entries: Vec<LoggedMessage>,
     pub dropped: usize,
     // Closing entries appended to finish an interrupted turn.
@@ -63,6 +64,7 @@ impl Session {
             .session(id)?
             .with_context(|| format!("no session {id} in the store"))?;
         let mode = store.mode(id)?;
+        let summary = store.summary(id)?;
         store.set_state(id, SessionState::Running)?;
 
         let mut ordinals = Vec::new();
@@ -115,6 +117,7 @@ impl Session {
             session,
             name: row.name,
             mode,
+            summary,
             entries,
             dropped,
             added,
@@ -274,7 +277,7 @@ mod tests {
         std::fs::remove_file(&db).ok();
     }
 
-    // The control plane writes name and mode on its own connection.
+    // The control plane writes name, mode and summary on its own connection.
     #[test]
     fn mode_persists_and_open_restores_it() {
         let db = temp_db();
@@ -288,6 +291,23 @@ mod tests {
             let resumed = Session::open(&id, cwd(), store_at(&db)).unwrap();
             assert_eq!(resumed.mode, mode);
         }
+
+        std::fs::remove_file(&db).ok();
+    }
+
+    #[test]
+    fn open_reloads_persisted_summary() {
+        let db = temp_db();
+        let id = Session::create(cwd(), store_at(&db)).unwrap().id;
+        assert_eq!(
+            Session::open(&id, cwd(), store_at(&db)).unwrap().summary,
+            None
+        );
+        store_at(&db)
+            .set_summary(&id, "Fixing the login bug.")
+            .unwrap();
+        let resumed = Session::open(&id, cwd(), store_at(&db)).unwrap();
+        assert_eq!(resumed.summary.as_deref(), Some("Fixing the login bug."));
 
         std::fs::remove_file(&db).ok();
     }

@@ -21,6 +21,7 @@ use super::session::Session;
 use crate::llm::{Message, Provider};
 
 const CHANNEL_CAPACITY: usize = 64;
+const SUMMARY_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 
 // Never exposed on `Controller`: detach is drop-based.
 type ControllerId = u64;
@@ -154,6 +155,7 @@ impl SessionHost {
             cwd: session.cwd.clone(),
             can_spawn: peers.factory.is_some(),
             ask: ask_with(provider.clone()),
+            seed_len: control.seed.len(),
         });
         let (checkins, checkin_rx) = mpsc::unbounded_channel();
         let broker_peers =
@@ -376,6 +378,7 @@ fn translate(ev: AgentEvent, pending: &mut HashMap<String, PendingPrompt>) -> Co
             session_name,
             auto,
             yolo,
+            summary,
         } => ControllerEvent::SessionInfo {
             model,
             cwd,
@@ -384,6 +387,7 @@ fn translate(ev: AgentEvent, pending: &mut HashMap<String, PendingPrompt>) -> Co
             session_name,
             auto,
             yolo,
+            summary,
         },
         AgentEvent::Capabilities {
             commands,
@@ -548,7 +552,7 @@ async fn broker(
     mut ctl_rx: mpsc::UnboundedReceiver<HostCommand>,
     seed: Vec<ControllerEvent>,
     multi_driver: Arc<AtomicBool>,
-    control: ControlPlane,
+    mut control: ControlPlane,
     mut outcomes: mpsc::UnboundedReceiver<Outcome>,
     mut peers: BrokerPeers,
     // The loop's read of the git branch at each turn end.
@@ -573,6 +577,9 @@ async fn broker(
     let mut buffer: Vec<ControllerEvent> = seed;
     let mut pending: HashMap<String, PendingPrompt> = HashMap::new();
     let (answerers, _) = watch::channel(0usize);
+    let mut summary_tick =
+        tokio::time::interval_at(tokio::time::Instant::now() + SUMMARY_PERIOD, SUMMARY_PERIOD);
+    summary_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
@@ -655,6 +662,7 @@ async fn broker(
                     let _ = c.event_tx.send(ControllerEvent::SessionPicker { sessions });
                 }
             }
+            _ = summary_tick.tick() => control.refresh_summary(&buffer),
             update = peers.next() => match update {
                 PeerUpdate::RosterChanged => {
                     record(translate(control.capabilities(), &mut pending), &mut buffer, &mut attached);
@@ -844,6 +852,7 @@ pub(crate) fn spawn_listing_broker(
         mode: SessionMode::Normal,
         name: None,
         branch: None,
+        summary: None,
     });
     let peers = PeerSet::default();
     let (control, outcomes) = ControlPlane::new(ControlParts {
@@ -861,6 +870,7 @@ pub(crate) fn spawn_listing_broker(
         cwd: "/bare".into(),
         can_spawn: false,
         ask: Arc::new(|_, _| Box::pin(async { anyhow::bail!("a bare broker has no model") })),
+        seed_len: seed.len(),
     });
     let task = tokio::spawn(broker(
         loop_ui_tx,

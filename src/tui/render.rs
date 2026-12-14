@@ -1527,6 +1527,7 @@ mod tests {
             supervised,
             session_id: Some(format!("{name}-session-id")),
             task: task.map(Into::into),
+            summary: None,
         };
         app.peers = vec![
             peer(

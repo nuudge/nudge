@@ -134,6 +134,10 @@ pub(crate) fn supervise_peer_event(
             };
             (vec![notice], Some(checkin))
         }
+        Some(ControllerEvent::SessionInfo { summary, .. }) => {
+            peers.set_summary(pid, summary);
+            (Vec::new(), None)
+        }
         Some(other) => {
             if let Some(line) = activity_line(&other) {
                 peers.record_activity(pid, &line);

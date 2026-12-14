@@ -19,11 +19,13 @@ use crate::llm::{ContentBlock, Message, Provider, Request, Response};
 pub(crate) mod command;
 mod naming;
 pub(crate) mod peers;
+mod summary;
 
 pub use command::command_catalog;
 pub(crate) use command::pre_approves_permissions;
 use command::{Command, McpCommand};
 use naming::{fallback_name, short_id, title_from_response, title_prompt};
+use summary::{conversation_text, summary_from_response, summary_model, summary_prompt};
 
 // What a session is, apart from its conversation (its lifecycle is `store::SessionState`).
 // The control plane owns and persists it; the executor reads snapshots.
@@ -33,6 +35,7 @@ pub struct SessionMeta {
     pub mode: SessionMode,
     pub name: Option<String>,
     pub branch: Option<String>,
+    pub summary: Option<String>,
 }
 
 pub struct ControlInit {
@@ -103,6 +106,8 @@ pub(crate) enum Outcome {
     // Raised by the work while it runs, e.g. an OAuth authorize URL.
     Event(AgentEvent),
     McpLoaded(String),
+    // `None` when the request failed or the reply had no text.
+    Summarized(Option<String>),
     // A bare `/connect-peer`'s session list, for the controller that asked.
     Picker {
         requester: u64,
@@ -135,6 +140,8 @@ pub(crate) struct ControlParts {
     // Auto and yolo mode delegate through Spawn, so a session that can't spawn can't use either.
     pub can_spawn: bool,
     pub ask: Ask,
+    // The replay buffer's length at start.
+    pub seed_len: usize,
 }
 
 pub(crate) struct ControlPlane {
@@ -152,12 +159,22 @@ pub(crate) struct ControlPlane {
     ask: Ask,
     // Counts renames, so a derived name that arrives after a newer rename is dropped.
     renames: AtomicU64,
+    // The replay buffer index the last summary request covered up to.
+    summarized: usize,
+    // At most one summary request is out, so results land in request order.
+    summarizing: bool,
     outcomes: mpsc::UnboundedSender<Outcome>,
 }
 
 impl ControlPlane {
     pub(crate) fn new(parts: ControlParts) -> (Self, mpsc::UnboundedReceiver<Outcome>) {
         let (outcomes, outcomes_rx) = mpsc::unbounded_channel();
+        // A resumed summary already covers the seeded history.
+        let summarized = if parts.state.borrow().summary.is_some() {
+            parts.seed_len
+        } else {
+            0
+        };
         let plane = Self {
             state: parts.state,
             store: parts.store,
@@ -172,6 +189,8 @@ impl ControlPlane {
             can_spawn: parts.can_spawn,
             ask: parts.ask,
             renames: AtomicU64::new(0),
+            summarized,
+            summarizing: false,
             outcomes,
         };
         (plane, outcomes_rx)
@@ -275,7 +294,7 @@ impl ControlPlane {
         (notice, sessions)
     }
 
-    pub(crate) fn apply(&self, outcome: Outcome) -> Applied {
+    pub(crate) fn apply(&mut self, outcome: Outcome) -> Applied {
         let events = match outcome {
             Outcome::Named { name, rename } => {
                 // A later rename, explicit or derived, has taken its place.
@@ -286,6 +305,13 @@ impl ControlPlane {
             }
             Outcome::Event(ev) => vec![ev],
             Outcome::McpLoaded(text) => vec![notice(text), self.capabilities()],
+            Outcome::Summarized(summary) => {
+                self.summarizing = false;
+                summary
+                    .and_then(|summary| self.set_summary(summary))
+                    .into_iter()
+                    .collect()
+            }
             Outcome::Picker {
                 requester,
                 sessions,
@@ -305,6 +331,43 @@ impl ControlPlane {
 
     pub(crate) fn set_branch(&self, branch: Option<String>) -> Option<AgentEvent> {
         self.update(|s| s.branch = branch)
+    }
+
+    // Called on a timer, so requests are rate-limited by its period. Failures aren't
+    // retried until new text arrives, so an idle session never calls the model.
+    pub(crate) fn refresh_summary(&mut self, history: &[ControllerEvent]) {
+        let fresh = history[self.summarized..]
+            .iter()
+            .any(|ev| conversation_text(ev).is_some());
+        if self.summarizing || !fresh {
+            return;
+        }
+        let Some(prompt) = summary_prompt(history) else {
+            return;
+        };
+        self.summarized = history.len();
+        self.summarizing = true;
+        let model = summary_model(&self.models, &self.state.borrow().model);
+        let ask = self.ask.clone();
+        let outcomes = self.outcomes.clone();
+        tokio::spawn(async move {
+            let summary = match ask(model, prompt).await {
+                Ok(resp) => summary_from_response(&resp),
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "summary request failed");
+                    None
+                }
+            };
+            let _ = outcomes.send(Outcome::Summarized(summary));
+        });
+    }
+
+    // The next refresh saves it again, so a failed write only costs a resume its summary.
+    fn set_summary(&self, summary: String) -> Option<AgentEvent> {
+        if let Err(e) = self.store.set_summary(&self.session_id, &summary) {
+            tracing::warn!(error = %format!("{e:#}"), "could not save the session summary");
+        }
+        self.update(|s| s.summary = Some(summary))
     }
 
     pub(crate) fn capabilities(&self) -> AgentEvent {
@@ -429,6 +492,7 @@ impl ControlPlane {
                 session_name: s.name.clone(),
                 auto: s.mode == SessionMode::Auto,
                 yolo: s.mode == SessionMode::Yolo,
+                summary: s.summary.clone(),
             }
         })
     }

@@ -357,6 +357,30 @@ impl SessionStore {
         Ok(())
     }
 
+    pub fn summary(&self, id: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT summary FROM sessions WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .with_context(|| format!("reading summary of session {id}"))
+    }
+
+    pub fn set_summary(&self, id: &str, summary: &str) -> Result<()> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE sessions SET summary = ?2 WHERE id = ?1",
+                params![id, summary],
+            )
+            .with_context(|| format!("saving summary of session {id}"))?;
+        if n == 0 {
+            bail!("cannot save summary: no session {id} in the store");
+        }
+        Ok(())
+    }
+
     pub fn set_state(&self, id: &str, state: SessionState) -> Result<()> {
         self.conn
             .execute(
@@ -762,6 +786,7 @@ fn add_missing_columns(conn: &Connection) -> Result<()> {
     const ADDED: &[(&str, &str, &str)] = &[
         ("sessions", "auto", "INTEGER NOT NULL DEFAULT 0"),
         ("sessions", "yolo", "INTEGER NOT NULL DEFAULT 0"),
+        ("sessions", "summary", "TEXT"),
         ("messages", "sender_role", "TEXT"),
     ];
     for (table, name, decl) in ADDED {
@@ -797,7 +822,8 @@ CREATE TABLE sessions (
     spawned_by    TEXT REFERENCES sessions(id),
     spawn_task    TEXT,
     auto          INTEGER NOT NULL DEFAULT 0,
-    yolo          INTEGER NOT NULL DEFAULT 0
+    yolo          INTEGER NOT NULL DEFAULT 0,
+    summary       TEXT
 );
 CREATE INDEX sessions_cwd ON sessions(cwd, last_activity DESC);
 CREATE INDEX sessions_name ON sessions(name) WHERE name IS NOT NULL;
@@ -962,6 +988,31 @@ mod tests {
         assert_eq!(rows[1].sender_role, Some(SenderRole::Supervisor));
         drop(s);
         SessionStore::open(&path).expect("reopening after the column exists is a no-op");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn summary_round_trips_and_is_added_to_an_older_database() {
+        let path = temp_db();
+        {
+            let conn = Connection::open(&path).unwrap();
+            let without_summary = SCHEMA.replace(",\n    summary       TEXT", "");
+            assert_ne!(without_summary, SCHEMA, "the replace must strip the column");
+            conn.execute_batch(&without_summary).unwrap();
+            conn.execute_batch(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', '1');
+                 INSERT INTO sessions (id, cwd, created, last_activity) VALUES ('old', '/p', 't', 't');",
+            )
+            .unwrap();
+        }
+        let s = SessionStore::open(&path).unwrap();
+        assert_eq!(s.summary("old").unwrap(), None);
+        s.set_summary("old", "Fixing the login bug.").unwrap();
+        assert_eq!(
+            s.summary("old").unwrap().as_deref(),
+            Some("Fixing the login bug.")
+        );
+        assert!(s.set_summary("missing", "x").is_err());
         std::fs::remove_file(&path).ok();
     }
 

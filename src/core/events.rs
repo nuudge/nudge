@@ -44,6 +44,8 @@ pub struct PeerInfo {
     pub supervised: bool,
     pub session_id: Option<String>,
     pub task: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
 }
 
 // A row of the bare `/connect-peer` picker. `live` comes from probing the session's
@@ -74,6 +76,7 @@ pub enum AgentEvent {
         session_name: Option<String>,
         auto: bool,
         yolo: bool,
+        summary: Option<String>,
     },
     Capabilities {
         commands: Vec<CommandInfo>,
@@ -143,6 +146,8 @@ pub enum ControllerEvent {
         auto: bool,
         #[serde(default)]
         yolo: bool,
+        #[serde(default)]
+        summary: Option<String>,
     },
     Capabilities {
         commands: Vec<CommandInfo>,
