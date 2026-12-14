@@ -23,6 +23,10 @@ pub use types::{AgentConfig, AgentIo, Backend, LoopInput};
 use dispatch::dispatch_tools;
 use supervision::attribute_message;
 
+// About 8k tokens: a long paste plus follow-ups still merges, but a flood queued behind
+// a long turn can't become one request near the context limit.
+const COALESCE_CAP_BYTES: usize = 32 * 1024;
+
 pub async fn run_agent<P: Provider, B: Backend>(
     cfg: AgentConfig,
     provider: P,
@@ -159,10 +163,14 @@ async fn run_loop<P: Provider, B: Backend>(
         };
 
         // Coalesce already-queued messages from the same sender into one turn (fewer
-        // tokens); the first non-mergeable input is stashed for the next turn.
+        // tokens), up to a cap; the first input that doesn't fit is stashed for the next
+        // turn.
         loop {
             match ui_rx.try_recv() {
-                Ok((w, UiEvent::UserMessage { text })) if same_sender(&w, &who) => {
+                Ok((w, UiEvent::UserMessage { text }))
+                    if same_sender(&w, &who)
+                        && user_text.len() + text.len() <= COALESCE_CAP_BYTES =>
+                {
                     user_text.push_str("\n\n");
                     user_text.push_str(&text);
                 }

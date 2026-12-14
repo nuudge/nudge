@@ -249,7 +249,8 @@ impl BrokerHandle {
         self.ctl_tx.closed().await
     }
 
-    // The ui channel stays bounded: backpressure on one flooding sender is wanted.
+    // The broker drains each ui channel straight into the loop's unbounded queue, so its
+    // bound only smooths bursts; the loop's coalescing cap limits what one turn takes.
     async fn request_attach(
         &self,
         command: impl FnOnce(

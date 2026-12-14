@@ -5457,3 +5457,64 @@ async fn a_late_derived_name_never_overwrites_a_later_rename() {
     host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// A flood queued behind a long turn is split across turns at the coalescing cap, with
+// nothing lost or reordered.
+#[tokio::test]
+async fn a_backlog_is_coalesced_in_capped_batches() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (provider, mut gate) = parked(RecordingProvider { seen: seen.clone() });
+    let (host, mut ctrl, _, dir) = live(provider, false, Vec::new()).await;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    gate.parked().await;
+
+    let sent: Vec<String> = (0..100)
+        .map(|i| format!("m{i:03} {}", "x".repeat(1000)))
+        .collect();
+    for text in &sent {
+        ctrl.ui_tx
+            .send(UiEvent::UserMessage { text: text.clone() })
+            .await
+            .unwrap();
+    }
+    gate.release(100);
+
+    let last = sent.last().unwrap().clone();
+    let transcript = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(ControllerEvent::TurnComplete) = ctrl.events.recv().await {
+                let transcript = seen.lock().unwrap().clone();
+                let has_last = transcript.iter().any(|m| {
+                    matches!(&m.content[..], [ContentBlock::Text { text }] if text.ends_with(&last))
+                });
+                if has_last {
+                    return transcript;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the backlog was never fully taken");
+
+    let prompts: Vec<&str> = transcript
+        .iter()
+        .filter(|m| m.role == "user")
+        .skip(1)
+        .map(|m| match &m.content[..] {
+            [ContentBlock::Text { text }] => text.as_str(),
+            other => panic!("expected a text prompt, got {other:?}"),
+        })
+        .collect();
+    assert!(prompts.len() >= 3, "{} batches", prompts.len());
+    for prompt in &prompts {
+        assert!(prompt.len() <= 32 * 1024, "a {}-byte prompt", prompt.len());
+    }
+    let received: Vec<&str> = prompts.iter().flat_map(|p| p.split("\n\n")).collect();
+    assert_eq!(received, sent);
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
