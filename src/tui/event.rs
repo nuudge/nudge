@@ -146,10 +146,15 @@ impl App {
             }
             // The /model picker renders from the daemon's models, not a compiled-in list.
             ControllerEvent::Capabilities {
-                models, commands, ..
+                models,
+                commands,
+                mcp,
+                peers,
             } => {
                 self.models = models;
                 self.commands = commands;
+                self.mcp = mcp;
+                self.peers = peers;
             }
         }
     }
