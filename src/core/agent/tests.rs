@@ -5822,3 +5822,58 @@ async fn a_peers_summary_reaches_capabilities() {
     host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// A peer edge gets no replay, so it opens with the current state, summary included.
+#[tokio::test]
+async fn an_unreplayed_attach_starts_from_the_current_session_info() {
+    let (provider, _gate, _) = summarizer();
+    let (host, _ctrl, _, dir) =
+        live_summaries(provider, Some("Fixing the login bug."), Vec::new()).await;
+    let mut peer = host
+        .broker_handle()
+        .attach_live(
+            agent_who("p"),
+            crate::core::ClientProfile::agent(),
+            SenderRole::Peer,
+        )
+        .await
+        .unwrap();
+    match peer.events.try_recv() {
+        Ok(ControllerEvent::SessionInfo { summary, .. }) => {
+            assert_eq!(summary.as_deref(), Some("Fixing the login bug."))
+        }
+        other => panic!("expected the current SessionInfo, got {other:?}"),
+    }
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_connected_peers_stored_summary_shows_without_it_emitting_anything() {
+    let (provider, _gate, _) = summarizer();
+    let (child, _child_ctrl, _, child_dir) =
+        live_summaries(provider, Some("Fixing flaky tests."), Vec::new()).await;
+    let edge = child
+        .broker_handle()
+        .attach_live(
+            agent_who("parent"),
+            crate::core::ClientProfile::agent(),
+            SenderRole::Peer,
+        )
+        .await
+        .unwrap();
+    let peers = PeerSet::default();
+    peers.register(PeerRegistration::new(edge, agent_who("child")));
+    let (host, mut ctrl, dir) = live_peers(FakeProvider, peers, |_| None).await;
+
+    next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::Capabilities { peers, .. }
+            if peers.len() == 1 && peers[0].summary.as_deref() == Some("Fixing flaky tests."))
+    })
+    .await;
+
+    host.shutdown().await.unwrap();
+    child.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&child_dir).ok();
+}

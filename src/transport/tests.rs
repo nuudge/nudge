@@ -63,6 +63,30 @@ async fn next_event(ctrl: &mut Controller) -> Option<ControllerEvent> {
         .expect("timed out waiting for a controller event")
 }
 
+// A peer edge opens with the target's state snapshot.
+async fn skip_state(ctrl: &mut Controller) {
+    assert!(matches!(
+        next_event(ctrl).await,
+        Some(ControllerEvent::SessionInfo { .. })
+    ));
+    assert!(matches!(
+        next_event(ctrl).await,
+        Some(ControllerEvent::Capabilities { .. })
+    ));
+}
+
+async fn next_live(streams: &mut PeerStreams) -> (u64, Option<ControllerEvent>) {
+    loop {
+        let (id, ev) = streams.next_event().await;
+        if !matches!(
+            ev,
+            Some(ControllerEvent::SessionInfo { .. } | ControllerEvent::Capabilities { .. })
+        ) {
+            return (id, ev);
+        }
+    }
+}
+
 async fn expect_text(ctrl: &mut Controller, want: &str) {
     match next_event(ctrl).await {
         Some(ControllerEvent::AssistantText { text }) if text == want => {}
@@ -222,7 +246,7 @@ async fn socket_peer_of_a_human_attended_session_is_unsupervised() {
         tx.send(AgentEvent::AssistantText { text: text.into() })
             .await
             .unwrap();
-        match timeout(Duration::from_secs(5), streams.next_event())
+        match timeout(Duration::from_secs(5), next_live(streams))
             .await
             .expect("observe timeout")
         {
@@ -254,6 +278,7 @@ async fn socket_peer_of_an_unattended_session_supervises_it() {
     );
 
     let mut forward = peer_b.controller;
+    skip_state(&mut forward).await;
     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel::<bool>();
     bb_b.agent_tx
         .send(AgentEvent::PermissionRequest {
@@ -918,7 +943,7 @@ async fn duplex_peer_edge_mutual_drive_and_observe_over_one_socket() {
         })
         .await
         .unwrap();
-    match timeout(Duration::from_secs(5), streams_a.next_event())
+    match timeout(Duration::from_secs(5), next_live(&mut streams_a))
         .await
         .expect("A observe timeout")
     {
@@ -957,7 +982,7 @@ async fn duplex_peer_edge_mutual_drive_and_observe_over_one_socket() {
         })
         .await
         .unwrap();
-    match timeout(Duration::from_secs(5), streams_b.next_event())
+    match timeout(Duration::from_secs(5), next_live(&mut streams_b))
         .await
         .expect("B observe timeout")
     {

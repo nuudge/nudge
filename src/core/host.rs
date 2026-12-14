@@ -613,9 +613,19 @@ async fn broker(
                     }
                 }
                 // No await in this handler, so replay strictly precedes live
-                // events for this controller. A prompt still awaiting an answer is live
+                // events for this controller. Every state change is recorded, so a
+                // replay already ends on the current snapshots; an unreplayed attach gets
+                // them up front instead, e.g. so a peer sees this session's summary at
+                // once. A prompt still awaiting an answer is live
                 // state, so even an unreplayed attach gets it, or a newly attached
                 // supervisor could never answer it.
+                if !replay {
+                    for ev in [control.session_info(), control.capabilities()] {
+                        if let Some(projected) = project(&profile, &translate(ev, &mut pending)) {
+                            let _ = event_tx.send(projected);
+                        }
+                    }
+                }
                 for ev in &buffer {
                     let open_prompt = matches!(ev, ControllerEvent::PermissionRequest { tool_use_id, .. }
                         if pending.contains_key(tool_use_id));
@@ -1913,6 +1923,56 @@ mod tests {
         }
     }
 
+    // An unreplayed attach opens with the current state snapshot.
+    fn skip_state(ctrl: &mut Controller) {
+        assert!(matches!(
+            ctrl.events.try_recv(),
+            Ok(ControllerEvent::SessionInfo { .. })
+        ));
+        assert!(matches!(
+            ctrl.events.try_recv(),
+            Ok(ControllerEvent::Capabilities { .. })
+        ));
+    }
+
+    // Every change is recorded, so the replay already ends on the current snapshots.
+    #[tokio::test]
+    async fn a_replayed_attach_gets_no_extra_state_snapshot() {
+        let info = ControllerEvent::SessionInfo {
+            model: "bare-model".into(),
+            cwd: "/bare".into(),
+            git_branch: None,
+            session_id: "bare".into(),
+            session_name: None,
+            auto: false,
+            yolo: false,
+            summary: None,
+        };
+        let caps = ControllerEvent::Capabilities {
+            commands: Vec::new(),
+            models: Vec::new(),
+            mcp: Vec::new(),
+            peers: Vec::new(),
+        };
+        let bb = spawn_bare_broker(vec![info, caps]);
+        let mut human = bb.handle.attach(ClientIdentity::human("h")).await.unwrap();
+        let mut replayed = Vec::new();
+        while let Ok(ev) = human.events.try_recv() {
+            replayed.push(ev);
+        }
+        assert!(
+            matches!(
+                replayed[..],
+                [
+                    ControllerEvent::SessionInfo { .. },
+                    ControllerEvent::Capabilities { .. }
+                ]
+            ),
+            "{replayed:?}"
+        );
+        bb.task.abort();
+    }
+
     #[tokio::test]
     async fn the_broker_assigns_each_sender_its_role() {
         use crate::core::peer::PeerRegistration;
@@ -1989,6 +2049,8 @@ mod tests {
             .await
             .unwrap();
         let mut human = bb.handle.attach(ClientIdentity::human("h")).await.unwrap();
+        skip_state(&mut dialer);
+        skip_state(&mut back);
 
         bb.agent_tx
             .send(AgentEvent::AssistantText { text: "new".into() })
@@ -2050,6 +2112,7 @@ mod tests {
         ));
 
         let (mut peer, _) = bb.handle.attach_peer(agent("a")).await.unwrap();
+        skip_state(&mut peer);
         match peer.events.recv().await {
             Some(ControllerEvent::PermissionRequest { tool_use_id, .. }) => {
                 assert_eq!(tool_use_id, "open")

@@ -482,19 +482,21 @@ impl ControlPlane {
             change(s);
             *s != before
         });
-        changed.then(|| {
-            let s = self.state.borrow();
-            AgentEvent::SessionInfo {
-                model: s.model.clone(),
-                cwd: tilde_path(&self.cwd),
-                git_branch: s.branch.clone(),
-                session_id: self.session_id.clone(),
-                session_name: s.name.clone(),
-                auto: s.mode == SessionMode::Auto,
-                yolo: s.mode == SessionMode::Yolo,
-                summary: s.summary.clone(),
-            }
-        })
+        changed.then(|| self.session_info())
+    }
+
+    pub(crate) fn session_info(&self) -> AgentEvent {
+        let s = self.state.borrow();
+        AgentEvent::SessionInfo {
+            model: s.model.clone(),
+            cwd: tilde_path(&self.cwd),
+            git_branch: s.branch.clone(),
+            session_id: self.session_id.clone(),
+            session_name: s.name.clone(),
+            auto: s.mode == SessionMode::Auto,
+            yolo: s.mode == SessionMode::Yolo,
+            summary: s.summary.clone(),
+        }
     }
 }
 
