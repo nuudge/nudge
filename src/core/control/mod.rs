@@ -2,6 +2,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::{mpsc, watch};
 
@@ -93,9 +94,10 @@ pub(crate) fn ask_with<P: Provider + Send + Sync + 'static>(provider: Arc<P>) ->
 
 // Results of slow work the control plane spawned, applied when they re-enter the broker.
 pub(crate) enum Outcome {
+    // A derived name, tagged with the rename that asked for it.
     Named {
         name: String,
-        branch: Option<String>,
+        rename: u64,
     },
     // Raised by the work while it runs, e.g. an OAuth authorize URL.
     Event(AgentEvent),
@@ -139,6 +141,8 @@ pub(crate) struct ControlPlane {
     cwd: PathBuf,
     can_spawn: bool,
     ask: Ask,
+    // Counts renames, so a derived name that arrives after a newer rename is dropped.
+    renames: AtomicU64,
     outcomes: mpsc::UnboundedSender<Outcome>,
 }
 
@@ -158,6 +162,7 @@ impl ControlPlane {
             cwd: parts.cwd,
             can_spawn: parts.can_spawn,
             ask: parts.ask,
+            renames: AtomicU64::new(0),
             outcomes,
         };
         (plane, outcomes_rx)
@@ -263,7 +268,13 @@ impl ControlPlane {
 
     pub(crate) fn apply(&self, outcome: Outcome) -> Vec<AgentEvent> {
         match outcome {
-            Outcome::Named { name, branch } => self.finish_rename(name, branch),
+            Outcome::Named { name, rename } => {
+                // A later rename, explicit or derived, has taken its place.
+                if rename != self.renames.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                self.finish_rename(name)
+            }
             Outcome::Event(ev) => vec![ev],
             Outcome::McpLoaded(text) => vec![notice(text), self.capabilities()],
             Outcome::Picker { .. } => unreachable!("the broker routes it to its requester"),
@@ -333,6 +344,7 @@ impl ControlPlane {
     }
 
     fn rename(&self, requested: Option<String>, history: &[ControllerEvent]) -> Vec<AgentEvent> {
+        let rename = self.renames.fetch_add(1, Ordering::Relaxed) + 1;
         let state = self.state.borrow().clone();
         let name = match requested {
             Some(n) if !n.trim().is_empty() => n.trim().to_string(),
@@ -342,7 +354,7 @@ impl ControlPlane {
                 None => {
                     let fallback = fallback_name(&self.cwd, &self.session_id);
                     let Some(prompt) = title_prompt(history) else {
-                        return self.finish_rename(fallback, None);
+                        return self.finish_rename(fallback);
                     };
                     let ask = self.ask.clone();
                     let outcomes = self.outcomes.clone();
@@ -352,17 +364,19 @@ impl ControlPlane {
                             .ok()
                             .and_then(|r| title_from_response(&r))
                             .unwrap_or(fallback);
-                        let _ = outcomes.send(Outcome::Named { name, branch: None });
+                        let _ = outcomes.send(Outcome::Named { name, rename });
                     });
                     return Vec::new();
                 }
             },
         };
-        self.finish_rename(name, state.branch)
+        self.finish_rename(name)
     }
 
-    // The Notice matters: the TUI can't know a derived name synchronously.
-    fn finish_rename(&self, name: String, branch: Option<String>) -> Vec<AgentEvent> {
+    // The Notice matters: the TUI can't know a derived name synchronously. The branch is
+    // read now, since a derived name can arrive after a branch update.
+    fn finish_rename(&self, name: String) -> Vec<AgentEvent> {
+        let branch = self.state.borrow().branch.clone();
         if let Err(e) = self
             .store
             .set_name(&self.session_id, &name, branch.as_deref())

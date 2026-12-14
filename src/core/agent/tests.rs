@@ -5412,3 +5412,48 @@ async fn a_check_in_from_a_child_dismissed_mid_turn_is_dropped() {
     host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// A derived name that arrives after an explicit rename must not replace it.
+#[tokio::test]
+async fn a_late_derived_name_never_overwrites_a_later_rename() {
+    let (provider, mut gate) = parked(ScriptedProvider {
+        responses: std::sync::Mutex::new(vec![end_turn_response("Fix the Login Bug")]),
+        seen_messages: Default::default(),
+        seen_tools: Default::default(),
+    });
+    let seed = vec![ControllerEvent::UserMessage {
+        text: "please fix the login bug".into(),
+        sender: "h".into(),
+        role: SenderRole::Supervisor,
+    }];
+    let (host, mut ctrl, id, dir) = live(provider, false, seed).await;
+
+    command(&ctrl, "/session-rename").await;
+    gate.parked().await;
+    command(&ctrl, "/session-rename foo").await;
+    next_event(&mut ctrl, notice_with("session renamed to 'foo'")).await;
+
+    gate.release(1);
+    // Give the late title time to come back through the broker.
+    let mut late = Vec::new();
+    while let Ok(Some(ev)) =
+        tokio::time::timeout(std::time::Duration::from_millis(300), ctrl.events.recv()).await
+    {
+        late.push(ev);
+    }
+    assert!(
+        !late
+            .iter()
+            .any(|ev| matches!(ev, ControllerEvent::Notice { text } if text.contains("renamed"))),
+        "{late:?}"
+    );
+    let row = SessionStore::open(&dir.join("nudge.db"))
+        .unwrap()
+        .session(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.name.as_deref(), Some("foo"));
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
