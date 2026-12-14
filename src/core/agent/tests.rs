@@ -4533,15 +4533,26 @@ async fn an_edge_queued_with_the_task_is_usable_from_the_first_request() {
 // Each request's system text and messages.
 type SeenRequests = Vec<(String, Vec<Message>)>;
 
-// Drops the peer's far end during the first request, so the edge closes mid-turn.
+// Drops the peer's far end during the first request, so the edge closes mid-turn, and
+// returns once the broker has noticed, as it does during a real request's latency.
 struct DisconnectingProvider {
     far_end: std::sync::Mutex<Option<mpsc::Receiver<UiEvent>>>,
+    peers: PeerSet,
     responses: std::sync::Mutex<Vec<Response>>,
     seen: std::sync::Arc<std::sync::Mutex<SeenRequests>>,
 }
 impl Provider for DisconnectingProvider {
     async fn complete(&self, req: &Request<'_>) -> Result<Response> {
-        self.far_end.lock().unwrap().take();
+        let dropped = self.far_end.lock().unwrap().take().is_some();
+        if dropped {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !self.peers.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the broker never noticed the dropped edge");
+        }
         let system = req.system.iter().map(|b| b.text.as_str()).collect();
         self.seen
             .lock()
@@ -4563,6 +4574,7 @@ async fn message_to_a_peer_gone_mid_turn_fails_and_the_peer_is_reaped() {
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let provider = DisconnectingProvider {
         far_end: std::sync::Mutex::new(Some(peer_ui)),
+        peers: peers.clone(),
         responses: std::sync::Mutex::new(vec![
             tool_use_response(
                 "MessagePeer",
@@ -5594,6 +5606,26 @@ async fn a_picker_for_a_detached_requester_is_dropped() {
             .any(|ev| matches!(ev, ControllerEvent::SessionPicker { .. })),
         "{seen:?}"
     );
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// A far side that drops only its ui half is noticed by the broker with no turn running.
+#[tokio::test]
+async fn an_idle_session_notices_a_peer_dropping_only_its_ui_half() {
+    let (host, mut ctrl, dir, _child_ev, child_ui) = live_with_child(FakeProvider).await;
+    drop(child_ui);
+
+    next_event(&mut ctrl, notice_with("[peer child-1] disconnected")).await;
+    match next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::Capabilities { .. })
+    })
+    .await
+    {
+        ControllerEvent::Capabilities { peers, .. } => assert!(peers.is_empty(), "{peers:?}"),
+        _ => unreachable!(),
+    }
 
     host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();

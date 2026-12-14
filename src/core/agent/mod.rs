@@ -212,14 +212,6 @@ async fn run_loop<P: Provider, B: Backend>(
         // Thinking blocks carry model-bound signatures, so a turn keeps one model.
         let model = state.borrow().model.clone();
         for iteration in 0..cfg.max_iterations {
-            for name in peers.reap_closed() {
-                let _ = agent_tx
-                    .send(AgentEvent::Notice {
-                        log: true,
-                        text: format!("[peer {name}] disconnected"),
-                    })
-                    .await;
-            }
             let mode = state.borrow().mode;
             let req = turn_request(
                 &cfg,
