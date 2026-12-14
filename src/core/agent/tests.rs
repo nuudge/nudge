@@ -4405,9 +4405,8 @@ async fn bare_connect_peer_with_nothing_to_list_sends_a_notice() {
     assert!(sessions.is_empty());
 }
 
-// The counterpart of the old rule that a picker waited for the turn: /peers, a bare
-// /connect-peer and an unknown command all answer while the turn runs. The picker goes
-// only to the controller that asked, and is never replayed.
+// /peers, a bare /connect-peer and an unknown command all answer while the turn runs.
+// The picker goes only to the controller that asked, and is never replayed.
 #[tokio::test]
 async fn peer_commands_answer_while_a_turn_runs() {
     let (provider, mut gate) = parked(FakeProvider);
@@ -4781,8 +4780,8 @@ async fn a_failed_resume_count_is_skipped_and_the_turn_still_runs() {
     );
 }
 
-// The loop reads its queue only between turns. More queued input than a bounded channel
-// holds used to park the broker on the send, so nobody could attach until the turn ended.
+// The loop reads its queue only between turns, so however much input queues behind a
+// running turn, the broker must still answer an attach.
 #[tokio::test]
 async fn a_backlog_behind_a_running_turn_never_stalls_the_broker() {
     let (session, dir) = mk_session();
@@ -4824,8 +4823,7 @@ async fn a_backlog_behind_a_running_turn_never_stalls_the_broker() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-// The counterpart of `a_picker_request_queued_mid_turn_is_answered_after_the_turn` for
-// the commands the control plane answers: none waits for the running turn.
+// The commands the control plane answers never wait for the running turn.
 #[tokio::test]
 async fn control_plane_commands_answer_while_a_turn_runs() {
     let (provider, mut gate) = parked(FakeProvider);
@@ -5055,7 +5053,7 @@ fn mcp_capabilities(loaded: bool) -> impl Fn(&ControllerEvent) -> bool {
     }
 }
 
-// Load and unload re-emit Capabilities, as they did from the loop.
+// Load and unload each re-emit Capabilities.
 #[tokio::test]
 async fn mcp_commands_answer_while_a_turn_runs() {
     let (provider, mut gate) = parked(FakeProvider);
@@ -5499,6 +5497,103 @@ async fn a_backlog_is_coalesced_in_capped_batches() {
     }
     let received: Vec<&str> = prompts.iter().flat_map(|p| p.split("\n\n")).collect();
     assert_eq!(received, sent);
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+type ListReply = tokio::sync::oneshot::Sender<Vec<crate::core::SessionChoice>>;
+
+// A lister whose calls each report in on `called` and wait for the reply the test sends,
+// so a test controls when, and in which order, listings finish.
+fn held_lister() -> (
+    crate::core::peer::SessionLister,
+    mpsc::UnboundedReceiver<ListReply>,
+) {
+    let (called, calls) = mpsc::unbounded_channel();
+    let lister: crate::core::peer::SessionLister = Box::new(move || {
+        let (reply, listed) = tokio::sync::oneshot::channel();
+        let _ = called.send(reply);
+        Box::pin(async move { Ok(listed.await.unwrap_or_default()) })
+    });
+    (lister, calls)
+}
+
+fn listing(id: &str) -> Vec<crate::core::SessionChoice> {
+    vec![crate::core::SessionChoice {
+        id: id.into(),
+        name: None,
+        live: true,
+        turns: 0,
+        last_activity: 0,
+        connected: false,
+    }]
+}
+
+async fn next_picker(ctrl: &mut Controller) -> Vec<String> {
+    match next_event(ctrl, |ev| {
+        matches!(ev, ControllerEvent::SessionPicker { .. })
+    })
+    .await
+    {
+        ControllerEvent::SessionPicker { sessions } => sessions.into_iter().map(|c| c.id).collect(),
+        _ => unreachable!(),
+    }
+}
+
+// Two listings finishing in the opposite order still each reach the controller that
+// asked for them.
+#[tokio::test]
+async fn pickers_finishing_out_of_order_reach_their_requesters() {
+    let (lister, mut calls) = held_lister();
+    let (host, mut a, dir) = live_peers(FakeProvider, PeerSet::default(), |_| Some(lister)).await;
+    let mut b = host.attach(ClientIdentity::human("b")).await.unwrap();
+
+    command(&a, "/connect-peer").await;
+    let for_a = calls.recv().await.unwrap();
+    command(&b, "/connect-peer").await;
+    let for_b = calls.recv().await.unwrap();
+
+    for_b.send(listing("for-b")).unwrap();
+    assert_eq!(next_picker(&mut b).await, ["for-b"]);
+    for_a.send(listing("for-a")).unwrap();
+    assert_eq!(next_picker(&mut a).await, ["for-a"]);
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// A requester that detaches before its listing finishes gets nothing, and the picker is
+// neither sent to anyone else nor left to break the broker.
+#[tokio::test]
+async fn a_picker_for_a_detached_requester_is_dropped() {
+    let (lister, mut calls) = held_lister();
+    let (host, gone, dir) = live_peers(FakeProvider, PeerSet::default(), |_| Some(lister)).await;
+    let mut stays = host.attach(ClientIdentity::human("b")).await.unwrap();
+
+    command(&gone, "/connect-peer").await;
+    let reply = calls.recv().await.unwrap();
+    drop(gone);
+    reply.send(listing("other")).unwrap();
+    // Let the listing reach the broker before checking it still answers.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    command(&stays, "/peers").await;
+    let mut seen = Vec::new();
+    loop {
+        let ev = next_event(&mut stays, |_| true).await;
+        let done = matches!(&ev, ControllerEvent::Notice { text } if text == "no peers held");
+        seen.push(ev);
+        if done {
+            break;
+        }
+    }
+    assert!(
+        !seen
+            .iter()
+            .any(|ev| matches!(ev, ControllerEvent::SessionPicker { .. })),
+        "{seen:?}"
+    );
 
     host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();

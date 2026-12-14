@@ -13,7 +13,7 @@ pub enum SessionMode {
     Yolo,
 }
 
-// Name and mode live in the control plane's `SessionState`; this keeps only what the
+// Name and mode live in the control plane's `SessionMeta`; this keeps only what the
 // loop needs to log the conversation.
 pub struct Session {
     pub id: String,

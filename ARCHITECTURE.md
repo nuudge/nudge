@@ -63,7 +63,9 @@ graph LR
   loop -->|"execute / schemas / permission"| backend
   loop -->|"log(message)"| session
   loop -->|"AgentEvent (+ oneshot for permission)"| broker
-  broker -->|"UiEvent"| loop
+  loop -->|"git branch (watch)"| broker
+  broker -->|"user messages, Quit, check-ins"| loop
+  broker -->|"SessionMeta: model, mode (watch)"| loop
 
   subgraph fe [front-end · same or remote process]
     controller["Controller<br/>events: Receiver&lt;ControllerEvent&gt;<br/>ui_tx: Sender&lt;UiEvent&gt;"]
@@ -77,23 +79,22 @@ graph LR
 
 ### Event vocabulary (`core/events.rs`)
 
-- **`UiEvent`** - front-end → loop: `UserMessage`, `Command { line }` (a raw
+- **`UiEvent`** - front-end → broker: `UserMessage`, `Command { line }` (a raw
   `/…` slash-command line parsed server-side by `core/control/command.rs`),
   `PermissionResponse`, `Quit`. One command surface for every client — the grammar
   lives in one place, not re-implemented per front-end. The broker answers every
-  command itself (in `core/control/`) without waiting for the loop, so commands work
-  mid-turn; the loop receives only conversation. Slow work (a derived name, an MCP
-  connect, the session list for the picker, a peer dial) runs in spawned tasks whose
-  results re-enter the broker.
+  command and permission response itself (in `core/control/`) without waiting for
+  the loop, so they work mid-turn, and forwards only `UserMessage` and `Quit` to the
+  loop. Slow work (a derived name, an MCP connect, the session list for the picker,
+  a peer dial) runs in spawned tasks whose results re-enter the broker.
 - **`AgentEvent`** - loop → broker: assistant text/thinking, tool start/result,
-  usage, `PermissionRequest` (carries a `oneshot` reply slot), `Notice`, `Error`,
-  and `GitBranch` (read at each turn end). The broker folds the branch into its
-  session state and emits `SessionInfo` when that state changes. It also reads every
-  peer edge itself (narration, disconnects, registrations), hands supervised peers'
-  check-ins to the loop between turns, and emits `Capabilities` (the
-  command/model/MCP catalog plus the roster) after a roster change or an MCP load or
-  unload. Deliberately **not**
-  serializable.
+  usage, `PermissionRequest` (carries a `oneshot` reply slot), `Notice`, `Error`.
+  The loop also publishes its git branch at each turn end on a `watch`; the broker
+  folds it into its session state and emits `SessionInfo` when that state changes.
+  The broker reads every peer edge itself (narration, disconnects, registrations, in
+  `core/control/peers.rs`), hands supervised peers' check-ins to the loop between
+  turns, and emits `Capabilities` (the command/model/MCP catalog plus the roster)
+  after a roster change or an MCP load or unload. Deliberately **not** serializable.
 - **`ControllerEvent`** - broker → front-end: a `Clone + Serialize` mirror of
   `AgentEvent` with the `oneshot` terminated and `UserMessage` echoes +
   `PermissionResolved` markers injected, so any controller (live or
@@ -127,11 +128,10 @@ graph TD
 
 The `SessionHandle` trait exposes three operations:
 
-- **`attach`** — bind a front-end; returns `None` if the broker's single-attach
-  lock is held elsewhere.
-- **`attach_force`** — same but overrides the lock (local TUI force-takeover,
-  so the physically-present machine can reclaim a session a phone left attached).
-  Only `SessionHost` overrides the default; `--attach` clients never force.
+- **`attach`** — bind a front-end; every attach is admitted and starts with a full
+  replay. `None` means the transport or broker is gone.
+- **`attach_force`** — same as `attach` today; an inert seam for a future
+  local-TUI reclaim policy, called by `tui::run` on foreground.
 - **`detach`** — release the front-end without ending the session (`/background`);
   the loop keeps running headless and buffers events for the next `attach`.
 
