@@ -37,11 +37,18 @@ pub async fn host(cli: Cli) -> Result<()> {
     if cli.daemon && !cli.local && config.relay.is_none() {
         anyhow::bail!("--daemon serves the relay too: set NUDGE_RELAY, or pass --local");
     }
-    let (session, entries, dropped, added) = match &cli.resume {
-        None => (coding::open_new()?, Vec::new(), 0, 0),
+    let (session, entries, dropped, added, name, session_mode) = match &cli.resume {
+        None => (
+            coding::open_new()?,
+            Vec::new(),
+            0,
+            0,
+            None,
+            SessionMode::Normal,
+        ),
         Some(id) => {
             let r = coding::open_resume(id)?;
-            (r.session, r.entries, r.dropped, r.added)
+            (r.session, r.entries, r.dropped, r.added, r.name, r.mode)
         }
     };
 
@@ -86,9 +93,9 @@ pub async fn host(cli: Cli) -> Result<()> {
     let who = local_identity();
     let mut ui_cfg = tui::UiConfig {
         session_id: session.id.clone(),
-        session_name: session.name.clone(),
-        auto: session.mode == SessionMode::Auto,
-        yolo: session.mode == SessionMode::Yolo,
+        session_name: name.clone(),
+        auto: session_mode == SessionMode::Auto,
+        yolo: session_mode == SessionMode::Yolo,
         model: config.model.clone(),
         thinking_display: thinking_display.clone(),
         pairing_qr: None,
@@ -106,17 +113,13 @@ pub async fn host(cli: Cli) -> Result<()> {
         theme,
     };
     let cfg = AgentConfig {
-        model: config.model.clone(),
         max_tokens: MAX_TOKENS,
         max_iterations: config.max_iterations,
         thinking_display,
-        models: Vec::new(),
     };
     let provider = llm::AnthropicProvider::new(config.anthropic_api_key);
 
     ui_cfg.models = resolve_models(&provider, MODELS).await;
-    let mut cfg = cfg;
-    cfg.models = ui_cfg.models.clone();
 
     // Failures are skipped; a TUI user also sees them as Notices, since the log is out of view.
     let mut startup_errors = Vec::new();
@@ -139,15 +142,29 @@ pub async fn host(cli: Cli) -> Result<()> {
     }
 
     if cli.print_prompt {
-        return coding::print_preamble(&cfg, &provider, &session, &mcp, &skills, config.web_search)
-            .await;
+        return coding::print_preamble(
+            &cfg,
+            &config.model,
+            &provider,
+            &session,
+            &mcp,
+            &skills,
+            config.web_search,
+        )
+        .await;
     }
 
     let listener = transport::bind_listener(&socket_path)?;
 
     let role = subagent_role(parent.is_some());
     let mut backend =
-        coding::CodingBackend::new(session.cwd.clone(), mcp, skills, config.web_search);
+        coding::CodingBackend::new(session.cwd.clone(), mcp.clone(), skills, config.web_search);
+    let state = core::SessionMeta {
+        model: config.model.clone(),
+        mode: session_mode,
+        name,
+        branch: backend.git_branch(),
+    };
 
     // Front-ends rebuild history purely from the replayed event stream; the
     // model's conversation is rebuilt separately from the same entries.
@@ -158,21 +175,21 @@ pub async fn host(cli: Cli) -> Result<()> {
     seed.insert(
         0,
         core::ControllerEvent::SessionInfo {
-            model: cfg.model.clone(),
+            model: state.model.clone(),
             cwd: session.cwd_display(),
-            git_branch: backend.git_branch(),
+            git_branch: state.branch.clone(),
             session_id: session.id.clone(),
-            session_name: session.name.clone(),
-            auto: session.mode == SessionMode::Auto,
-            yolo: session.mode == SessionMode::Yolo,
+            session_name: state.name.clone(),
+            auto: state.mode == SessionMode::Auto,
+            yolo: state.mode == SessionMode::Yolo,
         },
     );
     seed.insert(
         1,
         core::ControllerEvent::Capabilities {
-            commands: core::agent::command_catalog(),
-            models: cfg.models.clone(),
-            mcp: backend.mcp_catalog(),
+            commands: core::control::command_catalog(),
+            models: ui_cfg.models.clone(),
+            mcp: core::McpControl::catalog(&mcp),
             peers: Vec::new(),
         },
     );
@@ -183,7 +200,7 @@ pub async fn host(cli: Cli) -> Result<()> {
     }
     let peer_identity = core::ClientIdentity {
         kind: core::ClientKind::Agent,
-        name: peer_name(session.name.as_deref(), &session.id),
+        name: peer_name(state.name.as_deref(), &session.id),
         session_id: Some(session.id.clone()),
         task: None,
     };
@@ -231,7 +248,13 @@ pub async fn host(cli: Cli) -> Result<()> {
         backend,
         session,
         initial_messages,
-        seed,
+        core::ControlInit {
+            seed,
+            state,
+            store: coding::open_store()?,
+            mcp: std::sync::Arc::new(mcp),
+            models: ui_cfg.models.clone(),
+        },
         core::PeerWiring {
             factory,
             initial_peers: Default::default(),
@@ -434,10 +457,12 @@ mod tests {
         bb.task.abort();
     }
 
+    // A bare broker can't dial, so its answer proves the command arrived; the command
+    // itself is never echoed to other controllers.
     #[tokio::test]
-    async fn startup_connect_reaches_the_loop_as_a_command_and_is_not_echoed() {
+    async fn startup_connect_arrives_as_a_command_and_is_not_echoed() {
         use std::time::Duration;
-        let mut bb = core::host::spawn_bare_broker(Vec::new());
+        let bb = core::host::spawn_bare_broker(Vec::new());
         let mut watcher = bb
             .handle
             .attach_as(
@@ -449,17 +474,17 @@ mod tests {
 
         request_connect(&bb.handle, ClientIdentity::human("me"), "nudge:secret").await;
 
-        match tokio::time::timeout(Duration::from_secs(5), bb.loop_ui_rx.recv()).await {
-            Ok(Some((_, core::UiEvent::Command { line }))) => {
-                assert_eq!(line, "/connect-peer nudge:secret")
+        match tokio::time::timeout(Duration::from_secs(5), watcher.events.recv()).await {
+            Ok(Some(core::ControllerEvent::Notice { text })) => {
+                assert_eq!(text, "peer connections are not available in this session")
             }
-            other => panic!("expected the /connect-peer command, got {other:?}"),
+            other => panic!("expected the /connect-peer answer, got {other:?}"),
         }
         assert!(
             tokio::time::timeout(Duration::from_millis(200), watcher.events.recv())
                 .await
                 .is_err(),
-            "the command must not reach other controllers"
+            "nothing else reaches other controllers"
         );
         bb.task.abort();
     }

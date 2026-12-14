@@ -1,11 +1,8 @@
 use anyhow::Result;
 
 use super::events::{AgentEvent, UiEvent};
-use crate::core::host::BrokerHandle;
 use crate::core::identity::Author;
-use crate::core::peer::{
-    PeerDialer, PeerFactory, PeerRegistration, PeerSet, Registered, SessionLister,
-};
+use crate::core::peer::{PeerFactory, PeerSet};
 use crate::core::session::{LoggedMessage, Session, SessionMode};
 use crate::llm::{
     CODE_EXECUTION_NOTICE, ContentBlock, Message, Provider, Request, WEB_FETCH_TOOL,
@@ -13,26 +10,22 @@ use crate::llm::{
     web_search_query, web_search_results,
 };
 
-mod command;
 mod dispatch;
-mod naming;
 mod peer_tools;
-mod session_info;
 mod steering;
-mod supervision;
+pub(crate) mod supervision;
 #[cfg(test)]
 mod tests;
 mod types;
 
-pub use command::{McpCommand, command_catalog};
-pub(crate) use command::{pre_approves_permissions, requests_session_picker};
 pub use types::{AgentConfig, AgentIo, Backend, LoopInput};
 
-use command::Command;
 use dispatch::dispatch_tools;
-use naming::{fallback_name, short_id, title_from_response, title_prompt};
-use session_info::{emit_session_info_if_changed, finalize_rename};
-use supervision::{attribute_message, recv_registration, supervise_peer_event};
+use supervision::attribute_message;
+
+// About 8k tokens: a long paste plus follow-ups still merges, but a flood queued behind
+// a long turn can't become one request near the context limit.
+const COALESCE_CAP_BYTES: usize = 32 * 1024;
 
 pub async fn run_agent<P: Provider, B: Backend>(
     cfg: AgentConfig,
@@ -50,7 +43,7 @@ pub async fn run_agent<P: Provider, B: Backend>(
 }
 
 async fn run_loop<P: Provider, B: Backend>(
-    mut cfg: AgentConfig,
+    cfg: AgentConfig,
     provider: P,
     mut backend: B,
     session: &mut Session,
@@ -59,32 +52,25 @@ async fn run_loop<P: Provider, B: Backend>(
 ) -> Result<()> {
     let AgentIo {
         mut ui_rx,
+        mut checkin_rx,
         agent_tx,
-        mut peers,
-        mut peer_register_rx,
+        peers,
         peer_factory,
-        peer_dialer,
-        session_lister,
         self_handle,
         multi_driver,
+        state,
+        branch,
     } = io;
     let mut messages: Vec<Message> = initial_messages;
     // Rollback point on a mid-turn API error: the API rejects consecutive user turns and
     // tool_use turns missing their tool_results.
     let mut last_good_snapshot = Snapshot::of(&messages);
 
-    let mut last_session_ctx = (
-        cfg.model.clone(),
-        backend.git_branch(),
-        session.name.clone(),
-        session.mode,
-    );
-
     // A coalesce over-read stashes one input here; the next turn consumes it first.
     let mut pending_input: Option<LoopInput> = None;
     let mut last_context_cleared: Option<String> = None;
-    let mut mode = session.mode;
-    let restored = match mode {
+    let start = state.borrow().clone();
+    let restored = match start.mode {
         SessionMode::Normal => None,
         SessionMode::Auto => {
             Some("auto mode is on (restored from the last run) — /auto turns it off")
@@ -112,7 +98,16 @@ async fn run_loop<P: Provider, B: Backend>(
                 content: vec![ContentBlock::Text { text: ".".into() }],
             });
         }
-        let req = turn_request(&cfg, &backend, &peers, &peer_factory, mode, &counted, None);
+        let req = turn_request(
+            &cfg,
+            &start.model,
+            &backend,
+            &peers,
+            &peer_factory,
+            start.mode,
+            &counted,
+            None,
+        );
         match provider.count_tokens(&req).await {
             Ok(tokens) => {
                 let _ = agent_tx.send(AgentEvent::ContextTokens { tokens }).await;
@@ -131,74 +126,52 @@ async fn run_loop<P: Provider, B: Backend>(
                         Some(input) => input,
                         None => return Ok(()),
                     },
-                    reg = recv_registration(&mut peer_register_rx) => {
-                        match reg {
-                            Some(reg) => take_registration(reg, &mut peers, &agent_tx, &cfg, &backend).await,
-                            None => peer_register_rx = None,
+                    // Read only here, between turns: steering adds to `messages`, which
+                    // mid-turn would split a tool_use from its tool_result.
+                    Some(checkin) = checkin_rx.recv() => {
+                        // It waited out the turn, during which its edge may have been
+                        // dismissed, replaced or lost; ids are never reused.
+                        if !peers.is_supervised(checkin.pid) {
+                            tracing::info!(tool_use_id = %checkin.tool_use_id, "check-in dropped: its edge is gone");
+                            continue;
                         }
-                        continue;
-                    }
-                    (pid, ev) = peers.recv() => {
-                        let roster_before = peers.roster();
-                        if let supervision::Observed::CheckIn(checkin) =
-                            supervise_peer_event(&mut peers, &agent_tx, pid, ev).await
-                        {
-                            steering::run_steering_turn(
-                                &cfg,
-                                &provider,
-                                &backend,
-                                session,
-                                &mut messages,
-                                &mut last_good_snapshot,
-                                &mut peers,
-                                &agent_tx,
-                                &peer_factory,
-                                mode,
-                                checkin,
-                            )
-                            .await?;
-                        }
-                        if peers.roster() != roster_before {
-                            let _ = agent_tx
-                                .send(capabilities_event(&cfg, &backend, &peers))
-                                .await;
-                        }
+                        let snapshot = state.borrow().clone();
+                        steering::run_steering_turn(
+                            &cfg,
+                            &snapshot.model,
+                            &provider,
+                            &backend,
+                            session,
+                            &mut messages,
+                            &mut last_good_snapshot,
+                            &peers,
+                            &agent_tx,
+                            &peer_factory,
+                            snapshot.mode,
+                            checkin,
+                        )
+                        .await?;
                         continue;
                     }
                 },
             };
             match input {
                 (who, UiEvent::UserMessage { text }) => break (who, text),
-                (_, UiEvent::Command { line }) => {
-                    dispatch_command(
-                        &line,
-                        &mut cfg,
-                        &provider,
-                        &mut backend,
-                        session,
-                        &messages,
-                        &peers,
-                        &agent_tx,
-                        &mut last_session_ctx,
-                        &self_handle,
-                        &peer_dialer,
-                        &session_lister,
-                        &peer_factory,
-                        &mut mode,
-                    )
-                    .await;
-                }
                 (_, UiEvent::Quit) => return Ok(()),
                 // Terminated at the broker; never forwarded to the loop.
-                (_, UiEvent::PermissionResponse { .. }) => {}
+                (_, UiEvent::PermissionResponse { .. } | UiEvent::Command { .. }) => {}
             }
         };
 
         // Coalesce already-queued messages from the same sender into one turn (fewer
-        // tokens); the first non-mergeable input is stashed for the next turn.
+        // tokens), up to a cap; the first input that doesn't fit is stashed for the next
+        // turn.
         loop {
             match ui_rx.try_recv() {
-                Ok((w, UiEvent::UserMessage { text })) if same_sender(&w, &who) => {
+                Ok((w, UiEvent::UserMessage { text }))
+                    if same_sender(&w, &who)
+                        && user_text.len() + text.len() <= COALESCE_CAP_BYTES =>
+                {
                     user_text.push_str("\n\n");
                     user_text.push_str(&text);
                 }
@@ -236,14 +209,10 @@ async fn run_loop<P: Provider, B: Backend>(
         // container; a paused response may not repeat its id, so keep the latest.
         let mut container: Option<String> = None;
         let mut resuming_pause = false;
+        // Thinking blocks carry model-bound signatures, so a turn keeps one model.
+        let model = state.borrow().model.clone();
         for iteration in 0..cfg.max_iterations {
-            // A child's return edge is queued alongside its task, and select! may take
-            // the task first; an edge must be usable from the next request, not next turn.
-            while let Some(reg) = peer_register_rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
-                take_registration(reg, &mut peers, &agent_tx, &cfg, &backend).await;
-            }
-            let gone = peers.reap_closed();
-            for name in &gone {
+            for name in peers.reap_closed() {
                 let _ = agent_tx
                     .send(AgentEvent::Notice {
                         log: true,
@@ -251,13 +220,10 @@ async fn run_loop<P: Provider, B: Backend>(
                     })
                     .await;
             }
-            if !gone.is_empty() {
-                let _ = agent_tx
-                    .send(capabilities_event(&cfg, &backend, &peers))
-                    .await;
-            }
+            let mode = state.borrow().mode;
             let req = turn_request(
                 &cfg,
+                &model,
                 &backend,
                 &peers,
                 &peer_factory,
@@ -425,17 +391,7 @@ async fn run_loop<P: Provider, B: Backend>(
                     "I ended the turn",
                 )
                 .await;
-                emit_session_info_if_changed(
-                    &agent_tx,
-                    &cfg.model,
-                    backend.git_branch(),
-                    session.id.clone(),
-                    session.cwd_display(),
-                    session.name.clone(),
-                    session.mode,
-                    &mut last_session_ctx,
-                )
-                .await;
+                report_branch(&branch, &backend);
                 break;
             }
 
@@ -451,40 +407,24 @@ async fn run_loop<P: Provider, B: Backend>(
                     .await;
             }
 
-            let roster_before = peers.roster();
             let (mut tool_results, denied) = dispatch_tools(
                 &assistant_msg,
                 cut_off.as_ref().map(|(id, _)| id.as_str()),
                 &agent_tx,
                 &mut backend,
-                &mut peers,
+                &peers,
                 &peer_factory,
                 &self_handle,
-                mode,
+                &state,
             )
             .await;
-            if peers.roster() != roster_before {
-                let _ = agent_tx
-                    .send(capabilities_event(&cfg, &backend, &peers))
-                    .await;
-            }
             messages.push(assistant_msg);
 
             // After a denial, wait for guidance and send it in the same tool_results turn.
             let mut guidance_sender: Option<Author> = None;
             if denied {
                 let _ = agent_tx.send(AgentEvent::TurnComplete).await;
-                emit_session_info_if_changed(
-                    &agent_tx,
-                    &cfg.model,
-                    backend.git_branch(),
-                    session.id.clone(),
-                    session.cwd_display(),
-                    session.name.clone(),
-                    session.mode,
-                    &mut last_session_ctx,
-                )
-                .await;
+                report_branch(&branch, &backend);
                 loop {
                     let input = match pending_input.take() {
                         Some(p) => p,
@@ -499,29 +439,10 @@ async fn run_loop<P: Provider, B: Backend>(
                             tool_results.push(ContentBlock::Text { text });
                             break;
                         }
-                        (_, UiEvent::Command { line }) => {
-                            dispatch_command(
-                                &line,
-                                &mut cfg,
-                                &provider,
-                                &mut backend,
-                                session,
-                                &messages,
-                                &peers,
-                                &agent_tx,
-                                &mut last_session_ctx,
-                                &self_handle,
-                                &peer_dialer,
-                                &session_lister,
-                                &peer_factory,
-                                &mut mode,
-                            )
-                            .await;
-                        }
                         // Dropping this turn's uncommitted staged entries is fine: the
                         // store still ends at the last committed turn.
                         (_, UiEvent::Quit) => return Ok(()),
-                        (_, UiEvent::PermissionResponse { .. }) => {}
+                        (_, UiEvent::PermissionResponse { .. } | UiEvent::Command { .. }) => {}
                     }
                 }
             }
@@ -561,20 +482,19 @@ async fn run_loop<P: Provider, B: Backend>(
                     ),
                 )
                 .await;
-                emit_session_info_if_changed(
-                    &agent_tx,
-                    &cfg.model,
-                    backend.git_branch(),
-                    session.id.clone(),
-                    session.cwd_display(),
-                    session.name.clone(),
-                    session.mode,
-                    &mut last_session_ctx,
-                )
-                .await;
+                report_branch(&branch, &backend);
             }
         }
     }
+}
+
+fn report_branch<B: Backend>(branch: &tokio::sync::watch::Sender<Option<String>>, backend: &B) {
+    let read = backend.git_branch();
+    branch.send_if_modified(|b| {
+        let changed = *b != read;
+        *b = read;
+        changed
+    });
 }
 
 // Two unstamped (None) senders count as the same.
@@ -618,57 +538,10 @@ impl Snapshot {
     }
 }
 
-// Resolves the "connecting…" line on both sides.
-async fn take_registration<B: Backend>(
-    reg: PeerRegistration,
-    peers: &mut PeerSet,
-    agent_tx: &tokio::sync::mpsc::Sender<AgentEvent>,
-    cfg: &AgentConfig,
-    backend: &B,
-) {
-    let name = reg.who.name.clone();
-    let session = reg.who.session_id.clone();
-    let supervised = reg.supervised;
-    let registered = peers.register(reg);
-    tracing::info!(
-        peer = %name,
-        session = session.as_deref().map(tracing::field::display),
-        supervised,
-        outcome = match registered {
-            Registered::Added(_) => "added",
-            Registered::Replaced(_) => "replaced",
-            Registered::Rejected(_) => "rejected",
-        },
-        "peer edge registered"
-    );
-    let text = match registered {
-        Registered::Added(_) => format!("connected to peer {name}"),
-        Registered::Replaced(id) => format!(
-            "replaced the unsupervised edge to {} with a {} one",
-            peers.display_name(id),
-            peers.role(id)
-        ),
-        Registered::Rejected(id) => format!(
-            "already connected to {} ({})",
-            peers.display_name(id),
-            peers.role(id)
-        ),
-    };
-    let _ = agent_tx.send(AgentEvent::Notice { log: true, text }).await;
-    let _ = agent_tx.send(capabilities_event(cfg, backend, peers)).await;
-}
-
-fn capabilities_event<B: Backend>(cfg: &AgentConfig, backend: &B, peers: &PeerSet) -> AgentEvent {
-    AgentEvent::Capabilities {
-        commands: command_catalog(),
-        models: cfg.models.clone(),
-        mcp: backend.mcp_catalog(),
-        peers: peers.infos(),
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn turn_request<'a, B: Backend>(
     cfg: &'a AgentConfig,
+    model: &'a str,
     backend: &B,
     peers: &PeerSet,
     peer_factory: &Option<PeerFactory>,
@@ -688,7 +561,7 @@ fn turn_request<'a, B: Backend>(
     }
     system.extend(peer_tools::mode_system_block(mode));
     Request {
-        model: &cfg.model,
+        model,
         max_tokens: cfg.max_tokens,
         thinking_display: &cfg.thinking_display,
         system,
@@ -697,236 +570,6 @@ fn turn_request<'a, B: Backend>(
         web_search: backend.web_search(),
         container,
         messages,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_command<P: Provider, B: Backend>(
-    line: &str,
-    cfg: &mut AgentConfig,
-    provider: &P,
-    backend: &mut B,
-    session: &mut Session,
-    messages: &[Message],
-    peers: &PeerSet,
-    agent_tx: &tokio::sync::mpsc::Sender<AgentEvent>,
-    last_session_ctx: &mut (String, Option<String>, Option<String>, SessionMode),
-    self_handle: &BrokerHandle,
-    peer_dialer: &Option<PeerDialer>,
-    session_lister: &Option<SessionLister>,
-    peer_factory: &Option<PeerFactory>,
-    mode: &mut SessionMode,
-) {
-    match command::parse(line) {
-        // Both modes rely on delegating through Spawn, so a session that cannot spawn
-        // can't use either.
-        cmd @ (Command::Auto | Command::Yolo) => {
-            let (target, name) = match cmd {
-                Command::Auto => (SessionMode::Auto, "auto"),
-                _ => (SessionMode::Yolo, "yolo"),
-            };
-            let text = if peer_factory.is_none() {
-                format!("{name} mode is not available in this session (it cannot spawn subagents)")
-            } else {
-                *mode = if *mode == target {
-                    SessionMode::Normal
-                } else {
-                    target
-                };
-                if let Err(e) = session.set_mode(*mode) {
-                    let _ = agent_tx
-                        .send(AgentEvent::Error {
-                            message: format!("couldn't save {name} mode for resume: {e:#}"),
-                        })
-                        .await;
-                }
-                match *mode {
-                    SessionMode::Auto => "auto mode on — work is delegated to a supervised subagent and nothing waits on you; skipped steps are listed in the report".into(),
-                    SessionMode::Yolo => "yolo mode on — your agent's tool calls run without asking; it's encouraged to delegate execution to a supervised subagent".into(),
-                    SessionMode::Normal => format!("{name} mode off"),
-                }
-            };
-            let _ = agent_tx.send(AgentEvent::Notice { log: true, text }).await;
-            emit_session_info_if_changed(
-                agent_tx,
-                &cfg.model,
-                backend.git_branch(),
-                session.id.clone(),
-                session.cwd_display(),
-                session.name.clone(),
-                *mode,
-                last_session_ctx,
-            )
-            .await;
-        }
-        Command::SetModel(model) => {
-            cfg.model = model;
-            emit_session_info_if_changed(
-                agent_tx,
-                &cfg.model,
-                backend.git_branch(),
-                session.id.clone(),
-                session.cwd_display(),
-                session.name.clone(),
-                session.mode,
-                last_session_ctx,
-            )
-            .await;
-        }
-        Command::Rename(requested) => {
-            let branch = backend.git_branch();
-            let name = match requested {
-                Some(n) if !n.trim().is_empty() => n.trim().to_string(),
-                // The short id keeps two sessions on the same branch distinct.
-                _ => match &branch {
-                    Some(b) => format!("{}-{}", b, short_id(&session.id)),
-                    // Awaited inline to keep the loop future `Send`.
-                    None => match title_prompt(messages) {
-                        Some(prompt) => {
-                            let probe = [Message {
-                                role: "user".into(),
-                                content: vec![ContentBlock::Text { text: prompt }],
-                            }];
-                            let req = Request {
-                                model: &cfg.model,
-                                max_tokens: 1024,
-                                thinking_display: "omitted",
-                                system: Vec::new(),
-                                tools: Vec::new(),
-                                tool_cache_boundary: None,
-                                web_search: false,
-                                container: None,
-                                messages: &probe,
-                            };
-                            provider
-                                .complete(&req)
-                                .await
-                                .ok()
-                                .and_then(|r| title_from_response(&r))
-                                .unwrap_or_else(|| fallback_name(session))
-                        }
-                        None => fallback_name(session),
-                    },
-                },
-            };
-            finalize_rename(name, branch, cfg, session, agent_tx, last_session_ctx).await;
-        }
-        Command::Mcp(mcp) => {
-            let text = backend.handle_mcp(&mcp, agent_tx).await;
-            let _ = agent_tx.send(AgentEvent::Notice { log: true, text }).await;
-            if matches!(mcp, McpCommand::Load(_) | McpCommand::Unload(_)) {
-                let _ = agent_tx.send(capabilities_event(cfg, backend, peers)).await;
-            }
-        }
-        Command::Peers => {
-            let infos = peers.infos();
-            let text = if infos.is_empty() {
-                "no peers held".to_string()
-            } else {
-                let mut lines = vec!["peers:".to_string()];
-                for p in infos {
-                    let kind = match p.kind {
-                        crate::core::identity::ClientKind::Agent => "agent",
-                        crate::core::identity::ClientKind::Human => "human",
-                    };
-                    let role = if p.supervised {
-                        "supervised"
-                    } else {
-                        "unsupervised"
-                    };
-                    let mut line = format!("- {} ({kind}, {role})", p.name);
-                    if let Some(id) = &p.session_id {
-                        line.push_str(&format!(" — session {id}"));
-                    }
-                    if let Some(task) = &p.task {
-                        let t: String = task.chars().take(80).collect();
-                        let ellipsis = if t.len() < task.len() { "…" } else { "" };
-                        line.push_str(&format!(" — task: {t}{ellipsis}"));
-                    }
-                    lines.push(line);
-                }
-                lines.join("\n")
-            };
-            // Lists each peer's task, a message body.
-            let _ = agent_tx.send(AgentEvent::Notice { log: false, text }).await;
-        }
-        Command::ModelUsage => {
-            let _ = agent_tx
-                .send(AgentEvent::Notice {
-                    log: true,
-                    text: "usage: /model <id>".into(),
-                })
-                .await;
-        }
-        // Every path replies exactly once: the broker pairs replies with requesters in order.
-        Command::ConnectPeer(target) if target.is_empty() => {
-            let sessions = match session_lister {
-                Some(list) => list().await,
-                None => Err(anyhow::anyhow!(
-                    "peer connections are not available in this session"
-                )),
-            };
-            let (sessions, notice) = match sessions {
-                Ok(mut sessions) => {
-                    let held: std::collections::HashSet<String> = peers
-                        .infos()
-                        .into_iter()
-                        .filter_map(|p| p.session_id)
-                        .collect();
-                    sessions.retain(|c| c.id != session.id);
-                    for c in &mut sessions {
-                        c.connected = held.contains(&c.id);
-                    }
-                    let notice = sessions
-                        .is_empty()
-                        .then(|| "no other sessions in this directory".to_string());
-                    (sessions, notice)
-                }
-                Err(e) => (Vec::new(), Some(format!("{e:#}"))),
-            };
-            if let Some(text) = notice {
-                let _ = agent_tx.send(AgentEvent::Notice { log: true, text }).await;
-            }
-            let _ = agent_tx.send(AgentEvent::SessionPicker { sessions }).await;
-        }
-        // Spawned so the dial never blocks the loop; the edge arrives via `peer_register_rx`.
-        Command::ConnectPeer(target) => {
-            if let Some(dialer) = peer_dialer {
-                let _ = agent_tx
-                    .send(AgentEvent::Notice {
-                        log: true,
-                        text: "connecting to peer…".into(),
-                    })
-                    .await;
-                let fut = dialer(target, self_handle.clone());
-                let agent_tx = agent_tx.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = fut.await {
-                        let _ = agent_tx
-                            .send(AgentEvent::Notice {
-                                log: true,
-                                text: format!("could not connect to peer: {e:#}"),
-                            })
-                            .await;
-                    }
-                });
-            } else {
-                let _ = agent_tx
-                    .send(AgentEvent::Notice {
-                        log: true,
-                        text: "peer connections are not available in this session".into(),
-                    })
-                    .await;
-            }
-        }
-        Command::Unknown(cmd) => {
-            let _ = agent_tx
-                .send(AgentEvent::Notice {
-                    log: true,
-                    text: format!("unknown command: {cmd}"),
-                })
-                .await;
-        }
     }
 }
 

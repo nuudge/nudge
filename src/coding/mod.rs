@@ -169,7 +169,7 @@ fn db_path() -> Result<PathBuf> {
 
 // The marker is set only after a fully successful import, so a crash
 // mid-import retries on the next open.
-fn open_store() -> Result<SessionStore> {
+pub fn open_store() -> Result<SessionStore> {
     let mut store = SessionStore::open(&db_path()?)?;
     if !store.legacy_import_done()? {
         import::run(&mut store)?;

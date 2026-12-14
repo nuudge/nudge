@@ -9,4 +9,6 @@ mod oauth;
 mod registry;
 
 pub use config::load_config;
+#[cfg(test)]
+pub(crate) use registry::fake;
 pub use registry::{LOAD_TOOL_NAME, McpRegistry};

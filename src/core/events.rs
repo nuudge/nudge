@@ -64,7 +64,8 @@ pub struct SessionChoice {
 #[allow(dead_code)]
 #[derive(Debug)]
 pub enum AgentEvent {
-    // Re-emitted on each turn boundary so controllers never detect cwd/branch locally.
+    // Emitted by the control plane whenever session state changes, so controllers never
+    // detect cwd/branch locally.
     SessionInfo {
         model: String,
         cwd: String,
@@ -124,11 +125,6 @@ pub enum AgentEvent {
     },
     Error {
         message: String,
-    },
-    // Exactly one per bare `/connect-peer`: the broker pairs each with the controller
-    // that typed it, in order.
-    SessionPicker {
-        sessions: Vec<SessionChoice>,
     },
 }
 

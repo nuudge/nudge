@@ -241,3 +241,25 @@ pub trait Provider {
         std::future::ready(req.tools.clone())
     }
 }
+
+// The loop and the control plane share one provider.
+impl<P: Provider> Provider for std::sync::Arc<P> {
+    fn complete(
+        &self,
+        req: &Request<'_>,
+    ) -> impl std::future::Future<Output = Result<Response>> + Send {
+        (**self).complete(req)
+    }
+    fn count_tokens(
+        &self,
+        req: &Request<'_>,
+    ) -> impl std::future::Future<Output = Result<u64>> + Send {
+        (**self).count_tokens(req)
+    }
+    fn wire_tools(
+        &self,
+        req: &Request<'_>,
+    ) -> impl std::future::Future<Output = Vec<serde_json::Value>> + Send {
+        (**self).wire_tools(req)
+    }
+}

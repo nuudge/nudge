@@ -973,7 +973,7 @@ mod tests {
     #[tokio::test]
     async fn help_lists_every_command_and_key_and_esc_closes_it() {
         let mut app = app_with_input("/help", 5, 80);
-        app.commands = crate::core::agent::command_catalog();
+        app.commands = crate::core::control::command_catalog();
         let (tx, mut rx) = mpsc::channel(4);
         app.handle_key(press(KeyCode::Enter), &tx);
         assert!(app.help_open);

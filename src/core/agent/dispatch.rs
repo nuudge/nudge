@@ -1,6 +1,7 @@
 use std::time::Instant;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::core::control::SessionMeta;
 use crate::core::events::AgentEvent;
 use crate::core::host::BrokerHandle;
 use crate::core::peer::{PeerFactory, PeerSet};
@@ -17,10 +18,10 @@ pub(super) async fn dispatch_tools<B: Backend>(
     cut_off: Option<&str>,
     agent_tx: &mpsc::Sender<AgentEvent>,
     backend: &mut B,
-    peers: &mut PeerSet,
+    peers: &PeerSet,
     factory: &Option<PeerFactory>,
     self_handle: &BrokerHandle,
-    mode: SessionMode,
+    state: &watch::Receiver<SessionMeta>,
 ) -> (Vec<ContentBlock>, bool) {
     let mut tool_results: Vec<ContentBlock> = Vec::new();
     let mut denied = false;
@@ -83,6 +84,8 @@ pub(super) async fn dispatch_tools<B: Backend>(
             continue;
         }
 
+        // Read per call, so a mode toggled mid-turn governs the rest of the turn.
+        let mode = state.borrow().mode;
         let needs_permission = if is_peer_tool {
             peer_tools::requires_permission(name, mode)
         } else {

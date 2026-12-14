@@ -30,12 +30,13 @@ const UNJUDGED_SKIP_AND_REPORT: &str = "Your supervisor could not judge that cal
 #[allow(clippy::too_many_arguments)] // internal seam; mirrors the loop's own state
 pub(super) async fn run_steering_turn<P: Provider, B: Backend>(
     cfg: &AgentConfig,
+    model: &str,
     provider: &P,
     backend: &B,
     session: &mut Session,
     messages: &mut Vec<Message>,
     last_good_snapshot: &mut Snapshot,
-    peers: &mut PeerSet,
+    peers: &PeerSet,
     agent_tx: &mpsc::Sender<AgentEvent>,
     factory: &Option<PeerFactory>,
     mode: SessionMode,
@@ -74,7 +75,7 @@ pub(super) async fn run_steering_turn<P: Provider, B: Backend>(
     let mut system = backend.system_blocks();
     system.extend(peer_tools::mode_system_block(mode));
     let req = Request {
-        model: &cfg.model,
+        model,
         max_tokens: cfg.max_tokens,
         thinking_display: &cfg.thinking_display,
         system,
@@ -170,7 +171,7 @@ pub(super) async fn run_steering_turn<P: Provider, B: Backend>(
 
     // The peer paused on denial, so a redirect message sent right after becomes its
     // next instruction.
-    let peer_session = peers.session_id(checkin.pid).map(String::from);
+    let peer_session = peers.session_id(checkin.pid);
     tracing::info!(
         peer = %name,
         session = peer_session.as_deref().map(tracing::field::display),
@@ -303,7 +304,7 @@ async fn settle_unjudged(
     session: &mut Session,
     messages: &mut Vec<Message>,
     last_good_snapshot: Snapshot,
-    peers: &mut PeerSet,
+    peers: &PeerSet,
     agent_tx: &mpsc::Sender<AgentEvent>,
     checkin: &CheckIn,
     name: &str,

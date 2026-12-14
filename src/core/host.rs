@@ -8,9 +8,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use super::agent::{
-    AgentConfig, AgentIo, Backend, LoopInput, pre_approves_permissions, requests_session_picker,
-    run_agent,
+use super::agent::{AgentConfig, AgentIo, Backend, LoopInput, run_agent};
+use super::control::peers::{BrokerPeers, PeerUpdate};
+use super::control::{
+    ControlInit, ControlParts, ControlPlane, Outcome, ask_with, pre_approves_permissions,
 };
 use super::events::{AgentEvent, ControllerEvent, SenderRole, UiEvent};
 use super::identity::{Author, ClientIdentity, ClientKind};
@@ -117,7 +118,7 @@ impl SessionHost {
         backend: B,
         session: Session,
         initial_messages: Vec<Message>,
-        seed: Vec<ControllerEvent>,
+        control: ControlInit,
         peers: PeerWiring,
     ) -> Self
     where
@@ -127,7 +128,9 @@ impl SessionHost {
         B: Backend + Send + Sync + 'static,
     {
         let (loop_agent_tx, loop_agent_rx) = mpsc::channel(CHANNEL_CAPACITY);
-        let (loop_ui_tx, loop_ui_rx) = mpsc::channel(CHANNEL_CAPACITY);
+        // Unbounded: the loop reads it only between turns, and the broker must never wait
+        // on the loop.
+        let (loop_ui_tx, loop_ui_rx) = mpsc::unbounded_channel();
         // Created before the loop so the factory can wire a child's return edge to it.
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
         let self_handle = BrokerHandle {
@@ -135,6 +138,26 @@ impl SessionHost {
         };
         // Set stickily by the broker on the second distinct driving sender.
         let multi_driver = Arc::new(AtomicBool::new(false));
+        let provider = Arc::new(provider);
+        let (branch_tx, branch_rx) = watch::channel(control.state.branch.clone());
+        let (state_tx, state_rx) = watch::channel(control.state);
+        let (plane, outcomes) = ControlPlane::new(ControlParts {
+            state: state_tx,
+            store: control.store,
+            mcp: control.mcp,
+            models: control.models,
+            peers: peers.initial_peers.clone(),
+            dialer: peers.dialer,
+            lister: peers.lister,
+            self_handle: self_handle.clone(),
+            session_id: session.id.clone(),
+            cwd: session.cwd.clone(),
+            can_spawn: peers.factory.is_some(),
+            ask: ask_with(provider.clone()),
+        });
+        let (checkins, checkin_rx) = mpsc::unbounded_channel();
+        let broker_peers =
+            BrokerPeers::new(peers.initial_peers.clone(), peers.register_rx, checkins);
 
         let agent_task = tokio::spawn(run_agent(
             cfg,
@@ -144,14 +167,14 @@ impl SessionHost {
             initial_messages,
             AgentIo {
                 ui_rx: loop_ui_rx,
+                checkin_rx,
                 agent_tx: loop_agent_tx,
                 peers: peers.initial_peers,
-                peer_register_rx: peers.register_rx,
                 peer_factory: peers.factory,
-                peer_dialer: peers.dialer,
-                session_lister: peers.lister,
                 self_handle,
                 multi_driver: multi_driver.clone(),
+                state: state_rx,
+                branch: branch_tx,
             },
         ));
 
@@ -161,8 +184,12 @@ impl SessionHost {
             loop_ui_tx,
             loop_agent_rx,
             ctl_rx,
-            seed,
+            control.seed,
             multi_driver,
+            plane,
+            outcomes,
+            broker_peers,
+            branch_rx,
         ));
 
         Self {
@@ -219,7 +246,8 @@ impl BrokerHandle {
         self.ctl_tx.closed().await
     }
 
-    // The ui channel stays bounded: backpressure on one flooding sender is wanted.
+    // The broker drains each ui channel straight into the loop's unbounded queue, so its
+    // bound only smooths bursts; the loop's coalescing cap limits what one turn takes.
     async fn request_attach(
         &self,
         command: impl FnOnce(
@@ -427,8 +455,16 @@ fn translate(ev: AgentEvent, pending: &mut HashMap<String, PendingPrompt>) -> Co
             warn!(message = %message, "error sent to controllers");
             ControllerEvent::Error { message }
         }
-        AgentEvent::SessionPicker { sessions } => ControllerEvent::SessionPicker { sessions },
     }
+}
+
+fn record(
+    ev: ControllerEvent,
+    buffer: &mut Vec<ControllerEvent>,
+    attached: &mut HashMap<ControllerId, ControllerChannels>,
+) {
+    fan_out(attached, &ev);
+    buffer.push(ev);
 }
 
 // Dropping Notices for peer agents breaks the mutual-attach amplification cascade.
@@ -505,12 +541,18 @@ async fn recv_any_ui(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn broker(
-    loop_ui_tx: mpsc::Sender<LoopInput>,
+    loop_ui_tx: mpsc::UnboundedSender<LoopInput>,
     mut loop_agent_rx: mpsc::Receiver<AgentEvent>,
     mut ctl_rx: mpsc::UnboundedReceiver<HostCommand>,
     seed: Vec<ControllerEvent>,
     multi_driver: Arc<AtomicBool>,
+    control: ControlPlane,
+    mut outcomes: mpsc::UnboundedReceiver<Outcome>,
+    mut peers: BrokerPeers,
+    // The loop's read of the git branch at each turn end.
+    mut branch_rx: watch::Receiver<Option<String>>,
 ) {
     let mut attached: HashMap<ControllerId, ControllerChannels> = HashMap::new();
     let mut next_id: ControllerId = 0;
@@ -530,9 +572,6 @@ async fn broker(
     }
     let mut buffer: Vec<ControllerEvent> = seed;
     let mut pending: HashMap<String, PendingPrompt> = HashMap::new();
-    // The loop takes commands in the order they're forwarded and answers each bare
-    // `/connect-peer` with exactly one SessionPicker, so replies pop in order.
-    let mut picker_requesters: std::collections::VecDeque<ControllerId> = Default::default();
     let (answerers, _) = watch::channel(0usize);
 
     loop {
@@ -556,7 +595,7 @@ async fn broker(
                     }
                     Some(HostCommand::Quit) | None => {
                         info!("session shutting down");
-                        let _ = loop_ui_tx.send((None, UiEvent::Quit)).await;
+                        let _ = loop_ui_tx.send((None, UiEvent::Quit));
                         return;
                     }
                 };
@@ -594,24 +633,39 @@ async fn broker(
             }
             ev = loop_agent_rx.recv() => {
                 match ev {
-                    Some(ev) => match translate(ev, &mut pending) {
-                        // An empty list is reported by the loop's Notice instead.
-                        ControllerEvent::SessionPicker { sessions } => {
-                            let requester = picker_requesters.pop_front();
-                            if let Some(c) = requester.and_then(|id| attached.get(&id))
-                                && !sessions.is_empty()
-                            {
-                                let _ = c.event_tx.send(ControllerEvent::SessionPicker { sessions });
-                            }
-                        }
-                        cev => {
-                            buffer.push(cev.clone());
-                            fan_out(&mut attached, &cev);
-                        }
-                    },
+                    Some(ev) => record(translate(ev, &mut pending), &mut buffer, &mut attached),
                     None => return,
                 }
             }
+            Ok(()) = branch_rx.changed() => {
+                let branch = branch_rx.borrow_and_update().clone();
+                if let Some(ev) = control.set_branch(branch) {
+                    record(translate(ev, &mut pending), &mut buffer, &mut attached);
+                }
+            }
+            Some(outcome) = outcomes.recv() => {
+                let applied = control.apply(outcome);
+                for ev in applied.events {
+                    record(translate(ev, &mut pending), &mut buffer, &mut attached);
+                }
+                // Only the controller that typed the bare `/connect-peer` gets the picker.
+                if let Some((requester, sessions)) = applied.picker
+                    && let Some(c) = attached.get(&requester)
+                {
+                    let _ = c.event_tx.send(ControllerEvent::SessionPicker { sessions });
+                }
+            }
+            update = peers.next() => match update {
+                PeerUpdate::RosterChanged => {
+                    record(translate(control.capabilities(), &mut pending), &mut buffer, &mut attached);
+                }
+                PeerUpdate::Observed { notices, checkin } => {
+                    for ev in notices {
+                        record(translate(ev, &mut pending), &mut buffer, &mut attached);
+                    }
+                    peers.forward(checkin);
+                }
+            },
             (id, ui) = recv_any_ui(&mut attached) => {
                 match ui {
                     // First responder wins; a later answer finds nothing pending. The
@@ -658,14 +712,16 @@ async fn broker(
                                 refuse(c, "this client is watch-only and cannot send messages");
                             }
                         } else {
+                            for ev in peers.drain_registrations() {
+                                record(translate(ev, &mut pending), &mut buffer, &mut attached);
+                            }
                             let author = attached.get(&id).map(ControllerChannels::author);
                             let (sender, role) = author
                                 .as_ref()
                                 .map(|a| (a.who.name.clone(), a.role))
                                 .unwrap_or_default();
                             let _ = loop_ui_tx
-                                .send((author, UiEvent::UserMessage { text: text.clone() }))
-                                .await;
+                                .send((author, UiEvent::UserMessage { text: text.clone() }));
                             let echo = ControllerEvent::UserMessage { text, sender, role };
                             buffer.push(echo.clone());
                             fan_out(&mut attached, &echo);
@@ -681,7 +737,7 @@ async fn broker(
                         if allowed {
                             let author = attached.get(&id).map(ControllerChannels::author);
                             info!(by = author.as_ref().map(|a| tracing::field::display(&a.who.name)), "quit requested");
-                            let _ = loop_ui_tx.send((author, UiEvent::Quit)).await;
+                            let _ = loop_ui_tx.send((author, UiEvent::Quit));
                         } else if let Some(c) = attached.get(&id) {
                             refuse(c, "quit is not permitted for agent clients");
                         }
@@ -691,16 +747,14 @@ async fn broker(
                             .get(&id)
                             .map(|c| verb_allowed(&c.profile, &UiEvent::Command { line: line.clone() }))
                             .unwrap_or(false);
-                        if allowed {
-                            let author = attached.get(&id).map(ControllerChannels::author);
-                            let picker = requests_session_picker(&line);
-                            if loop_ui_tx.send((author, UiEvent::Command { line })).await.is_ok()
-                                && picker
-                            {
-                                picker_requesters.push_back(id);
+                        if !allowed {
+                            if let Some(c) = attached.get(&id) {
+                                refuse(c, "commands are not permitted for this client");
                             }
-                        } else if let Some(c) = attached.get(&id) {
-                            refuse(c, "commands are not permitted for this client");
+                        } else {
+                            for ev in control.command(&line, &buffer, id) {
+                                record(translate(ev, &mut pending), &mut buffer, &mut attached);
+                            }
                         }
                     }
                     None => detach(&mut attached, id),
@@ -733,176 +787,104 @@ fn answers(c: &ControllerChannels) -> bool {
 pub(crate) struct BareBroker {
     pub handle: BrokerHandle,
     pub agent_tx: mpsc::Sender<AgentEvent>,
-    pub loop_ui_rx: mpsc::Receiver<LoopInput>,
+    pub loop_ui_rx: mpsc::UnboundedReceiver<LoopInput>,
     pub task: JoinHandle<()>,
+    pub multi_driver: Arc<AtomicBool>,
 }
 
+// A session that can't spawn, has no MCP servers and whose model calls fail, so a
+// derived rename falls back.
 #[cfg(test)]
 pub(crate) fn spawn_bare_broker(seed: Vec<ControllerEvent>) -> BareBroker {
-    let (loop_ui_tx, loop_ui_rx) = mpsc::channel(CHANNEL_CAPACITY);
+    spawn_listing_broker(seed, None)
+}
+
+// As `spawn_bare_broker`, with `lister` answering a bare `/connect-peer`.
+#[cfg(test)]
+pub(crate) fn spawn_listing_broker(
+    seed: Vec<ControllerEvent>,
+    lister: Option<super::peer::SessionLister>,
+) -> BareBroker {
+    use super::control::{McpControl, SessionMeta};
+    use super::events::McpServerInfo;
+    use super::peer::PeerSet;
+    use super::session::SessionMode;
+    use super::store::SessionStore;
+
+    struct NoMcp;
+    impl McpControl for NoMcp {
+        fn catalog(&self) -> Vec<McpServerInfo> {
+            Vec::new()
+        }
+        fn status(&self) -> String {
+            "[mcp] servers:\n  (no MCP servers)".into()
+        }
+        fn unload(&self, name: &str) -> String {
+            format!("[mcp] unload '{name}' failed: server '{name}' is not loaded")
+        }
+        fn load(
+            &self,
+            name: String,
+            _notify: mpsc::Sender<AgentEvent>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = String> + Send>> {
+            Box::pin(
+                async move { format!("[mcp] load '{name}' failed: no MCP server named '{name}'") },
+            )
+        }
+    }
+
+    let (loop_ui_tx, loop_ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, loop_agent_rx) = mpsc::channel(CHANNEL_CAPACITY);
     let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+    let multi_driver = Arc::new(AtomicBool::new(false));
+    let store = SessionStore::open_in_memory().unwrap();
+    store.insert_session("bare", "/bare", None, None).unwrap();
+    let (state, _) = watch::channel(SessionMeta {
+        model: "bare-model".into(),
+        mode: SessionMode::Normal,
+        name: None,
+        branch: None,
+    });
+    let peers = PeerSet::default();
+    let (control, outcomes) = ControlPlane::new(ControlParts {
+        state,
+        store,
+        mcp: Arc::new(NoMcp),
+        models: Vec::new(),
+        peers: peers.clone(),
+        dialer: None,
+        lister,
+        self_handle: BrokerHandle {
+            ctl_tx: ctl_tx.clone(),
+        },
+        session_id: "bare".into(),
+        cwd: "/bare".into(),
+        can_spawn: false,
+        ask: Arc::new(|_, _| Box::pin(async { anyhow::bail!("a bare broker has no model") })),
+    });
     let task = tokio::spawn(broker(
         loop_ui_tx,
         loop_agent_rx,
         ctl_rx,
         seed,
-        Arc::new(AtomicBool::new(false)),
+        multi_driver.clone(),
+        control,
+        outcomes,
+        BrokerPeers::new(peers, None, mpsc::unbounded_channel().0),
+        watch::channel(None).1,
     ));
     BareBroker {
         handle: BrokerHandle { ctl_tx },
         agent_tx,
         loop_ui_rx,
         task,
+        multi_driver,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn picker_of(id: &str) -> AgentEvent {
-        AgentEvent::SessionPicker {
-            sessions: vec![crate::core::events::SessionChoice {
-                id: id.into(),
-                name: None,
-                live: true,
-                turns: 0,
-                last_activity: 0,
-                connected: false,
-            }],
-        }
-    }
-
-    // A command is forwarded before the next one is sent, fixing the request order.
-    async fn request_picker(bb: &mut BareBroker, ctrl: &Controller) {
-        ctrl.ui_tx
-            .send(UiEvent::Command {
-                line: "/connect-peer".into(),
-            })
-            .await
-            .unwrap();
-        let (_, ev) = bb.loop_ui_rx.recv().await.unwrap();
-        assert!(matches!(ev, UiEvent::Command { .. }));
-    }
-
-    // The marker is broadcast after the replies, so everything before it is what each
-    // controller was sent.
-    async fn events_until_marker(ctrl: &mut Controller) -> Vec<ControllerEvent> {
-        let mut seen = Vec::new();
-        loop {
-            match tokio::time::timeout(std::time::Duration::from_secs(5), ctrl.events.recv())
-                .await
-                .expect("marker never arrived")
-                .unwrap()
-            {
-                ControllerEvent::AssistantText { text } if text == "marker" => return seen,
-                ev => seen.push(ev),
-            }
-        }
-    }
-
-    fn picked(events: &[ControllerEvent]) -> Vec<String> {
-        events
-            .iter()
-            .filter_map(|ev| match ev {
-                ControllerEvent::SessionPicker { sessions } => Some(sessions[0].id.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn session_picker_replies_reach_only_their_requester_and_are_never_replayed() {
-        let mut bb = spawn_bare_broker(Vec::new());
-        let human = |n: &str| ClientIdentity::human(n);
-        let mut a = bb
-            .handle
-            .attach_as(human("a"), ClientProfile::human())
-            .await
-            .unwrap();
-        let mut b = bb
-            .handle
-            .attach_as(human("b"), ClientProfile::human())
-            .await
-            .unwrap();
-        let mut watcher = bb
-            .handle
-            .attach_as(human("w"), ClientProfile::watch_only())
-            .await
-            .unwrap();
-        let gone = bb
-            .handle
-            .attach_as(human("g"), ClientProfile::human())
-            .await
-            .unwrap();
-
-        request_picker(&mut bb, &a).await;
-        request_picker(&mut bb, &gone).await;
-        request_picker(&mut bb, &b).await;
-        drop(gone);
-        for ev in [
-            picker_of("for-a"),
-            picker_of("for-gone"),
-            picker_of("for-b"),
-        ] {
-            bb.agent_tx.send(ev).await.unwrap();
-        }
-        bb.agent_tx
-            .send(AgentEvent::AssistantText {
-                text: "marker".into(),
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(picked(&events_until_marker(&mut a).await), ["for-a"]);
-        assert_eq!(picked(&events_until_marker(&mut b).await), ["for-b"]);
-        assert!(picked(&events_until_marker(&mut watcher).await).is_empty());
-
-        let mut later = bb
-            .handle
-            .attach_as(human("later"), ClientProfile::human())
-            .await
-            .unwrap();
-        assert!(picked(&events_until_marker(&mut later).await).is_empty());
-        bb.task.abort();
-    }
-
-    #[tokio::test]
-    async fn a_refused_command_queues_no_picker_request() {
-        let mut bb = spawn_bare_broker(Vec::new());
-        let mut watcher = bb
-            .handle
-            .attach_as(ClientIdentity::human("w"), ClientProfile::watch_only())
-            .await
-            .unwrap();
-        let mut a = bb
-            .handle
-            .attach_as(ClientIdentity::human("a"), ClientProfile::human())
-            .await
-            .unwrap();
-        watcher
-            .ui_tx
-            .send(UiEvent::Command {
-                line: "/connect-peer".into(),
-            })
-            .await
-            .unwrap();
-        match watcher.events.recv().await {
-            Some(ControllerEvent::Notice { text }) => assert!(text.contains("not permitted")),
-            other => panic!("expected the refusal, got {other:?}"),
-        }
-        request_picker(&mut bb, &a).await;
-        bb.agent_tx.send(picker_of("for-a")).await.unwrap();
-        bb.agent_tx
-            .send(AgentEvent::AssistantText {
-                text: "marker".into(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(picked(&events_until_marker(&mut a).await), ["for-a"]);
-        bb.task.abort();
-    }
 
     async fn try_attach(
         ctl_tx: &mpsc::UnboundedSender<HostCommand>,
@@ -1013,16 +995,13 @@ mod tests {
     // The trailing AssistantText proves the agent's stream skipped the Notice, not stalled.
     #[tokio::test]
     async fn notices_are_withheld_from_agent_controllers() {
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: loop_agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut human, _h_ui) = try_attach(&ctl_tx).await;
         let (mut agent, _a_ui) = try_attach_agent(&ctl_tx).await;
@@ -1054,16 +1033,14 @@ mod tests {
 
     #[tokio::test]
     async fn quit_is_gated_to_human_clients() {
-        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            mut loop_ui_rx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut agent, a_ui) = try_attach_agent(&ctl_tx).await;
         let (_human, h_ui) = try_attach(&ctl_tx).await;
@@ -1087,16 +1064,13 @@ mod tests {
     // Otherwise a child could rubber-stamp its parent's gate under first-responder-wins.
     #[tokio::test]
     async fn agent_peer_cannot_answer_permissions_but_human_can() {
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: loop_agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut agent, a_ui) = try_attach_with(&ctl_tx, ClientProfile::agent_peer()).await;
         let (mut human, h_ui) = try_attach(&ctl_tx).await;
@@ -1147,16 +1121,13 @@ mod tests {
 
     #[tokio::test]
     async fn supervisor_can_answer_permissions() {
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: loop_agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut supervisor, s_ui) = try_attach_with(&ctl_tx, ClientProfile::supervisor()).await;
 
@@ -1208,16 +1179,13 @@ mod tests {
             mcp: Vec::new(),
             peers: Vec::new(),
         }];
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            seed,
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(seed);
+        let ctl_tx = handle.ctl_tx;
 
         let (mut human, _h_ui) = try_attach(&ctl_tx).await;
         let (mut agent, _a_ui) = try_attach_agent(&ctl_tx).await;
@@ -1247,19 +1215,16 @@ mod tests {
 
     #[tokio::test]
     async fn commands_are_gated_by_profile() {
-        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut agent, a_ui) = try_attach_agent(&ctl_tx).await;
-        let (_human, h_ui) = try_attach(&ctl_tx).await;
+        let (mut human, h_ui) = try_attach(&ctl_tx).await;
 
         a_ui.send(UiEvent::Command {
             line: "/model x".into(),
@@ -1272,13 +1237,13 @@ mod tests {
         }
 
         h_ui.send(UiEvent::Command {
-            line: "/mcp".into(),
+            line: "/peers".into(),
         })
         .await
         .unwrap();
-        match loop_ui_rx.recv().await {
-            Some((_, UiEvent::Command { line })) => assert_eq!(line, "/mcp"),
-            other => panic!("loop expected human Command, got {other:?}"),
+        match human.recv().await {
+            Some(ControllerEvent::Notice { text }) => assert_eq!(text, "no peers held"),
+            other => panic!("human expected the /peers answer, got {other:?}"),
         }
 
         ctl_tx.send(HostCommand::Quit).unwrap();
@@ -1288,19 +1253,16 @@ mod tests {
     // /auto pre-approves Spawn prompts, so it needs more than command rights.
     #[tokio::test]
     async fn auto_needs_the_right_to_answer_permissions() {
-        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut peer, p_ui) = try_attach_with(&ctl_tx, ClientProfile::agent()).await;
-        let (_human, h_ui) = try_attach(&ctl_tx).await;
+        let (mut human, h_ui) = try_attach(&ctl_tx).await;
 
         p_ui.send(UiEvent::Command {
             line: "/auto".into(),
@@ -1311,24 +1273,29 @@ mod tests {
             Some(ControllerEvent::Notice { text }) => assert!(text.contains("not permitted")),
             other => panic!("peer expected refusal Notice, got {other:?}"),
         }
+        // Notices are withheld from agents, so the human observes the peer's accepted command.
         p_ui.send(UiEvent::Command {
             line: "/peers".into(),
         })
         .await
         .unwrap();
-        match loop_ui_rx.recv().await {
-            Some((_, UiEvent::Command { line })) => assert_eq!(line, "/peers"),
-            other => panic!("loop expected the peer's /peers, got {other:?}"),
+        match human.recv().await {
+            Some(ControllerEvent::Notice { text }) => assert_eq!(text, "no peers held"),
+            other => panic!("expected the peer's /peers answered, got {other:?}"),
         }
 
+        // The control plane answers; a bare broker can't spawn, which still proves the
+        // command passed the gate.
         h_ui.send(UiEvent::Command {
             line: "/auto".into(),
         })
         .await
         .unwrap();
-        match loop_ui_rx.recv().await {
-            Some((_, UiEvent::Command { line })) => assert_eq!(line, "/auto"),
-            other => panic!("loop expected human /auto, got {other:?}"),
+        match human.recv().await {
+            Some(ControllerEvent::Notice { text }) => {
+                assert!(text.contains("auto mode is not available"), "{text}")
+            }
+            other => panic!("human expected the control plane's answer, got {other:?}"),
         }
 
         ctl_tx.send(HostCommand::Quit).unwrap();
@@ -1339,16 +1306,13 @@ mod tests {
     // supervising parent may switch it on.
     #[tokio::test]
     async fn yolo_is_refused_from_peers_and_supervisors() {
-        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         for profile in [ClientProfile::agent(), ClientProfile::supervisor()] {
             let (mut client, ui) = try_attach_with(&ctl_tx, profile).await;
@@ -1363,15 +1327,17 @@ mod tests {
             }
         }
 
-        let (_human, h_ui) = try_attach(&ctl_tx).await;
+        let (mut human, h_ui) = try_attach(&ctl_tx).await;
         h_ui.send(UiEvent::Command {
             line: "/yolo".into(),
         })
         .await
         .unwrap();
-        match loop_ui_rx.recv().await {
-            Some((_, UiEvent::Command { line })) => assert_eq!(line, "/yolo"),
-            other => panic!("loop expected human /yolo, got {other:?}"),
+        match human.recv().await {
+            Some(ControllerEvent::Notice { text }) => {
+                assert!(text.contains("yolo mode is not available"), "{text}")
+            }
+            other => panic!("human expected the control plane's answer, got {other:?}"),
         }
 
         ctl_tx.send(HostCommand::Quit).unwrap();
@@ -1380,16 +1346,14 @@ mod tests {
 
     #[tokio::test]
     async fn watch_only_cannot_send_messages_but_still_observes() {
-        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            mut loop_ui_rx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut watcher, w_ui) = try_attach_with(&ctl_tx, ClientProfile::watch_only()).await;
         let (_driver, d_ui) = try_attach(&ctl_tx).await;
@@ -1423,16 +1387,14 @@ mod tests {
 
     #[tokio::test]
     async fn forwards_echoes_and_correlates_permission() {
-        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: loop_agent_tx,
+            mut loop_ui_rx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut a_events, a_ui_tx) = try_attach(&ctl_tx).await;
 
@@ -1494,16 +1456,13 @@ mod tests {
 
     #[tokio::test]
     async fn fan_out_reaches_all_controllers() {
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: loop_agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut a, _a_ui) = try_attach(&ctl_tx).await;
         let (mut b, _b_ui) = try_attach(&ctl_tx).await;
@@ -1521,16 +1480,14 @@ mod tests {
 
     #[tokio::test]
     async fn either_controller_drives_all_see_echo() {
-        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            mut loop_ui_rx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut a, a_ui) = try_attach(&ctl_tx).await;
         let (mut b, _b_ui) = try_attach(&ctl_tx).await;
@@ -1556,16 +1513,14 @@ mod tests {
 
     #[tokio::test]
     async fn user_message_echo_is_attributed_to_sender() {
-        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            mut loop_ui_rx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut a, a_ui) = try_attach_as(&ctl_tx, "alice").await;
         let (mut b, _b_ui) = try_attach_as(&ctl_tx, "bob").await;
@@ -1599,16 +1554,13 @@ mod tests {
 
     #[tokio::test]
     async fn permission_first_responder_wins() {
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: loop_agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut a, a_ui) = try_attach(&ctl_tx).await;
         let (mut b, b_ui) = try_attach(&ctl_tx).await;
@@ -1669,16 +1621,13 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_one_controller_keeps_the_rest() {
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: loop_agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (a, a_ui) = try_attach(&ctl_tx).await;
         let (mut b, _b_ui) = try_attach(&ctl_tx).await;
@@ -1704,16 +1653,14 @@ mod tests {
 
     #[tokio::test]
     async fn slow_controller_does_not_block_others_or_the_loop() {
-        let (loop_ui_tx, mut loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: loop_agent_tx,
+            mut loop_ui_rx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         // Bound but never drained.
         let (_a_slow, _a_ui) = try_attach(&ctl_tx).await;
@@ -1747,16 +1694,13 @@ mod tests {
 
     #[tokio::test]
     async fn late_attach_replays_with_others_present() {
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: loop_agent_tx,
+            task: broker_task,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (mut a, _a_ui) = try_attach(&ctl_tx).await;
         loop_agent_tx
@@ -1794,17 +1738,14 @@ mod tests {
 
     #[tokio::test]
     async fn multi_driver_flips_on_second_distinct_driving_attach() {
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let multi = Arc::new(AtomicBool::new(false));
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            Vec::new(),
-            multi.clone(),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            task: broker_task,
+            multi_driver: multi,
+            ..
+        } = spawn_bare_broker(Vec::new());
+        let ctl_tx = handle.ctl_tx;
 
         let (_a, _a_ui) = try_attach_as(&ctl_tx, "alice").await;
         assert!(!multi.load(Ordering::Relaxed), "one driver → solo");
@@ -1840,17 +1781,14 @@ mod tests {
                 role: SenderRole::Supervisor,
             },
         ];
-        let (loop_ui_tx, _loop_ui_rx) = mpsc::channel::<LoopInput>(8);
-        let (_loop_agent_tx, loop_agent_rx) = mpsc::channel::<AgentEvent>(8);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<HostCommand>();
-        let multi = Arc::new(AtomicBool::new(false));
-        let broker_task = tokio::spawn(broker(
-            loop_ui_tx,
-            loop_agent_rx,
-            ctl_rx,
-            seed,
-            multi.clone(),
-        ));
+        let BareBroker {
+            handle,
+            agent_tx: _agent_tx,
+            task: broker_task,
+            multi_driver: multi,
+            ..
+        } = spawn_bare_broker(seed);
+        let ctl_tx = handle.ctl_tx;
 
         // The flag is set before the select loop; one attach round-trip proves it ran.
         let (_a, _a_ui) = try_attach(&ctl_tx).await;

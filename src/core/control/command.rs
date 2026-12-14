@@ -1,9 +1,9 @@
 use crate::core::events::CommandInfo;
 
 // Internal; the wire carries only the raw line, so the grammar lives in one place.
-pub(super) enum Command {
+pub(crate) enum Command {
     SetModel(String),
-    // None = let the loop derive a name.
+    // None = derive a name.
     Rename(Option<String>),
     Mcp(McpCommand),
     Peers,
@@ -22,7 +22,7 @@ pub enum McpCommand {
     Usage,
 }
 
-pub(super) fn parse(line: &str) -> Command {
+pub(crate) fn parse(line: &str) -> Command {
     let line = line.trim();
     let mut parts = line.split_whitespace();
     match parts.next() {
@@ -55,12 +55,6 @@ pub(super) fn parse(line: &str) -> Command {
 // client that may answer permission prompts issue them.
 pub(crate) fn pre_approves_permissions(line: &str) -> bool {
     matches!(parse(line), Command::Auto | Command::Yolo)
-}
-
-// A bare `/connect-peer` gets a picker sent only to the controller that typed it, so
-// the broker records who asked.
-pub(crate) fn requests_session_picker(line: &str) -> bool {
-    matches!(parse(line), Command::ConnectPeer(target) if target.is_empty())
 }
 
 pub fn command_catalog() -> Vec<CommandInfo> {
@@ -129,12 +123,5 @@ mod tests {
         assert!(!pre_approves_permissions("/yolomode"));
         assert!(command_catalog().iter().any(|c| c.name == "/auto"));
         assert!(command_catalog().iter().any(|c| c.name == "/yolo"));
-    }
-
-    #[test]
-    fn only_a_bare_connect_peer_requests_the_picker() {
-        assert!(requests_session_picker(" /connect-peer  "));
-        assert!(!requests_session_picker("/connect-peer worker"));
-        assert!(!requests_session_picker("/peers"));
     }
 }

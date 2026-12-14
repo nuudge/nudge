@@ -1,10 +1,11 @@
 use anyhow::Result;
 use serde_json::Value;
 use std::path::PathBuf;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
-use super::supervision::peer_notice;
 use super::{AgentConfig, AgentIo, Backend, LoopInput, run_agent};
+use crate::core::control::peers::{peer_notice, supervise_peer_event};
+use crate::core::control::{ControlInit, McpControl, SessionMeta};
 use crate::core::events::{AgentEvent, ControllerEvent, SenderRole, UiEvent};
 use crate::core::host::Controller;
 use crate::core::identity::{Author, ClientIdentity, ClientKind};
@@ -134,6 +135,53 @@ impl Provider for FailOnNthProvider {
     }
 }
 
+// Holds every `complete` until the test releases it, so a test can keep a turn running
+// and check what still answers.
+struct Parked<P> {
+    inner: P,
+    entered: mpsc::UnboundedSender<()>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+}
+impl<P: Provider + Sync> Provider for Parked<P> {
+    async fn complete(&self, req: &Request<'_>) -> Result<Response> {
+        let _ = self.entered.send(());
+        self.permits.acquire().await?.forget();
+        self.inner.complete(req).await
+    }
+    async fn count_tokens(&self, req: &Request<'_>) -> Result<u64> {
+        self.inner.count_tokens(req).await
+    }
+}
+
+struct Gate {
+    entered: mpsc::UnboundedReceiver<()>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+}
+impl Gate {
+    async fn parked(&mut self) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), self.entered.recv())
+            .await
+            .expect("the provider was never called")
+            .unwrap();
+    }
+    fn release(&self, calls: usize) {
+        self.permits.add_permits(calls);
+    }
+}
+
+fn parked<P>(inner: P) -> (Parked<P>, Gate) {
+    let (entered_tx, entered) = mpsc::unbounded_channel();
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    (
+        Parked {
+            inner,
+            entered: entered_tx,
+            permits: permits.clone(),
+        },
+        Gate { entered, permits },
+    )
+}
+
 struct FakeBackend;
 impl Backend for FakeBackend {
     fn system_blocks(&self) -> Vec<SystemBlock> {
@@ -159,24 +207,89 @@ impl Backend for FakeBackend {
     ) -> Result<String> {
         Ok(String::new())
     }
-    async fn handle_mcp(
-        &mut self,
-        _cmd: &super::McpCommand,
-        _notify: &mpsc::Sender<AgentEvent>,
-    ) -> String {
-        String::new()
+}
+
+// One server, `srv`. Each load waits for a permit, so a test can hold one open.
+#[derive(Clone)]
+struct FakeMcp {
+    loaded: std::sync::Arc<std::sync::Mutex<bool>>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+}
+impl FakeMcp {
+    fn with_permits(permits: usize) -> Self {
+        Self {
+            loaded: Default::default(),
+            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(permits)),
+        }
     }
-    fn mcp_catalog(&self) -> Vec<crate::core::McpServerInfo> {
-        Vec::new()
+}
+impl McpControl for FakeMcp {
+    fn catalog(&self) -> Vec<crate::core::McpServerInfo> {
+        vec![crate::core::McpServerInfo {
+            name: "srv".into(),
+            description: Some("fake".into()),
+            loaded: *self.loaded.lock().unwrap(),
+        }]
+    }
+    fn status(&self) -> String {
+        let state = if *self.loaded.lock().unwrap() {
+            "loaded (1 tools)"
+        } else {
+            "available"
+        };
+        format!("[mcp] servers:\n  srv — {state}")
+    }
+    fn unload(&self, name: &str) -> String {
+        if std::mem::take(&mut *self.loaded.lock().unwrap()) {
+            format!("[mcp] unloaded '{name}'")
+        } else {
+            format!("[mcp] unload '{name}' failed: server '{name}' is not loaded")
+        }
+    }
+    fn load(
+        &self,
+        name: String,
+        _notify: mpsc::Sender<AgentEvent>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>> {
+        let fake = self.clone();
+        Box::pin(async move {
+            fake.permits.acquire().await.unwrap().forget();
+            *fake.loaded.lock().unwrap() = true;
+            format!("[mcp] loaded '{name}' (1 tools) — available from the agent's next request")
+        })
     }
 }
 
 fn mk_cfg() -> AgentConfig {
     AgentConfig {
-        model: "fake-model".into(),
         max_tokens: 64,
         max_iterations: 4,
         thinking_display: "omitted".into(),
+    }
+}
+
+fn mk_state(mode: SessionMode) -> SessionMeta {
+    SessionMeta {
+        model: "fake-model".into(),
+        mode,
+        name: None,
+        branch: None,
+    }
+}
+
+// For a loop driven without a broker: the state never changes.
+fn fixed_state(mode: SessionMode) -> watch::Receiver<SessionMeta> {
+    watch::channel(mk_state(mode)).1
+}
+
+// The control plane's own connection to the session's store, as the composition root
+// opens it.
+fn mk_control(dir: &std::path::Path, mode: SessionMode) -> ControlInit {
+    ControlInit {
+        seed: Vec::new(),
+        state: mk_state(mode),
+        store: SessionStore::open(&dir.join("nudge.db")).unwrap(),
+        mcp: std::sync::Arc::new(FakeMcp::with_permits(tokio::sync::Semaphore::MAX_PERMITS)),
         models: Vec::new(),
     }
 }
@@ -208,22 +321,60 @@ fn agent_who(name: &str) -> ClientIdentity {
 }
 
 fn mk_io(
-    ui_rx: mpsc::Receiver<LoopInput>,
+    ui_rx: mpsc::UnboundedReceiver<LoopInput>,
     agent_tx: mpsc::Sender<AgentEvent>,
     peers: PeerSet,
-    peer_register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
+    register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
 ) -> AgentIo {
+    let (checkins, checkin_rx) = mpsc::unbounded_channel();
+    pump_peers(peers.clone(), register_rx, agent_tx.downgrade(), checkins);
     AgentIo {
         ui_rx,
+        checkin_rx,
         agent_tx,
         peers,
-        peer_register_rx,
         peer_factory: None,
-        peer_dialer: None,
-        session_lister: None,
         self_handle: crate::core::host::spawn_bare_broker(Vec::new()).handle,
         multi_driver: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        state: fixed_state(SessionMode::Normal),
+        branch: watch::channel(None).0,
     }
+}
+
+// Runs the broker's own peer half for a loop driven without a broker, delivering its
+// notices straight to the loop's event channel. Ends with the loop.
+fn pump_peers(
+    peers: PeerSet,
+    register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
+    agent_tx: mpsc::WeakSender<AgentEvent>,
+    checkins: mpsc::UnboundedSender<super::supervision::CheckIn>,
+) {
+    use crate::core::control::peers::{BrokerPeers, PeerUpdate};
+
+    let loop_end = checkins.clone();
+    let mut half = BrokerPeers::new(peers, register_rx, checkins);
+    tokio::spawn(async move {
+        loop {
+            let update = tokio::select! {
+                // The loop dropped its check-in receiver: it ended.
+                _ = loop_end.closed() => return,
+                update = half.next() => update,
+            };
+            // A roster change only feeds Capabilities, which the control plane builds.
+            let PeerUpdate::Observed { notices, checkin } = update else {
+                continue;
+            };
+            let Some(tx) = agent_tx.upgrade() else {
+                return;
+            };
+            for ev in notices {
+                if tx.send(ev).await.is_err() {
+                    return;
+                }
+            }
+            half.forward(checkin);
+        }
+    });
 }
 
 // The loop's Controller, plus far ends to inject peer events and see what the loop sends.
@@ -247,7 +398,7 @@ fn fake_peer() -> (
 #[tokio::test]
 async fn peer_activity_surfaces_as_a_notice() {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let (reg_tx, reg_rx) = mpsc::unbounded_channel();
     let task = tokio::spawn(run_agent(
@@ -289,7 +440,7 @@ async fn peer_activity_surfaces_as_a_notice() {
         "notice should carry the activity: {text}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -307,7 +458,7 @@ async fn runtime_registration_through_spawn_wiring_lands_in_the_loop() {
         FakeBackend,
         session,
         Vec::new(),
-        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
         PeerWiring {
             factory: None,
             initial_peers: PeerSet::default(),
@@ -397,7 +548,7 @@ async fn connect_peer_command_invokes_dialer_and_registers_edge() {
         FakeBackend,
         session,
         Vec::new(),
-        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
         PeerWiring {
             factory: None,
             initial_peers: PeerSet::default(),
@@ -486,7 +637,7 @@ async fn a_failed_connect_peer_is_a_notice_and_the_session_carries_on() {
         FakeBackend,
         session,
         Vec::new(),
-        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
         PeerWiring {
             factory: None,
             initial_peers: PeerSet::default(),
@@ -544,11 +695,11 @@ async fn supervised_check_in_is_steered_to_approval() {
         seen_tools: seen_tools.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -605,7 +756,6 @@ async fn supervised_check_in_is_steered_to_approval() {
     // model to answer the next one with text instead of the tool.
     ui_tx
         .send((None, UiEvent::UserMessage { text: "hi".into() }))
-        .await
         .unwrap();
     while let Some(ev) = agent_rx.recv().await {
         if matches!(ev, AgentEvent::TurnComplete) {
@@ -648,7 +798,7 @@ async fn supervised_check_in_is_steered_to_approval() {
         other => panic!("expected the assistant close, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -668,11 +818,11 @@ async fn steering_deny_redirects_the_peer() {
         seen_tools: seen_tools.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, _agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -703,7 +853,7 @@ async fn steering_deny_redirects_the_peer() {
         other => panic!("expected the redirect message, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -722,11 +872,11 @@ async fn steering_escalates_to_the_human() {
         seen_tools: seen_tools.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -767,7 +917,7 @@ async fn steering_escalates_to_the_human() {
         other => panic!("expected the human's answer routed to the peer, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -810,11 +960,11 @@ async fn steering_without_verdict_retries_then_escalates() {
         seen_tools: seen_tools.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -851,7 +1001,6 @@ async fn steering_without_verdict_retries_then_escalates() {
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "hi".into() }))
-        .await
         .unwrap();
     while let Some(ev) = agent_rx.recv().await {
         if matches!(ev, AgentEvent::TurnComplete) {
@@ -861,7 +1010,7 @@ async fn steering_without_verdict_retries_then_escalates() {
     let transcript = seen_messages.lock().unwrap().clone();
     assert_eq!(transcript.len(), 1, "{transcript:?}");
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -880,11 +1029,11 @@ async fn steering_retries_a_missing_verdict() {
         seen_tools: seen_tools.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -908,7 +1057,7 @@ async fn steering_retries_a_missing_verdict() {
         other => panic!("expected the retried approve, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     while let Ok(ev) = agent_rx.try_recv() {
         assert!(
@@ -924,10 +1073,10 @@ async fn steering_retries_a_missing_verdict() {
 #[tokio::test]
 async fn unsupervised_check_in_is_not_answered() {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(PeerRegistration::new(peer_ctrl, agent_who("parent-1")));
 
@@ -967,7 +1116,7 @@ async fn unsupervised_check_in_is_not_answered() {
         }
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     assert!(peer_ui.recv().await.is_none(), "peer must not be answered");
     std::fs::remove_dir_all(&dir).ok();
@@ -975,7 +1124,7 @@ async fn unsupervised_check_in_is_not_answered() {
 
 #[tokio::test]
 async fn relayed_peer_content_is_kept_out_of_the_log() {
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
     peers.register(PeerRegistration::forward(
         peer_ctrl,
@@ -983,7 +1132,6 @@ async fn relayed_peer_content_is_kept_out_of_the_log() {
         true,
     ));
     let pid = peers.find("child-1").unwrap().unwrap();
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
 
     for ev in [
         ControllerEvent::AssistantText {
@@ -1000,9 +1148,9 @@ async fn relayed_peer_content_is_kept_out_of_the_log() {
             summary: "rm -rf build".into(),
         },
     ] {
-        super::supervision::supervise_peer_event(&mut peers, &agent_tx, pid, Some(ev)).await;
-        match agent_rx.try_recv() {
-            Ok(AgentEvent::Notice { log, .. }) => assert!(!log),
+        let (notices, _) = supervise_peer_event(&peers, pid, Some(ev));
+        match notices.as_slice() {
+            [AgentEvent::Notice { log, .. }] => assert!(!log),
             other => panic!("expected a Notice, got {other:?}"),
         }
     }
@@ -1022,11 +1170,11 @@ async fn dismiss_peer_drops_the_supervised_edge() {
         seen_tools: seen_tools.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, _peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1044,7 +1192,6 @@ async fn dismiss_peer_drops_the_supervised_edge() {
                 text: "dismiss the child".into(),
             },
         ))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -1076,7 +1223,7 @@ async fn dismiss_peer_drops_the_supervised_edge() {
         "expected the dismissal record: {transcript:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1095,7 +1242,7 @@ async fn session_state_ends_on_teardown_and_runs_again_on_open() {
             .state
     };
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, _agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1107,7 +1254,7 @@ async fn session_state_ends_on_teardown_and_runs_again_on_open() {
     ));
     assert_eq!(state(&dir), SessionState::Running);
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     assert_eq!(state(&dir), SessionState::Ended);
 
@@ -1137,14 +1284,14 @@ async fn dismiss_refuses_an_unsupervised_peer() {
         seen_tools: seen_tools.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (parent_ctrl, parent_ev, _parent_ui) = fake_peer();
     peers.register(PeerRegistration::new(parent_ctrl, agent_who("parent-1")));
     // A supervised peer must exist for the DismissPeer schema to be offered at all.
     let (child_ctrl, _child_ev, _child_ui) = fake_peer();
     peers.register(supervised_reg(child_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1157,7 +1304,6 @@ async fn dismiss_refuses_an_unsupervised_peer() {
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -1186,7 +1332,7 @@ async fn dismiss_refuses_an_unsupervised_peer() {
         "the unsupervised peer must remain held"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1194,7 +1340,7 @@ async fn dismiss_refuses_an_unsupervised_peer() {
 #[tokio::test]
 async fn childless_session_still_drives_a_turn() {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1207,7 +1353,6 @@ async fn childless_session_still_drives_a_turn() {
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "hi".into() }))
-        .await
         .unwrap();
 
     let mut saw_text = false;
@@ -1223,7 +1368,7 @@ async fn childless_session_still_drives_a_turn() {
     }
     assert!(saw_text, "expected the assistant reply for the driven turn");
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1237,7 +1382,7 @@ async fn return_edge_peer_drives_the_agent_it_holds() {
         FakeBackend,
         session,
         Vec::new(),
-        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
         crate::core::peer::PeerWiring::default(),
     );
 
@@ -1296,7 +1441,7 @@ fn peer_notice_does_not_renarrate_a_peer_notice() {
 async fn peer_message_is_attributed_in_the_transcript() {
     let (session, dir) = mk_session();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1314,7 +1459,6 @@ async fn peer_message_is_attributed_in_the_transcript() {
                 text: "task done".into(),
             },
         ))
-        .await
         .unwrap();
     while let Some(ev) = agent_rx.recv().await {
         if matches!(ev, AgentEvent::TurnComplete) {
@@ -1339,7 +1483,7 @@ async fn peer_message_is_attributed_in_the_transcript() {
         "child-1"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1348,7 +1492,7 @@ async fn peer_message_is_attributed_in_the_transcript() {
 async fn human_message_stays_bare_in_the_transcript() {
     let (session, dir) = mk_session();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1364,7 +1508,6 @@ async fn human_message_stays_bare_in_the_transcript() {
             Some(author(ClientIdentity::human("alice"))),
             UiEvent::UserMessage { text: "hi".into() },
         ))
-        .await
         .unwrap();
     while let Some(ev) = agent_rx.recv().await {
         if matches!(ev, AgentEvent::TurnComplete) {
@@ -1378,7 +1521,7 @@ async fn human_message_stays_bare_in_the_transcript() {
         other => panic!("expected the bare user turn, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1400,11 +1543,11 @@ async fn message_peer_tool_drives_the_named_peer() {
         seen_tools: seen_tools.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, _peer_ev, mut peer_ui) = fake_peer();
     peers.register(PeerRegistration::new(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1417,7 +1560,6 @@ async fn message_peer_tool_drives_the_named_peer() {
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     while let Some(ev) = agent_rx.recv().await {
         if matches!(ev, AgentEvent::TurnComplete) {
@@ -1441,7 +1583,7 @@ async fn message_peer_tool_drives_the_named_peer() {
         "expected the ok tool_result in the transcript: {transcript:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1463,11 +1605,11 @@ async fn message_peer_unknown_name_lists_roster() {
         seen_tools: seen_tools.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
     peers.register(PeerRegistration::new(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1480,7 +1622,6 @@ async fn message_peer_unknown_name_lists_roster() {
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     while let Some(ev) = agent_rx.recv().await {
         if matches!(ev, AgentEvent::TurnComplete) {
@@ -1498,7 +1639,7 @@ async fn message_peer_unknown_name_lists_roster() {
         "expected the roster-bearing error tool_result: {transcript:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1551,7 +1692,7 @@ async fn spawn_maps_task_and_revive_to_factory_requests() {
         })
     });
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1566,7 +1707,6 @@ async fn spawn_maps_task_and_revive_to_factory_requests() {
     ));
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -1599,7 +1739,7 @@ async fn spawn_maps_task_and_revive_to_factory_requests() {
         "neither argument is an error: {transcript:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1620,13 +1760,13 @@ async fn reviving_a_held_child_reuses_its_edge_without_the_factory() {
         seen_messages: seen_messages.clone(),
         seen_tools: Default::default(),
     };
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (held, _held_ev, mut held_ui) = fake_peer();
     peers.register(supervised_reg(held, session_who("child-sess")));
     let (unused, _unused_ev, _unused_ui) = fake_peer();
     let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(unused)));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1641,7 +1781,6 @@ async fn reviving_a_held_child_reuses_its_edge_without_the_factory() {
     ));
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -1673,7 +1812,7 @@ async fn reviving_a_held_child_reuses_its_edge_without_the_factory() {
         "revive by session id and by name: {results:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1695,7 +1834,7 @@ async fn spawn_tool_gates_then_registers_the_child() {
     let (peer_ctrl, peer_ev, _peer_ui) = fake_peer();
     let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(peer_ctrl)));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1704,21 +1843,13 @@ async fn spawn_tool_gates_then_registers_the_child() {
         session,
         Vec::new(),
         AgentIo {
-            ui_rx,
-            agent_tx,
-            peers: PeerSet::default(),
-            peer_register_rx: None,
             peer_factory: Some(stub_factory(slot)),
-            peer_dialer: None,
-            session_lister: None,
-            self_handle: crate::core::host::spawn_bare_broker(Vec::new()).handle,
-            multi_driver: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ..mk_io(ui_rx, agent_tx, PeerSet::default(), None)
         },
     ));
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
 
     loop {
@@ -1766,7 +1897,7 @@ async fn spawn_tool_gates_then_registers_the_child() {
         }
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1788,7 +1919,7 @@ async fn spawn_denial_does_not_run_the_factory() {
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
     let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(peer_ctrl)));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1797,21 +1928,13 @@ async fn spawn_denial_does_not_run_the_factory() {
         session,
         Vec::new(),
         AgentIo {
-            ui_rx,
-            agent_tx,
-            peers: PeerSet::default(),
-            peer_register_rx: None,
             peer_factory: Some(stub_factory(slot.clone())),
-            peer_dialer: None,
-            session_lister: None,
-            self_handle: crate::core::host::spawn_bare_broker(Vec::new()).handle,
-            multi_driver: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ..mk_io(ui_rx, agent_tx, PeerSet::default(), None)
         },
     ));
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -1832,7 +1955,6 @@ async fn spawn_denial_does_not_run_the_factory() {
                 text: "never mind".into(),
             },
         ))
-        .await
         .unwrap();
     while let Some(ev) = agent_rx.recv().await {
         if matches!(ev, AgentEvent::TurnComplete) {
@@ -1854,7 +1976,7 @@ async fn spawn_denial_does_not_run_the_factory() {
         "expected the denial tool_result: {transcript:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1962,7 +2084,7 @@ async fn drain_until(rx: &mut mpsc::Receiver<AgentEvent>, pred: impl Fn(&AgentEv
 async fn provider_error_midturn_leaves_no_phantom_log_entry() {
     let (session, dir) = mk_session();
     let id = session.id.clone();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -1978,7 +2100,6 @@ async fn provider_error_midturn_leaves_no_phantom_log_entry() {
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "hi".into() }))
-        .await
         .unwrap();
     drain_until(&mut agent_rx, |e| matches!(e, AgentEvent::TurnComplete)).await;
 
@@ -1990,7 +2111,6 @@ async fn provider_error_midturn_leaves_no_phantom_log_entry() {
                 text: "again".into(),
             },
         ))
-        .await
         .unwrap();
     drain_until(&mut agent_rx, |e| matches!(e, AgentEvent::Error { .. })).await;
 
@@ -2001,11 +2121,10 @@ async fn provider_error_midturn_leaves_no_phantom_log_entry() {
                 text: "retry".into(),
             },
         ))
-        .await
         .unwrap();
     drain_until(&mut agent_rx, |e| matches!(e, AgentEvent::TurnComplete)).await;
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
 
     let lines = logged_lines(&dir);
@@ -2040,11 +2159,11 @@ async fn provider_error_midturn_leaves_no_phantom_log_entry() {
 #[tokio::test]
 async fn steering_failure_leaves_no_checkin_in_the_log() {
     let (session, dir) = mk_session();
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -2078,7 +2197,7 @@ async fn steering_failure_leaves_no_checkin_in_the_log() {
         other => panic!("expected the human's allow routed to the peer, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
 
     let lines = logged_lines(&dir);
@@ -2104,7 +2223,7 @@ async fn successful_multi_iteration_turn_persists_all_entries() {
         seen_tools,
     };
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -2117,11 +2236,10 @@ async fn successful_multi_iteration_turn_persists_all_entries() {
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     drain_until(&mut agent_rx, |e| matches!(e, AgentEvent::TurnComplete)).await;
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
 
     assert_eq!(
@@ -2164,7 +2282,7 @@ async fn tool_call_cut_off_by_max_tokens_gets_an_error_result_and_the_turn_conti
         seen_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -2177,7 +2295,6 @@ async fn tool_call_cut_off_by_max_tokens_gets_an_error_result_and_the_turn_conti
 
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     let mut noticed = false;
     while let Some(ev) = agent_rx.recv().await {
@@ -2189,7 +2306,7 @@ async fn tool_call_cut_off_by_max_tokens_gets_an_error_result_and_the_turn_conti
             _ => {}
         }
     }
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     assert!(noticed, "the cut-off call is surfaced as a logged notice");
 
@@ -2222,32 +2339,14 @@ async fn tool_call_cut_off_by_max_tokens_gets_an_error_result_and_the_turn_conti
 
 #[tokio::test]
 async fn peers_command_reports_the_roster() {
-    let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
-    let task = tokio::spawn(run_agent(
-        mk_cfg(),
-        FakeProvider,
-        FakeBackend,
-        session,
-        Vec::new(),
-        mk_io(ui_rx, agent_tx, peers, None),
-    ));
+    let (host, mut ctrl, dir) = live_peers(FakeProvider, peers, |_| None).await;
 
-    ui_tx
-        .send((
-            None,
-            UiEvent::Command {
-                line: "/peers".into(),
-            },
-        ))
-        .await
-        .unwrap();
-    match agent_rx.recv().await {
-        Some(AgentEvent::Notice { text, .. }) => {
+    command(&ctrl, "/peers").await;
+    match next_event(&mut ctrl, |ev| matches!(ev, ControllerEvent::Notice { .. })).await {
+        ControllerEvent::Notice { text } => {
             assert!(text.contains("child-1"), "roster names the peer: {text}");
             assert!(text.contains("agent"), "roster shows the kind: {text}");
             assert!(
@@ -2255,103 +2354,65 @@ async fn peers_command_reports_the_roster() {
                 "roster shows supervision: {text}"
             );
         }
-        other => panic!("expected roster Notice, got {other:?}"),
+        _ => unreachable!(),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
-    task.await.unwrap().unwrap();
+    host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[tokio::test]
 async fn peers_command_with_no_peers_says_so() {
-    let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
-    let task = tokio::spawn(run_agent(
-        mk_cfg(),
-        FakeProvider,
-        FakeBackend,
-        session,
-        Vec::new(),
-        mk_io(ui_rx, agent_tx, PeerSet::default(), None),
-    ));
-
-    ui_tx
-        .send((
-            None,
-            UiEvent::Command {
-                line: "/peers".into(),
-            },
-        ))
-        .await
-        .unwrap();
-    match agent_rx.recv().await {
-        Some(AgentEvent::Notice { text, .. }) => assert_eq!(text, "no peers held"),
-        other => panic!("expected empty-roster Notice, got {other:?}"),
+    let (host, mut ctrl, dir) = live_peers(FakeProvider, PeerSet::default(), |_| None).await;
+    command(&ctrl, "/peers").await;
+    match next_event(&mut ctrl, |ev| matches!(ev, ControllerEvent::Notice { .. })).await {
+        ControllerEvent::Notice { text } => assert_eq!(text, "no peers held"),
+        _ => unreachable!(),
     }
-
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
-    task.await.unwrap().unwrap();
+    host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
+// The broker reads the edges live, so the roster in Capabilities follows a registration
+// and a disconnect without the loop doing anything.
 #[tokio::test]
 async fn peer_change_reemits_capabilities_roster() {
-    let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let (reg_tx, reg_rx) = mpsc::unbounded_channel();
-    let task = tokio::spawn(run_agent(
-        mk_cfg(),
-        FakeProvider,
-        FakeBackend,
-        session,
-        Vec::new(),
-        mk_io(ui_rx, agent_tx, PeerSet::default(), Some(reg_rx)),
-    ));
+    let mcp = FakeMcp::with_permits(0);
+    let (host, mut ctrl, dir) = live_mcp(FakeProvider, mcp, Some(reg_rx)).await;
 
     let (peer_ctrl, peer_ev, _peer_ui) = fake_peer();
     reg_tx
         .send(PeerRegistration::new(peer_ctrl, agent_who("child-1")))
         .unwrap();
-    // Registration emits a connect Notice before the Capabilities roster.
-    let mut saw_roster = false;
-    for _ in 0..4 {
-        match agent_rx.recv().await {
-            Some(AgentEvent::Capabilities { peers, .. }) => {
-                assert_eq!(peers.len(), 1);
-                assert_eq!(peers[0].name, "child-1");
-                assert!(!peers[0].supervised);
-                saw_roster = true;
-                break;
-            }
-            Some(_) => continue,
-            None => break,
+    next_event(&mut ctrl, notice_with("connected to peer child-1")).await;
+    match next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::Capabilities { .. })
+    })
+    .await
+    {
+        ControllerEvent::Capabilities { peers, .. } => {
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0].name, "child-1");
+            assert!(!peers[0].supervised);
         }
+        _ => unreachable!(),
     }
-    assert!(saw_roster, "expected Capabilities after registration");
 
     drop(peer_ev);
-    let mut saw_empty_roster = false;
-    for _ in 0..4 {
-        match agent_rx.recv().await {
-            Some(AgentEvent::Capabilities { peers, .. }) => {
-                assert!(peers.is_empty(), "roster empties after the reap");
-                saw_empty_roster = true;
-                break;
-            }
-            Some(_) => continue,
-            None => break,
+    next_event(&mut ctrl, notice_with("[peer child-1] disconnected")).await;
+    match next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::Capabilities { .. })
+    })
+    .await
+    {
+        ControllerEvent::Capabilities { peers, .. } => {
+            assert!(peers.is_empty(), "roster empties after the disconnect")
         }
+        _ => unreachable!(),
     }
-    assert!(
-        saw_empty_roster,
-        "expected a Capabilities re-emit after reap"
-    );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
-    task.await.unwrap().unwrap();
+    host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -2359,7 +2420,7 @@ async fn peer_change_reemits_capabilities_roster() {
 fn roster_system_text_lists_held_peers() {
     use super::peer_tools::roster_system_text;
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     assert!(roster_system_text(&peers).is_none(), "peerless → no block");
 
     let (a_ctrl, _a_ev, _a_ui) = fake_peer();
@@ -2396,7 +2457,7 @@ fn roster_system_text_lists_held_peers() {
 async fn consecutive_same_sender_messages_coalesce_into_one_turn() {
     let (session, dir) = mk_session();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
 
     let who = agent_who("child-1");
@@ -2405,14 +2466,12 @@ async fn consecutive_same_sender_messages_coalesce_into_one_turn() {
             Some(author(who.clone())),
             UiEvent::UserMessage { text: "one".into() },
         ))
-        .await
         .unwrap();
     ui_tx
         .send((
             Some(author(who)),
             UiEvent::UserMessage { text: "two".into() },
         ))
-        .await
         .unwrap();
 
     let task = tokio::spawn(run_agent(
@@ -2450,7 +2509,7 @@ async fn consecutive_same_sender_messages_coalesce_into_one_turn() {
         other => panic!("expected a coalesced user turn, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -2459,7 +2518,7 @@ async fn consecutive_same_sender_messages_coalesce_into_one_turn() {
 async fn different_sender_messages_are_not_coalesced() {
     let (session, dir) = mk_session();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
 
     ui_tx
@@ -2469,7 +2528,6 @@ async fn different_sender_messages_are_not_coalesced() {
                 text: "from-a".into(),
             },
         ))
-        .await
         .unwrap();
     ui_tx
         .send((
@@ -2478,7 +2536,6 @@ async fn different_sender_messages_are_not_coalesced() {
                 text: "from-b".into(),
             },
         ))
-        .await
         .unwrap();
 
     let task = tokio::spawn(run_agent(
@@ -2521,7 +2578,7 @@ async fn different_sender_messages_are_not_coalesced() {
         "the two senders' messages are never merged into one turn: {user_texts:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -2531,7 +2588,7 @@ async fn different_sender_messages_are_not_coalesced() {
 #[tokio::test]
 async fn unsupervised_peer_activity_is_not_narrated() {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let (reg_tx, reg_rx) = mpsc::unbounded_channel();
     let task = tokio::spawn(run_agent(
@@ -2579,7 +2636,7 @@ async fn unsupervised_peer_activity_is_not_narrated() {
         "unsupervised activity must not narrate: {text}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -2596,7 +2653,7 @@ async fn second_connected_human_makes_messages_attributed() {
         FakeBackend,
         session,
         Vec::new(),
-        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
         PeerWiring::default(),
     );
 
@@ -2644,7 +2701,7 @@ fn child_of_spawner() -> (
     mpsc::UnboundedSender<ControllerEvent>,
     mpsc::Receiver<UiEvent>,
 ) {
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, peer_ui) = fake_peer();
     peers.register(PeerRegistration::back(
         peer_ctrl,
@@ -2663,7 +2720,7 @@ async fn run_child_turn<P: Provider + Send + Sync + 'static>(
     done: fn(&AgentEvent) -> bool,
 ) {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         cfg,
@@ -2675,10 +2732,9 @@ async fn run_child_turn<P: Provider + Send + Sync + 'static>(
     ));
     ui_tx
         .send((from, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     drain_until(&mut agent_rx, done).await;
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -2764,7 +2820,7 @@ async fn a_prompt_after_the_iteration_limit_joins_the_tool_results() {
     };
     let mut cfg = mk_cfg();
     cfg.max_iterations = 2;
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         cfg,
@@ -2777,12 +2833,7 @@ async fn a_prompt_after_the_iteration_limit_joins_the_tool_results() {
     let send = |text: &str| {
         let ui_tx = ui_tx.clone();
         let text = text.to_string();
-        async move {
-            ui_tx
-                .send((None, UiEvent::UserMessage { text }))
-                .await
-                .unwrap()
-        }
+        async move { ui_tx.send((None, UiEvent::UserMessage { text })).unwrap() }
     };
 
     send("go").await;
@@ -2819,7 +2870,7 @@ async fn a_prompt_after_the_iteration_limit_joins_the_tool_results() {
         "roles alternate: {msgs:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     assert_eq!(
         logged_roles(&dir),
@@ -2940,13 +2991,6 @@ async fn a_human_started_turn_does_not_wake_the_spawner() {
     );
 }
 
-async fn send_command(ui_tx: &mpsc::Sender<LoopInput>, line: &str) {
-    ui_tx
-        .send((None, UiEvent::Command { line: line.into() }))
-        .await
-        .unwrap();
-}
-
 async fn expect_notice(agent_rx: &mut mpsc::Receiver<AgentEvent>, needle: &str) {
     match agent_rx.recv().await {
         Some(AgentEvent::Notice { text, .. }) => assert!(text.contains(needle), "{text}"),
@@ -2973,8 +3017,9 @@ async fn auto_mode_spawns_unprompted_and_steers_under_the_policy() {
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(peer_ctrl)));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
+    let (state_tx, state) = watch::channel(mk_state(SessionMode::Auto));
     let task = tokio::spawn(run_agent(
         mk_cfg(),
         provider,
@@ -2982,20 +3027,11 @@ async fn auto_mode_spawns_unprompted_and_steers_under_the_policy() {
         session,
         Vec::new(),
         AgentIo {
-            ui_rx,
-            agent_tx,
-            peers: PeerSet::default(),
-            peer_register_rx: None,
             peer_factory: Some(stub_factory(slot.clone())),
-            peer_dialer: None,
-            session_lister: None,
-            self_handle: crate::core::host::spawn_bare_broker(Vec::new()).handle,
-            multi_driver: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            state,
+            ..mk_io(ui_rx, agent_tx, PeerSet::default(), None)
         },
     ));
-
-    send_command(&ui_tx, "/auto").await;
-    expect_notice(&mut agent_rx, "auto mode on").await;
 
     ui_tx
         .send((
@@ -3004,7 +3040,6 @@ async fn auto_mode_spawns_unprompted_and_steers_under_the_policy() {
                 text: "fix the bug".into(),
             },
         ))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -3043,13 +3078,7 @@ async fn auto_mode_spawns_unprompted_and_steers_under_the_policy() {
         );
     }
 
-    // The steering turn's closing Notice may still be queued ahead of the toggle's.
-    send_command(&ui_tx, "/auto").await;
-    drain_until(
-        &mut agent_rx,
-        |ev| matches!(ev, AgentEvent::Notice { text, .. } if text == "auto mode off"),
-    )
-    .await;
+    state_tx.send_modify(|s| s.mode = SessionMode::Normal);
     ui_tx
         .send((
             None,
@@ -3057,7 +3086,6 @@ async fn auto_mode_spawns_unprompted_and_steers_under_the_policy() {
                 text: "thanks".into(),
             },
         ))
-        .await
         .unwrap();
     drain_until(&mut agent_rx, |ev| matches!(ev, AgentEvent::TurnComplete)).await;
     let last = seen_system.lock().unwrap().last().unwrap().clone();
@@ -3066,45 +3094,91 @@ async fn auto_mode_spawns_unprompted_and_steers_under_the_policy() {
         "toggling off drops the block: {last:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
-#[tokio::test]
-async fn auto_and_yolo_are_unavailable_without_a_spawn_factory() {
+// A whole session, broker and loop, driven through one human controller.
+async fn live<P: Provider + Send + Sync + 'static>(
+    provider: P,
+    can_spawn: bool,
+    seed: Vec<ControllerEvent>,
+) -> (SessionHost, Controller, String, PathBuf) {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
-    let task = tokio::spawn(run_agent(
+    let id = session.id.clone();
+    let factory = can_spawn.then(|| stub_factory(std::sync::Arc::new(std::sync::Mutex::new(None))));
+    let host = SessionHost::spawn(
         mk_cfg(),
-        FakeProvider,
+        provider,
         FakeBackend,
         session,
         Vec::new(),
-        mk_io(ui_rx, agent_tx, PeerSet::default(), None),
-    ));
+        ControlInit {
+            seed,
+            ..mk_control(&dir, SessionMode::Normal)
+        },
+        crate::core::PeerWiring {
+            factory,
+            ..Default::default()
+        },
+    );
+    let ctrl = host.attach(ClientIdentity::human("h")).await.unwrap();
+    (host, ctrl, id, dir)
+}
 
-    send_command(&ui_tx, "/auto").await;
-    expect_notice(&mut agent_rx, "not available").await;
-    send_command(&ui_tx, "/yolo").await;
-    expect_notice(&mut agent_rx, "yolo mode is not available").await;
+async fn command(ctrl: &Controller, line: &str) {
+    ctrl.ui_tx
+        .send(UiEvent::Command { line: line.into() })
+        .await
+        .unwrap();
+}
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
-    task.await.unwrap().unwrap();
+async fn next_event(
+    ctrl: &mut Controller,
+    pred: impl Fn(&ControllerEvent) -> bool,
+) -> ControllerEvent {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let ev = ctrl.events.recv().await.expect("the session ended");
+            if pred(&ev) {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("the event never arrived")
+}
+
+fn notice_with(needle: &str) -> impl Fn(&ControllerEvent) -> bool + '_ {
+    move |ev| matches!(ev, ControllerEvent::Notice { text } if text.contains(needle))
+}
+
+#[tokio::test]
+async fn auto_and_yolo_are_unavailable_without_a_spawn_factory() {
+    let (host, mut ctrl, _, dir) = live(FakeProvider, false, Vec::new()).await;
+
+    command(&ctrl, "/auto").await;
+    next_event(&mut ctrl, notice_with("auto mode is not available")).await;
+    command(&ctrl, "/yolo").await;
+    next_event(&mut ctrl, notice_with("yolo mode is not available")).await;
+
+    host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
 // /auto needs a spawn factory; this one's slot is empty, so calling it would panic.
 fn auto_io(
-    ui_rx: mpsc::Receiver<LoopInput>,
+    ui_rx: mpsc::UnboundedReceiver<LoopInput>,
     agent_tx: mpsc::Sender<AgentEvent>,
     peers: PeerSet,
+    mode: SessionMode,
 ) -> AgentIo {
     AgentIo {
         peer_factory: Some(stub_factory(std::sync::Arc::new(std::sync::Mutex::new(
             None,
         )))),
+        state: fixed_state(mode),
         ..mk_io(ui_rx, agent_tx, peers, None)
     }
 }
@@ -3112,31 +3186,20 @@ fn auto_io(
 // Headers flip their badge without waiting for the next turn boundary.
 #[tokio::test]
 async fn auto_toggle_emits_session_info() {
-    let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
-    let task = tokio::spawn(run_agent(
-        mk_cfg(),
-        FakeProvider,
-        FakeBackend,
-        session,
-        Vec::new(),
-        auto_io(ui_rx, agent_tx, PeerSet::default()),
-    ));
+    let (host, mut ctrl, _, dir) = live(FakeProvider, true, Vec::new()).await;
 
-    send_command(&ui_tx, "/auto").await;
-    drain_until(&mut agent_rx, |ev| {
-        matches!(ev, AgentEvent::SessionInfo { auto: true, .. })
+    command(&ctrl, "/auto").await;
+    next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::SessionInfo { auto: true, .. })
     })
     .await;
-    send_command(&ui_tx, "/auto").await;
-    drain_until(&mut agent_rx, |ev| {
-        matches!(ev, AgentEvent::SessionInfo { auto: false, .. })
+    command(&ctrl, "/auto").await;
+    next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::SessionInfo { auto: false, .. })
     })
     .await;
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
-    task.await.unwrap().unwrap();
+    host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -3157,11 +3220,11 @@ async fn auto_mode_never_prompts_the_human() {
         seen_tools,
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3169,14 +3232,11 @@ async fn auto_mode_never_prompts_the_human() {
         FakeBackend,
         session,
         Vec::new(),
-        auto_io(ui_rx, agent_tx, peers),
+        auto_io(ui_rx, agent_tx, peers, SessionMode::Auto),
     ));
 
-    send_command(&ui_tx, "/auto").await;
-    expect_notice(&mut agent_rx, "auto mode on").await;
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -3211,7 +3271,7 @@ async fn auto_mode_never_prompts_the_human() {
         "DismissPeer ran ungated: {results:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3231,23 +3291,21 @@ async fn auto_mode_deny_without_message_tells_the_child_to_skip_and_report() {
         seen_tools,
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+    let (agent_tx, _agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
         provider,
         FakeBackend,
         session,
         Vec::new(),
-        auto_io(ui_rx, agent_tx, peers),
+        auto_io(ui_rx, agent_tx, peers, SessionMode::Auto),
     ));
 
-    send_command(&ui_tx, "/auto").await;
-    expect_notice(&mut agent_rx, "auto mode on").await;
     peer_ev
         .send(ControllerEvent::PermissionRequest {
             tool_use_id: "t1".into(),
@@ -3265,7 +3323,7 @@ async fn auto_mode_deny_without_message_tells_the_child_to_skip_and_report() {
         other => panic!("expected the skip-and-report message, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3284,11 +3342,11 @@ async fn auto_mode_unjudged_check_in_is_skipped_not_escalated() {
         seen_tools,
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3296,11 +3354,9 @@ async fn auto_mode_unjudged_check_in_is_skipped_not_escalated() {
         FakeBackend,
         session,
         Vec::new(),
-        auto_io(ui_rx, agent_tx, peers),
+        auto_io(ui_rx, agent_tx, peers, SessionMode::Auto),
     ));
 
-    send_command(&ui_tx, "/auto").await;
-    expect_notice(&mut agent_rx, "auto mode on").await;
     peer_ev
         .send(ControllerEvent::PermissionRequest {
             tool_use_id: "t1".into(),
@@ -3334,14 +3390,14 @@ async fn auto_mode_unjudged_check_in_is_skipped_not_escalated() {
         }
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
 fn auto_mode_respond_to_peer_offers_no_escalate() {
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
     let verdicts = |auto| {
@@ -3360,23 +3416,10 @@ fn auto_mode_respond_to_peer_offers_no_escalate() {
 
 #[tokio::test]
 async fn auto_mode_survives_resume() {
-    let (session, dir) = mk_session();
-    let id = session.id.clone();
-
-    let (ui_tx, ui_rx) = mpsc::channel(16);
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
-    let task = tokio::spawn(run_agent(
-        mk_cfg(),
-        FakeProvider,
-        FakeBackend,
-        session,
-        Vec::new(),
-        auto_io(ui_rx, agent_tx, PeerSet::default()),
-    ));
-    send_command(&ui_tx, "/auto").await;
-    expect_notice(&mut agent_rx, "auto mode on").await;
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
-    task.await.unwrap().unwrap();
+    let (host, mut ctrl, id, dir) = live(FakeProvider, true, Vec::new()).await;
+    command(&ctrl, "/auto").await;
+    next_event(&mut ctrl, notice_with("auto mode on")).await;
+    host.shutdown().await.unwrap();
 
     let store = SessionStore::open(&dir.join("nudge.db")).unwrap();
     assert_eq!(
@@ -3395,7 +3438,7 @@ async fn auto_mode_survives_resume() {
         seen_messages: seen_messages.clone(),
         seen_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3403,12 +3446,11 @@ async fn auto_mode_survives_resume() {
         FakeBackend,
         resumed.session,
         Vec::new(),
-        auto_io(ui_rx, agent_tx, PeerSet::default()),
+        auto_io(ui_rx, agent_tx, PeerSet::default(), resumed.mode),
     ));
     expect_notice(&mut agent_rx, "restored").await;
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -3428,7 +3470,7 @@ async fn auto_mode_survives_resume() {
     });
     assert!(refused, "the restored mode is in effect");
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3436,17 +3478,7 @@ async fn auto_mode_survives_resume() {
 // Each toggle replaces the other mode; toggling the active one returns to normal.
 #[tokio::test]
 async fn yolo_and_auto_toggle_and_are_exclusive() {
-    let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
-    let task = tokio::spawn(run_agent(
-        mk_cfg(),
-        FakeProvider,
-        FakeBackend,
-        session,
-        Vec::new(),
-        auto_io(ui_rx, agent_tx, PeerSet::default()),
-    ));
+    let (host, mut ctrl, _, dir) = live(FakeProvider, true, Vec::new()).await;
 
     for (line, notice, auto, yolo) in [
         ("/yolo", "yolo mode on", false, true),
@@ -3454,18 +3486,17 @@ async fn yolo_and_auto_toggle_and_are_exclusive() {
         ("/yolo", "yolo mode on", false, true),
         ("/yolo", "yolo mode off", false, false),
     ] {
-        send_command(&ui_tx, line).await;
-        expect_notice(&mut agent_rx, notice).await;
-        match agent_rx.recv().await {
-            Some(AgentEvent::SessionInfo {
+        command(&ctrl, line).await;
+        next_event(&mut ctrl, notice_with(notice)).await;
+        match ctrl.events.recv().await {
+            Some(ControllerEvent::SessionInfo {
                 auto: a, yolo: y, ..
             }) => assert_eq!((a, y), (auto, yolo), "after {line}"),
             other => panic!("expected SessionInfo after {line}, got {other:?}"),
         }
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
-    task.await.unwrap().unwrap();
+    host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -3486,8 +3517,9 @@ async fn yolo_mode_runs_gated_calls_and_spawn_without_asking() {
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
     let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(peer_ctrl)));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
+    let (state_tx, state) = watch::channel(mk_state(SessionMode::Yolo));
     let task = tokio::spawn(run_agent(
         mk_cfg(),
         provider,
@@ -3496,15 +3528,13 @@ async fn yolo_mode_runs_gated_calls_and_spawn_without_asking() {
         Vec::new(),
         AgentIo {
             peer_factory: Some(stub_factory(slot.clone())),
+            state,
             ..mk_io(ui_rx, agent_tx, PeerSet::default(), None)
         },
     ));
 
-    send_command(&ui_tx, "/yolo").await;
-    expect_notice(&mut agent_rx, "yolo mode on").await;
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -3525,12 +3555,7 @@ async fn yolo_mode_runs_gated_calls_and_spawn_without_asking() {
         );
     }
 
-    send_command(&ui_tx, "/yolo").await;
-    drain_until(
-        &mut agent_rx,
-        |ev| matches!(ev, AgentEvent::Notice { text, .. } if text == "yolo mode off"),
-    )
-    .await;
+    state_tx.send_modify(|s| s.mode = SessionMode::Normal);
     ui_tx
         .send((
             None,
@@ -3538,7 +3563,6 @@ async fn yolo_mode_runs_gated_calls_and_spawn_without_asking() {
                 text: "again".into(),
             },
         ))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -3561,7 +3585,7 @@ async fn yolo_mode_runs_gated_calls_and_spawn_without_asking() {
         "toggling off drops the block: {last:?}"
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3578,11 +3602,11 @@ async fn yolo_mode_check_in_carries_the_yolo_block_and_can_escalate() {
         seen_system: seen_system.clone(),
     };
 
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3590,11 +3614,9 @@ async fn yolo_mode_check_in_carries_the_yolo_block_and_can_escalate() {
         FakeBackend,
         session,
         Vec::new(),
-        auto_io(ui_rx, agent_tx, peers),
+        auto_io(ui_rx, agent_tx, peers, SessionMode::Yolo),
     ));
 
-    send_command(&ui_tx, "/yolo").await;
-    expect_notice(&mut agent_rx, "yolo mode on").await;
     peer_ev
         .send(ControllerEvent::PermissionRequest {
             tool_use_id: "t1".into(),
@@ -3617,30 +3639,17 @@ async fn yolo_mode_check_in_carries_the_yolo_block_and_can_escalate() {
         requests[0]
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[tokio::test]
 async fn yolo_mode_survives_resume() {
-    let (session, dir) = mk_session();
-    let id = session.id.clone();
-
-    let (ui_tx, ui_rx) = mpsc::channel(16);
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
-    let task = tokio::spawn(run_agent(
-        mk_cfg(),
-        FakeProvider,
-        FakeBackend,
-        session,
-        Vec::new(),
-        auto_io(ui_rx, agent_tx, PeerSet::default()),
-    ));
-    send_command(&ui_tx, "/yolo").await;
-    expect_notice(&mut agent_rx, "yolo mode on").await;
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
-    task.await.unwrap().unwrap();
+    let (host, mut ctrl, id, dir) = live(FakeProvider, true, Vec::new()).await;
+    command(&ctrl, "/yolo").await;
+    next_event(&mut ctrl, notice_with("yolo mode on")).await;
+    host.shutdown().await.unwrap();
 
     let store = SessionStore::open(&dir.join("nudge.db")).unwrap();
     assert_eq!(store.mode(&id).unwrap(), SessionMode::Yolo);
@@ -3654,7 +3663,7 @@ async fn yolo_mode_survives_resume() {
         seen_messages: Default::default(),
         seen_tools: Default::default(),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3662,7 +3671,7 @@ async fn yolo_mode_survives_resume() {
         FakeBackend,
         resumed.session,
         Vec::new(),
-        auto_io(ui_rx, agent_tx, PeerSet::default()),
+        auto_io(ui_rx, agent_tx, PeerSet::default(), resumed.mode),
     ));
     expect_notice(
         &mut agent_rx,
@@ -3671,7 +3680,6 @@ async fn yolo_mode_survives_resume() {
     .await;
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     loop {
         match agent_rx.recv().await {
@@ -3685,7 +3693,7 @@ async fn yolo_mode_survives_resume() {
         }
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3732,7 +3740,7 @@ async fn pause_turn_resumes_without_a_new_user_message() {
         seen_messages: seen_messages.clone(),
         seen_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3744,7 +3752,6 @@ async fn pause_turn_resumes_without_a_new_user_message() {
     ));
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     while let Some(ev) = agent_rx.recv().await {
         if matches!(ev, AgentEvent::TurnComplete) {
@@ -3767,7 +3774,7 @@ async fn pause_turn_resumes_without_a_new_user_message() {
     );
 
     // A third model call would panic the scripted provider and fail the join below.
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     let mut extra_completes = 0;
     while let Ok(ev) = agent_rx.try_recv() {
@@ -3808,7 +3815,7 @@ async fn server_tool_blocks_render_as_tool_events_without_dispatch() {
         seen_messages: seen_messages.clone(),
         seen_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3820,7 +3827,6 @@ async fn server_tool_blocks_render_as_tool_events_without_dispatch() {
     ));
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     let mut tool_events = Vec::new();
     while let Some(ev) = agent_rx.recv().await {
@@ -3855,7 +3861,7 @@ async fn server_tool_blocks_render_as_tool_events_without_dispatch() {
         other => panic!("expected only the client tool's result, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3920,7 +3926,7 @@ async fn web_fetch_blocks_render_as_tool_events_without_dispatch() {
         seen_messages: seen_messages.clone(),
         seen_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -3932,7 +3938,6 @@ async fn web_fetch_blocks_render_as_tool_events_without_dispatch() {
     ));
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     let mut events = Vec::new();
     while let Some(ev) = agent_rx.recv().await {
@@ -3971,7 +3976,7 @@ async fn web_fetch_blocks_render_as_tool_events_without_dispatch() {
         other => panic!("expected only the client tool's result, got {other:?}"),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3995,7 +4000,7 @@ async fn context_cleared_notice_shows_only_when_it_changes() {
         seen_messages: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         seen_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -4009,7 +4014,6 @@ async fn context_cleared_notice_shows_only_when_it_changes() {
     for _ in 0..3 {
         ui_tx
             .send((None, UiEvent::UserMessage { text: "go".into() }))
-            .await
             .unwrap();
         while let Some(ev) = agent_rx.recv().await {
             match ev {
@@ -4021,7 +4025,7 @@ async fn context_cleared_notice_shows_only_when_it_changes() {
     }
     assert_eq!(notices, ["cleared 1", "caps unknown", "cleared 2"]);
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -4087,7 +4091,7 @@ async fn pause_turn_continuations_carry_the_turns_container() {
         ]),
         seen_containers: seen_containers.clone(),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -4100,7 +4104,6 @@ async fn pause_turn_continuations_carry_the_turns_container() {
     for _ in 0..3 {
         ui_tx
             .send((None, UiEvent::UserMessage { text: "go".into() }))
-            .await
             .unwrap();
         while let Some(ev) = agent_rx.recv().await {
             if matches!(ev, AgentEvent::TurnComplete) {
@@ -4115,7 +4118,7 @@ async fn pause_turn_continuations_carry_the_turns_container() {
         [None, container_1.clone(), container_1, None, None, None]
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -4138,7 +4141,7 @@ async fn code_execution_blocks_render_as_one_notice_without_cards() {
         }]),
         seen_containers: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -4150,7 +4153,6 @@ async fn code_execution_blocks_render_as_one_notice_without_cards() {
     ));
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     let mut events = Vec::new();
     while let Some(ev) = agent_rx.recv().await {
@@ -4172,7 +4174,7 @@ async fn code_execution_blocks_render_as_one_notice_without_cards() {
         ]
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -4196,7 +4198,7 @@ async fn consecutive_text_blocks_emit_one_assistant_text_per_run() {
         }]),
         seen_containers: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -4208,7 +4210,6 @@ async fn consecutive_text_blocks_emit_one_assistant_text_per_run() {
     ));
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     let mut events = Vec::new();
     while let Some(ev) = agent_rx.recv().await {
@@ -4230,7 +4231,7 @@ async fn consecutive_text_blocks_emit_one_assistant_text_per_run() {
         ]
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -4245,7 +4246,7 @@ fn session_who(session_id: &str) -> ClientIdentity {
 #[tokio::test]
 async fn duplicate_edges_to_one_session_report_replace_and_reject() {
     let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let (reg_tx, reg_rx) = mpsc::unbounded_channel();
     let task = tokio::spawn(run_agent(
@@ -4287,7 +4288,7 @@ async fn duplicate_edges_to_one_session_report_replace_and_reject() {
         }
     }
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -4309,45 +4310,57 @@ fn stub_lister(ids: Vec<String>) -> crate::core::peer::SessionLister {
     })
 }
 
-// Runs one bare /connect-peer through the loop; returns the Notices and the picker it sent.
+// A whole session holding `peers`, whose bare `/connect-peer` lists via `lister`.
+async fn live_peers<P: Provider + Send + Sync + 'static>(
+    provider: P,
+    peers: PeerSet,
+    lister: impl FnOnce(&str) -> Option<crate::core::peer::SessionLister>,
+) -> (SessionHost, Controller, PathBuf) {
+    let (session, dir) = mk_session();
+    let lister = lister(&session.id);
+    let host = SessionHost::spawn(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
+        crate::core::PeerWiring {
+            initial_peers: peers,
+            lister,
+            ..Default::default()
+        },
+    );
+    let ctrl = host.attach(ClientIdentity::human("h")).await.unwrap();
+    (host, ctrl, dir)
+}
+
+// Runs one bare /connect-peer; returns its Notice or the picker it sent.
 async fn bare_connect_peer(
     peers: PeerSet,
     lister: impl FnOnce(&str) -> Option<crate::core::peer::SessionLister>,
 ) -> (Vec<String>, Vec<crate::core::SessionChoice>) {
-    let (session, dir) = mk_session();
-    let session_lister = lister(&session.id);
-    let (ui_tx, ui_rx) = mpsc::channel(16);
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
-    let task = tokio::spawn(run_agent(
-        mk_cfg(),
-        FakeProvider,
-        FakeBackend,
-        session,
-        Vec::new(),
-        AgentIo {
-            session_lister,
-            ..mk_io(ui_rx, agent_tx, peers, None)
-        },
-    ));
-    send_command(&ui_tx, "/connect-peer").await;
-    let mut notices = Vec::new();
-    let sessions = loop {
-        match agent_rx.recv().await {
-            Some(AgentEvent::Notice { text, .. }) => notices.push(text),
-            Some(AgentEvent::SessionPicker { sessions }) => break sessions,
-            Some(_) => {}
-            None => panic!("loop ended without a picker reply"),
-        }
-    };
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
-    task.await.unwrap().unwrap();
+    let (host, mut ctrl, dir) = live_peers(FakeProvider, peers, lister).await;
+    command(&ctrl, "/connect-peer").await;
+    let reply = next_event(&mut ctrl, |ev| {
+        matches!(
+            ev,
+            ControllerEvent::Notice { .. } | ControllerEvent::SessionPicker { .. }
+        )
+    })
+    .await;
+    host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
-    (notices, sessions)
+    match reply {
+        ControllerEvent::Notice { text } => (vec![text], Vec::new()),
+        ControllerEvent::SessionPicker { sessions } => (Vec::new(), sessions),
+        _ => unreachable!(),
+    }
 }
 
 #[tokio::test]
 async fn bare_connect_peer_lists_other_sessions_and_marks_connected_ones() {
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (ctrl, _ev, _ui) = fake_peer();
     peers.register(PeerRegistration::new(
         ctrl,
@@ -4374,9 +4387,9 @@ async fn bare_connect_peer_lists_other_sessions_and_marks_connected_ones() {
     assert_eq!(rows, [("held", true), ("free", false)]);
 }
 
-// The broker pairs replies with requesters in order, so even these paths send one picker.
+// An empty list is reported by a Notice instead of a picker.
 #[tokio::test]
-async fn bare_connect_peer_with_nothing_to_list_sends_a_notice_and_an_empty_picker() {
+async fn bare_connect_peer_with_nothing_to_list_sends_a_notice() {
     let (notices, sessions) = bare_connect_peer(PeerSet::default(), |self_id| {
         Some(stub_lister(vec![self_id.into()]))
     })
@@ -4392,48 +4405,67 @@ async fn bare_connect_peer_with_nothing_to_list_sends_a_notice_and_an_empty_pick
     assert!(sessions.is_empty());
 }
 
-// A bare /connect-peer queued behind a message is stashed by the coalescer and answered
-// once the turn ends.
+// /peers, a bare /connect-peer and an unknown command all answer while the turn runs.
+// The picker goes only to the controller that asked, and is never replayed.
 #[tokio::test]
-async fn a_picker_request_queued_mid_turn_is_answered_after_the_turn() {
-    let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::channel(16);
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
-    ui_tx
-        .send((None, UiEvent::UserMessage { text: "go".into() }))
+async fn peer_commands_answer_while_a_turn_runs() {
+    let (provider, mut gate) = parked(FakeProvider);
+    let (host, mut ctrl, dir) = live_peers(provider, PeerSet::default(), |_| {
+        Some(stub_lister(vec!["other".into()]))
+    })
+    .await;
+    let mut bystander = host.attach(ClientIdentity::human("b")).await.unwrap();
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
         .await
         .unwrap();
-    send_command(&ui_tx, "/connect-peer").await;
-    let task = tokio::spawn(run_agent(
-        mk_cfg(),
-        FakeProvider,
-        FakeBackend,
-        session,
-        Vec::new(),
-        AgentIo {
-            session_lister: Some(stub_lister(vec!["other".into()])),
-            ..mk_io(ui_rx, agent_tx, PeerSet::default(), None)
-        },
-    ));
+    gate.parked().await;
 
-    let mut turn_done = false;
-    let mut pickers = 0;
-    while let Some(ev) = agent_rx.recv().await {
-        match ev {
-            AgentEvent::TurnComplete => turn_done = true,
-            AgentEvent::SessionPicker { sessions } => {
-                assert!(turn_done, "the picker arrived mid-turn");
-                assert_eq!(sessions.len(), 1);
-                pickers += 1;
-                break;
-            }
-            _ => {}
+    command(&ctrl, "/peers").await;
+    next_event(&mut ctrl, notice_with("no peers held")).await;
+    command(&ctrl, "/connect-peer").await;
+    match next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::SessionPicker { .. })
+    })
+    .await
+    {
+        ControllerEvent::SessionPicker { sessions } => assert_eq!(sessions[0].id, "other"),
+        _ => unreachable!(),
+    }
+    command(&ctrl, "/frobnicate").await;
+    next_event(&mut ctrl, notice_with("unknown command: /frobnicate")).await;
+
+    // The bystander saw the same broadcast notices but not the picker.
+    let mut seen = Vec::new();
+    loop {
+        let ev = next_event(&mut bystander, |_| true).await;
+        let done =
+            matches!(&ev, ControllerEvent::Notice { text } if text.contains("unknown command"));
+        seen.push(ev);
+        if done {
+            break;
         }
     }
-    assert_eq!(pickers, 1);
+    assert!(
+        !seen
+            .iter()
+            .any(|ev| matches!(ev, ControllerEvent::SessionPicker { .. })),
+        "{seen:?}"
+    );
+    let mut later = host.attach(ClientIdentity::human("l")).await.unwrap();
+    let mut replayed = Vec::new();
+    while let Ok(ev) = later.events.try_recv() {
+        replayed.push(ev);
+    }
+    assert!(
+        !replayed
+            .iter()
+            .any(|ev| matches!(ev, ControllerEvent::SessionPicker { .. })),
+        "{replayed:?}"
+    );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
-    task.await.unwrap().unwrap();
+    gate.release(1);
+    host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -4462,14 +4494,12 @@ impl Provider for FirstRequestProvider {
     }
 }
 
-// A child's return edge and its task are both queued when its loop starts and select!
-// takes either first, so the race is repeated until both orders have surely occurred.
+// A child's return edge and its task are both queued when its session starts, and the
+// broker's select! may take either first; it registers queued edges before forwarding a
+// message. Repeated until both orders have surely occurred.
 #[tokio::test]
 async fn an_edge_queued_with_the_task_is_usable_from_the_first_request() {
     for _ in 0..16 {
-        let (session, dir) = mk_session();
-        let (ui_tx, ui_rx) = mpsc::channel(16);
-        let (agent_tx, mut agent_rx) = mpsc::channel(64);
         let (reg_tx, reg_rx) = mpsc::unbounded_channel();
         let (parent_ctrl, _ev_tx, _ui_rx) = fake_peer();
         reg_tx
@@ -4479,32 +4509,23 @@ async fn an_edge_queued_with_the_task_is_usable_from_the_first_request() {
                 true,
             ))
             .unwrap();
-        ui_tx
-            .send((
-                Some(author(agent_who("parent"))),
-                UiEvent::UserMessage {
-                    text: "task".into(),
-                },
-            ))
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let provider = FirstRequestProvider { seen: seen.clone() };
+        let (host, mut ctrl, dir) =
+            live_mcp(provider, FakeMcp::with_permits(0), Some(reg_rx)).await;
+        ctrl.ui_tx
+            .send(UiEvent::UserMessage {
+                text: "task".into(),
+            })
             .await
             .unwrap();
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let task = tokio::spawn(run_agent(
-            mk_cfg(),
-            FirstRequestProvider { seen: seen.clone() },
-            FakeBackend,
-            session,
-            Vec::new(),
-            mk_io(ui_rx, agent_tx, PeerSet::default(), Some(reg_rx)),
-        ));
-        drain_until(&mut agent_rx, |ev| matches!(ev, AgentEvent::TurnComplete)).await;
+        next_event(&mut ctrl, |ev| matches!(ev, ControllerEvent::TurnComplete)).await;
 
         let (tools, system) = seen.lock().unwrap().take().unwrap();
         assert!(tools.iter().any(|t| t == "MessagePeer"), "tools: {tools:?}");
         assert!(system.contains("parent (your parent)"), "system: {system}");
 
-        ui_tx.send((None, UiEvent::Quit)).await.unwrap();
-        task.await.unwrap().unwrap();
+        host.shutdown().await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 }
@@ -4536,7 +4557,7 @@ impl Provider for DisconnectingProvider {
 #[tokio::test]
 async fn message_to_a_peer_gone_mid_turn_fails_and_the_peer_is_reaped() {
     let (session, dir) = mk_session();
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     let (peer_ctrl, _peer_ev, peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -4551,7 +4572,7 @@ async fn message_to_a_peer_gone_mid_turn_fails_and_the_peer_is_reaped() {
         ]),
         seen: seen.clone(),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -4563,7 +4584,6 @@ async fn message_to_a_peer_gone_mid_turn_fails_and_the_peer_is_reaped() {
     ));
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     let mut reaped = false;
     loop {
@@ -4604,7 +4624,7 @@ async fn message_to_a_peer_gone_mid_turn_fails_and_the_peer_is_reaped() {
         requests[1].0
     );
 
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -4612,7 +4632,7 @@ async fn message_to_a_peer_gone_mid_turn_fails_and_the_peer_is_reaped() {
 #[tokio::test]
 async fn a_reference_to_a_dropped_peer_says_it_disconnected() {
     let self_handle = crate::core::host::spawn_bare_broker(Vec::new()).handle;
-    let mut peers = PeerSet::default();
+    let peers = PeerSet::default();
     for name in ["gone", "dismissed"] {
         let (ctrl, _ev, _ui) = fake_peer();
         peers.register(supervised_reg(ctrl, agent_who(name)));
@@ -4620,14 +4640,14 @@ async fn a_reference_to_a_dropped_peer_says_it_disconnected() {
     let gone = peers.find("gone").unwrap().unwrap();
     peers.disconnect(gone);
     let dismissed = serde_json::json!({"peer": "dismissed"});
-    super::peer_tools::execute("DismissPeer", &dismissed, &mut peers, &None, &self_handle)
+    super::peer_tools::execute("DismissPeer", &dismissed, &peers, &None, &self_handle)
         .await
         .unwrap();
 
     for tool in ["MessagePeer", "DismissPeer"] {
-        let mut error = async |peer: &str| {
+        let error = async |peer: &str| {
             let input = serde_json::json!({"peer": peer, "message": "hi"});
-            super::peer_tools::execute(tool, &input, &mut peers, &None, &self_handle)
+            super::peer_tools::execute(tool, &input, &peers, &None, &self_handle)
                 .await
                 .unwrap_err()
                 .to_string()
@@ -4685,7 +4705,7 @@ async fn run_counted_turn(
         count,
         counted: counted.clone(),
     };
-    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
@@ -4697,7 +4717,6 @@ async fn run_counted_turn(
     ));
     ui_tx
         .send((None, UiEvent::UserMessage { text: "go".into() }))
-        .await
         .unwrap();
     let mut events = Vec::new();
     loop {
@@ -4707,7 +4726,7 @@ async fn run_counted_turn(
             None => panic!("loop ended early"),
         }
     }
-    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
     let counted = counted.lock().unwrap().clone();
@@ -4759,4 +4778,823 @@ async fn a_failed_resume_count_is_skipped_and_the_turn_still_runs() {
             .iter()
             .any(|e| matches!(e, AgentEvent::AssistantText { text } if text == "ok"))
     );
+}
+
+// The loop reads its queue only between turns, so however much input queues behind a
+// running turn, the broker must still answer an attach.
+#[tokio::test]
+async fn a_backlog_behind_a_running_turn_never_stalls_the_broker() {
+    let (session, dir) = mk_session();
+    let (provider, mut gate) = parked(FakeProvider);
+    let host = SessionHost::spawn(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
+        crate::core::PeerWiring::default(),
+    );
+    let ctrl = host.attach(ClientIdentity::human("h")).await.unwrap();
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    gate.parked().await;
+
+    let late = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for i in 0..200 {
+            ctrl.ui_tx
+                .send(UiEvent::UserMessage {
+                    text: i.to_string(),
+                })
+                .await
+                .unwrap();
+        }
+        host.attach(ClientIdentity::human("late")).await
+    })
+    .await
+    .expect("the broker stalled behind the running turn");
+    assert!(late.is_some());
+
+    // The first turn, then one turn for the coalesced backlog.
+    gate.release(2);
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// The commands the control plane answers never wait for the running turn.
+#[tokio::test]
+async fn control_plane_commands_answer_while_a_turn_runs() {
+    let (provider, mut gate) = parked(FakeProvider);
+    let (host, mut ctrl, id, dir) = live(provider, true, Vec::new()).await;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    gate.parked().await;
+
+    command(&ctrl, "/model next-model").await;
+    next_event(
+        &mut ctrl,
+        |ev| matches!(ev, ControllerEvent::SessionInfo { model, .. } if model == "next-model"),
+    )
+    .await;
+    command(&ctrl, "/model").await;
+    next_event(&mut ctrl, notice_with("usage: /model <id>")).await;
+    command(&ctrl, "/yolo").await;
+    next_event(&mut ctrl, notice_with("yolo mode on")).await;
+    command(&ctrl, "/session-rename auth-fix").await;
+    next_event(&mut ctrl, notice_with("session renamed to 'auth-fix'")).await;
+    next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::SessionInfo { session_name: Some(n), .. } if n == "auth-fix")
+    })
+    .await;
+    let row = SessionStore::open(&dir.join("nudge.db"))
+        .unwrap()
+        .session(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.name.as_deref(), Some("auth-fix"));
+
+    gate.release(1);
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn two_gated_calls() -> Response {
+    let call = |id: &str| ContentBlock::ToolUse {
+        id: id.into(),
+        name: "GatedTool".into(),
+        input: serde_json::json!({}),
+    };
+    Response {
+        content: vec![call("first"), call("second")],
+        stop_reason: "tool_use".into(),
+        usage: Usage::default(),
+        container_id: None,
+        warning: None,
+        context_cleared: None,
+    }
+}
+
+// The mode is read per tool call, so /yolo sent while one call's prompt is open ungates
+// the next call in the same response.
+#[tokio::test]
+async fn yolo_mid_turn_skips_the_next_prompt_in_the_same_turn() {
+    let provider = ScriptedProvider {
+        responses: std::sync::Mutex::new(vec![two_gated_calls(), end_turn_response("done")]),
+        seen_messages: Default::default(),
+        seen_tools: Default::default(),
+    };
+    let (host, mut ctrl, _, dir) = live(provider, true, Vec::new()).await;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    match next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::PermissionRequest { .. })
+    })
+    .await
+    {
+        ControllerEvent::PermissionRequest { tool_use_id, .. } => assert_eq!(tool_use_id, "first"),
+        _ => unreachable!(),
+    }
+
+    command(&ctrl, "/yolo").await;
+    next_event(&mut ctrl, notice_with("yolo mode on")).await;
+    ctrl.ui_tx
+        .send(UiEvent::PermissionResponse {
+            tool_use_id: "first".into(),
+            allow: true,
+        })
+        .await
+        .unwrap();
+    match next_event(&mut ctrl, |ev| {
+        matches!(
+            ev,
+            ControllerEvent::PermissionRequest { .. } | ControllerEvent::TurnComplete
+        )
+    })
+    .await
+    {
+        ControllerEvent::TurnComplete => {}
+        other => panic!("the second call must run without a prompt, got {other:?}"),
+    }
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+struct ModelLogProvider {
+    responses: std::sync::Mutex<Vec<Response>>,
+    models: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+impl Provider for ModelLogProvider {
+    async fn complete(&self, req: &Request<'_>) -> Result<Response> {
+        self.models.lock().unwrap().push(req.model.to_string());
+        Ok(self.responses.lock().unwrap().remove(0))
+    }
+    async fn count_tokens(&self, _req: &Request<'_>) -> Result<u64> {
+        Ok(0)
+    }
+}
+
+// Thinking blocks are signed per model, so a switch mid-turn waits for the next turn.
+#[tokio::test]
+async fn model_switched_mid_turn_applies_from_the_next_turn() {
+    let models = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (provider, mut gate) = parked(ModelLogProvider {
+        responses: std::sync::Mutex::new(vec![
+            tool_use_response("FreeTool", serde_json::json!({})),
+            end_turn_response("one"),
+            end_turn_response("two"),
+        ]),
+        models: models.clone(),
+    });
+    let (host, mut ctrl, _, dir) = live(provider, true, Vec::new()).await;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    gate.parked().await;
+    command(&ctrl, "/model next-model").await;
+    next_event(
+        &mut ctrl,
+        |ev| matches!(ev, ControllerEvent::SessionInfo { model, .. } if model == "next-model"),
+    )
+    .await;
+
+    gate.release(3);
+    next_event(&mut ctrl, |ev| matches!(ev, ControllerEvent::TurnComplete)).await;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage {
+            text: "again".into(),
+        })
+        .await
+        .unwrap();
+    next_event(&mut ctrl, |ev| matches!(ev, ControllerEvent::TurnComplete)).await;
+    assert_eq!(
+        *models.lock().unwrap(),
+        ["fake-model", "fake-model", "next-model"]
+    );
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// The title request runs in a spawned task; the broker keeps answering while it's out.
+#[tokio::test]
+async fn a_derived_rename_never_blocks_the_broker() {
+    let (provider, mut gate) = parked(ScriptedProvider {
+        responses: std::sync::Mutex::new(vec![end_turn_response("Fix the Login Bug")]),
+        seen_messages: Default::default(),
+        seen_tools: Default::default(),
+    });
+    let seed = vec![ControllerEvent::UserMessage {
+        text: "please fix the login bug".into(),
+        sender: "h".into(),
+        role: SenderRole::Supervisor,
+    }];
+    let (host, mut ctrl, id, dir) = live(provider, false, seed).await;
+
+    command(&ctrl, "/session-rename").await;
+    gate.parked().await;
+    command(&ctrl, "/model").await;
+    next_event(&mut ctrl, notice_with("usage: /model <id>")).await;
+
+    gate.release(1);
+    next_event(
+        &mut ctrl,
+        notice_with("session renamed to 'fix-the-login-bug'"),
+    )
+    .await;
+    let row = SessionStore::open(&dir.join("nudge.db"))
+        .unwrap()
+        .session(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.name.as_deref(), Some("fix-the-login-bug"));
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// A whole session whose MCP control and runtime peer registrations the test supplies.
+async fn live_mcp<P: Provider + Send + Sync + 'static>(
+    provider: P,
+    mcp: FakeMcp,
+    register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
+) -> (SessionHost, Controller, PathBuf) {
+    let (session, dir) = mk_session();
+    let host = SessionHost::spawn(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        ControlInit {
+            mcp: std::sync::Arc::new(mcp),
+            ..mk_control(&dir, SessionMode::Normal)
+        },
+        crate::core::PeerWiring {
+            register_rx,
+            ..Default::default()
+        },
+    );
+    let ctrl = host.attach(ClientIdentity::human("h")).await.unwrap();
+    (host, ctrl, dir)
+}
+
+fn mcp_capabilities(loaded: bool) -> impl Fn(&ControllerEvent) -> bool {
+    move |ev| {
+        matches!(ev, ControllerEvent::Capabilities { mcp, .. }
+            if mcp.len() == 1 && mcp[0].name == "srv" && mcp[0].loaded == loaded)
+    }
+}
+
+// Load and unload each re-emit Capabilities.
+#[tokio::test]
+async fn mcp_commands_answer_while_a_turn_runs() {
+    let (provider, mut gate) = parked(FakeProvider);
+    let mcp = FakeMcp::with_permits(tokio::sync::Semaphore::MAX_PERMITS);
+    let (host, mut ctrl, dir) = live_mcp(provider, mcp, None).await;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    gate.parked().await;
+
+    command(&ctrl, "/mcp").await;
+    next_event(&mut ctrl, notice_with("srv — available")).await;
+    command(&ctrl, "/mcp load srv").await;
+    next_event(&mut ctrl, notice_with("[mcp] loaded 'srv'")).await;
+    next_event(&mut ctrl, mcp_capabilities(true)).await;
+    command(&ctrl, "/mcp unload srv").await;
+    next_event(&mut ctrl, notice_with("[mcp] unloaded 'srv'")).await;
+    next_event(&mut ctrl, mcp_capabilities(false)).await;
+    command(&ctrl, "/mcp reload").await;
+    next_event(&mut ctrl, notice_with("usage: /mcp")).await;
+
+    gate.release(1);
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// A load can wait minutes on OAuth; it runs off the broker, which keeps answering.
+#[tokio::test]
+async fn an_mcp_load_never_blocks_the_broker() {
+    let mcp = FakeMcp::with_permits(0);
+    let permits = mcp.permits.clone();
+    let (host, mut ctrl, dir) = live_mcp(FakeProvider, mcp, None).await;
+
+    command(&ctrl, "/mcp load srv").await;
+    command(&ctrl, "/mcp").await;
+    next_event(&mut ctrl, notice_with("srv — available")).await;
+
+    permits.add_permits(1);
+    next_event(&mut ctrl, notice_with("[mcp] loaded 'srv'")).await;
+    next_event(&mut ctrl, mcp_capabilities(true)).await;
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// The broker joins the loop's roster with the catalog it controls, so neither half
+// goes stale when the other changes.
+#[tokio::test]
+async fn capabilities_join_the_loops_roster_and_the_mcp_catalog() {
+    let (reg_tx, reg_rx) = mpsc::unbounded_channel();
+    let mcp = FakeMcp::with_permits(tokio::sync::Semaphore::MAX_PERMITS);
+    let (host, mut ctrl, dir) = live_mcp(FakeProvider, mcp, Some(reg_rx)).await;
+
+    command(&ctrl, "/mcp load srv").await;
+    next_event(&mut ctrl, mcp_capabilities(true)).await;
+
+    let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
+    reg_tx
+        .send(PeerRegistration::new(peer_ctrl, agent_who("child-1")))
+        .unwrap();
+    match next_event(
+        &mut ctrl,
+        |ev| matches!(ev, ControllerEvent::Capabilities { peers, .. } if !peers.is_empty()),
+    )
+    .await
+    {
+        ControllerEvent::Capabilities { peers, mcp, .. } => {
+            assert_eq!(peers[0].name, "child-1");
+            assert!(mcp[0].loaded, "the roster update keeps the loaded server");
+        }
+        _ => unreachable!(),
+    }
+
+    command(&ctrl, "/mcp unload srv").await;
+    match next_event(&mut ctrl, mcp_capabilities(false)).await {
+        ControllerEvent::Capabilities { peers, .. } => {
+            assert_eq!(peers.len(), 1, "the MCP update keeps the roster")
+        }
+        _ => unreachable!(),
+    }
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// A whole session that already supervises `child-1`, with the child's far ends.
+async fn live_with_child<P: Provider + Send + Sync + 'static>(
+    provider: P,
+) -> (
+    SessionHost,
+    Controller,
+    PathBuf,
+    mpsc::UnboundedSender<ControllerEvent>,
+    mpsc::Receiver<UiEvent>,
+) {
+    let (session, dir) = mk_session();
+    let peers = PeerSet::default();
+    let (child_ctrl, child_ev, child_ui) = fake_peer();
+    peers.register(supervised_reg(child_ctrl, agent_who("child-1")));
+    let host = SessionHost::spawn(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
+        crate::core::PeerWiring {
+            initial_peers: peers,
+            ..Default::default()
+        },
+    );
+    let ctrl = host.attach(ClientIdentity::human("h")).await.unwrap();
+    (host, ctrl, dir, child_ev, child_ui)
+}
+
+// Narration and a disconnect reach clients while the turn is still running.
+#[tokio::test]
+async fn peer_narration_and_disconnects_arrive_while_a_turn_runs() {
+    let (provider, mut gate) = parked(FakeProvider);
+    let (host, mut ctrl, dir, child_ev, _child_ui) = live_with_child(provider).await;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    gate.parked().await;
+
+    child_ev
+        .send(ControllerEvent::AssistantText {
+            text: "halfway there".into(),
+        })
+        .unwrap();
+    next_event(&mut ctrl, notice_with("[peer child-1] halfway there")).await;
+    drop(child_ev);
+    next_event(&mut ctrl, notice_with("[peer child-1] disconnected")).await;
+
+    gate.release(1);
+    next_event(&mut ctrl, |ev| matches!(ev, ControllerEvent::TurnComplete)).await;
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// A check-in raised mid-turn is announced at once but decided after the turn: steering
+// adds to the conversation, which mid-turn would split a tool_use from its tool_result.
+#[tokio::test]
+async fn a_check_in_raised_mid_turn_is_decided_after_the_turn() {
+    let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (provider, mut gate) = parked(ScriptedProvider {
+        responses: std::sync::Mutex::new(vec![
+            tool_use_response("FreeTool", serde_json::json!({})),
+            end_turn_response("turn done"),
+            tool_use_response("RespondToPeer", serde_json::json!({"verdict": "approve"})),
+        ]),
+        seen_messages: seen_messages.clone(),
+        seen_tools: Default::default(),
+    });
+    let (host, mut ctrl, dir, child_ev, mut child_ui) = live_with_child(provider).await;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    gate.parked().await;
+
+    child_ev
+        .send(ControllerEvent::PermissionRequest {
+            tool_use_id: "t1".into(),
+            tool_name: "Bash".into(),
+            summary: "run ls".into(),
+        })
+        .unwrap();
+    next_event(&mut ctrl, notice_with("[peer child-1] checks in")).await;
+
+    gate.release(3);
+    match child_ui.recv().await {
+        Some(UiEvent::PermissionResponse { tool_use_id, allow }) => {
+            assert_eq!(tool_use_id, "t1");
+            assert!(allow);
+        }
+        other => panic!("expected the verdict routed to the child, got {other:?}"),
+    }
+    // The steering request's transcript: the whole turn, then the check-in.
+    let transcript = seen_messages.lock().unwrap().clone();
+    let roles: Vec<&str> = transcript.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(roles, ["user", "assistant", "user", "assistant", "user"]);
+    assert!(matches!(
+        &transcript[3].content[..],
+        [ContentBlock::Text { text }] if text == "turn done"
+    ));
+    assert!(matches!(
+        &transcript[4].content[..],
+        [ContentBlock::Text { text }] if text.contains("[check-in from peer child-1]")
+    ));
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// Builds its system prompt slowly, as the real backend's synchronous git calls can.
+struct SlowPromptBackend {
+    building: mpsc::UnboundedSender<()>,
+}
+impl Backend for SlowPromptBackend {
+    fn system_blocks(&self) -> Vec<SystemBlock> {
+        let _ = self.building.send(());
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        Vec::new()
+    }
+    fn tool_schemas(&self) -> (Vec<Value>, Option<usize>) {
+        (Vec::new(), None)
+    }
+    fn tool_summary(&self, _name: &str, _input: &Value) -> String {
+        String::new()
+    }
+    fn requires_permission(&self, _name: &str) -> bool {
+        false
+    }
+    fn permission_summary(&self, _name: &str, _input: &Value) -> String {
+        String::new()
+    }
+    async fn execute(
+        &mut self,
+        _name: &str,
+        _input: &Value,
+        _notify: &mpsc::Sender<AgentEvent>,
+    ) -> Result<String> {
+        Ok(String::new())
+    }
+}
+
+// The loop must not hold its read of session state while it builds a request, or the
+// broker's write for `/model` waits behind the whole build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn building_a_request_never_blocks_a_state_change() {
+    let (session, dir) = mk_session();
+    let (building_tx, mut building) = mpsc::unbounded_channel();
+    let host = SessionHost::spawn(
+        mk_cfg(),
+        FakeProvider,
+        SlowPromptBackend {
+            building: building_tx,
+        },
+        session,
+        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
+        crate::core::PeerWiring::default(),
+    );
+    let mut ctrl = host.attach(ClientIdentity::human("h")).await.unwrap();
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    building.recv().await.unwrap();
+
+    // Wall-clock time: a blocked broker can also hold up the runtime's timers.
+    let sent = std::time::Instant::now();
+    command(&ctrl, "/model next-model").await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match ctrl.events.recv().await {
+                Some(ControllerEvent::SessionInfo { model, .. }) if model == "next-model" => break,
+                Some(_) => {}
+                None => panic!("the session ended"),
+            }
+        }
+    })
+    .await
+    .expect("/model was never answered");
+    assert!(
+        sent.elapsed() < std::time::Duration::from_millis(500),
+        "/model waited {:?} for the request build",
+        sent.elapsed()
+    );
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// A check-in waits out the turn; if the parent dismissed that child meanwhile, nobody is
+// left to answer, so it must not be steered or escalated.
+#[tokio::test]
+async fn a_check_in_from_a_child_dismissed_mid_turn_is_dropped() {
+    let models = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (provider, mut gate) = parked(ModelLogProvider {
+        responses: std::sync::Mutex::new(vec![
+            tool_use_response("DismissPeer", serde_json::json!({"peer": "child-1"})),
+            end_turn_response("done"),
+            tool_use_response("RespondToPeer", serde_json::json!({"verdict": "escalate"})),
+        ]),
+        models: models.clone(),
+    });
+    let (host, mut ctrl, dir, child_ev, _child_ui) = live_with_child(provider).await;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    gate.parked().await;
+    child_ev
+        .send(ControllerEvent::PermissionRequest {
+            tool_use_id: "t1".into(),
+            tool_name: "Bash".into(),
+            summary: "run ls".into(),
+        })
+        .unwrap();
+    next_event(&mut ctrl, notice_with("[peer child-1] checks in")).await;
+
+    gate.release(3);
+    match next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::PermissionRequest { .. })
+    })
+    .await
+    {
+        ControllerEvent::PermissionRequest {
+            tool_use_id,
+            tool_name,
+            ..
+        } => {
+            assert_eq!(tool_name, "DismissPeer");
+            ctrl.ui_tx
+                .send(UiEvent::PermissionResponse {
+                    tool_use_id,
+                    allow: true,
+                })
+                .await
+                .unwrap();
+        }
+        _ => unreachable!(),
+    }
+    next_event(&mut ctrl, |ev| matches!(ev, ControllerEvent::TurnComplete)).await;
+
+    // Give a wrongly kept check-in time to reach the model or the human.
+    let extra =
+        tokio::time::timeout(std::time::Duration::from_millis(300), ctrl.events.recv()).await;
+    assert!(
+        !matches!(extra, Ok(Some(ControllerEvent::PermissionRequest { .. }))),
+        "the dropped check-in was escalated: {extra:?}"
+    );
+    assert_eq!(models.lock().unwrap().len(), 2, "no steering request");
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// A derived name that arrives after an explicit rename must not replace it.
+#[tokio::test]
+async fn a_late_derived_name_never_overwrites_a_later_rename() {
+    let (provider, mut gate) = parked(ScriptedProvider {
+        responses: std::sync::Mutex::new(vec![end_turn_response("Fix the Login Bug")]),
+        seen_messages: Default::default(),
+        seen_tools: Default::default(),
+    });
+    let seed = vec![ControllerEvent::UserMessage {
+        text: "please fix the login bug".into(),
+        sender: "h".into(),
+        role: SenderRole::Supervisor,
+    }];
+    let (host, mut ctrl, id, dir) = live(provider, false, seed).await;
+
+    command(&ctrl, "/session-rename").await;
+    gate.parked().await;
+    command(&ctrl, "/session-rename foo").await;
+    next_event(&mut ctrl, notice_with("session renamed to 'foo'")).await;
+
+    gate.release(1);
+    // Give the late title time to come back through the broker.
+    let mut late = Vec::new();
+    while let Ok(Some(ev)) =
+        tokio::time::timeout(std::time::Duration::from_millis(300), ctrl.events.recv()).await
+    {
+        late.push(ev);
+    }
+    assert!(
+        !late
+            .iter()
+            .any(|ev| matches!(ev, ControllerEvent::Notice { text } if text.contains("renamed"))),
+        "{late:?}"
+    );
+    let row = SessionStore::open(&dir.join("nudge.db"))
+        .unwrap()
+        .session(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.name.as_deref(), Some("foo"));
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// A flood queued behind a long turn is split across turns at the coalescing cap, with
+// nothing lost or reordered.
+#[tokio::test]
+async fn a_backlog_is_coalesced_in_capped_batches() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (provider, mut gate) = parked(RecordingProvider { seen: seen.clone() });
+    let (host, mut ctrl, _, dir) = live(provider, false, Vec::new()).await;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    gate.parked().await;
+
+    let sent: Vec<String> = (0..100)
+        .map(|i| format!("m{i:03} {}", "x".repeat(1000)))
+        .collect();
+    for text in &sent {
+        ctrl.ui_tx
+            .send(UiEvent::UserMessage { text: text.clone() })
+            .await
+            .unwrap();
+    }
+    gate.release(100);
+
+    let last = sent.last().unwrap().clone();
+    let transcript = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(ControllerEvent::TurnComplete) = ctrl.events.recv().await {
+                let transcript = seen.lock().unwrap().clone();
+                let has_last = transcript.iter().any(|m| {
+                    matches!(&m.content[..], [ContentBlock::Text { text }] if text.ends_with(&last))
+                });
+                if has_last {
+                    return transcript;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the backlog was never fully taken");
+
+    let prompts: Vec<&str> = transcript
+        .iter()
+        .filter(|m| m.role == "user")
+        .skip(1)
+        .map(|m| match &m.content[..] {
+            [ContentBlock::Text { text }] => text.as_str(),
+            other => panic!("expected a text prompt, got {other:?}"),
+        })
+        .collect();
+    assert!(prompts.len() >= 3, "{} batches", prompts.len());
+    for prompt in &prompts {
+        assert!(prompt.len() <= 32 * 1024, "a {}-byte prompt", prompt.len());
+    }
+    let received: Vec<&str> = prompts.iter().flat_map(|p| p.split("\n\n")).collect();
+    assert_eq!(received, sent);
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+type ListReply = tokio::sync::oneshot::Sender<Vec<crate::core::SessionChoice>>;
+
+// A lister whose calls each report in on `called` and wait for the reply the test sends,
+// so a test controls when, and in which order, listings finish.
+fn held_lister() -> (
+    crate::core::peer::SessionLister,
+    mpsc::UnboundedReceiver<ListReply>,
+) {
+    let (called, calls) = mpsc::unbounded_channel();
+    let lister: crate::core::peer::SessionLister = Box::new(move || {
+        let (reply, listed) = tokio::sync::oneshot::channel();
+        let _ = called.send(reply);
+        Box::pin(async move { Ok(listed.await.unwrap_or_default()) })
+    });
+    (lister, calls)
+}
+
+fn listing(id: &str) -> Vec<crate::core::SessionChoice> {
+    vec![crate::core::SessionChoice {
+        id: id.into(),
+        name: None,
+        live: true,
+        turns: 0,
+        last_activity: 0,
+        connected: false,
+    }]
+}
+
+async fn next_picker(ctrl: &mut Controller) -> Vec<String> {
+    match next_event(ctrl, |ev| {
+        matches!(ev, ControllerEvent::SessionPicker { .. })
+    })
+    .await
+    {
+        ControllerEvent::SessionPicker { sessions } => sessions.into_iter().map(|c| c.id).collect(),
+        _ => unreachable!(),
+    }
+}
+
+// Two listings finishing in the opposite order still each reach the controller that
+// asked for them.
+#[tokio::test]
+async fn pickers_finishing_out_of_order_reach_their_requesters() {
+    let (lister, mut calls) = held_lister();
+    let (host, mut a, dir) = live_peers(FakeProvider, PeerSet::default(), |_| Some(lister)).await;
+    let mut b = host.attach(ClientIdentity::human("b")).await.unwrap();
+
+    command(&a, "/connect-peer").await;
+    let for_a = calls.recv().await.unwrap();
+    command(&b, "/connect-peer").await;
+    let for_b = calls.recv().await.unwrap();
+
+    for_b.send(listing("for-b")).unwrap();
+    assert_eq!(next_picker(&mut b).await, ["for-b"]);
+    for_a.send(listing("for-a")).unwrap();
+    assert_eq!(next_picker(&mut a).await, ["for-a"]);
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// A requester that detaches before its listing finishes gets nothing, and the picker is
+// neither sent to anyone else nor left to break the broker.
+#[tokio::test]
+async fn a_picker_for_a_detached_requester_is_dropped() {
+    let (lister, mut calls) = held_lister();
+    let (host, gone, dir) = live_peers(FakeProvider, PeerSet::default(), |_| Some(lister)).await;
+    let mut stays = host.attach(ClientIdentity::human("b")).await.unwrap();
+
+    command(&gone, "/connect-peer").await;
+    let reply = calls.recv().await.unwrap();
+    drop(gone);
+    reply.send(listing("other")).unwrap();
+    // Let the listing reach the broker before checking it still answers.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    command(&stays, "/peers").await;
+    let mut seen = Vec::new();
+    loop {
+        let ev = next_event(&mut stays, |_| true).await;
+        let done = matches!(&ev, ControllerEvent::Notice { text } if text == "no peers held");
+        seen.push(ev);
+        if done {
+            break;
+        }
+    }
+    assert!(
+        !seen
+            .iter()
+            .any(|ev| matches!(ev, ControllerEvent::SessionPicker { .. })),
+        "{seen:?}"
+    );
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
 }

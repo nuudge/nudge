@@ -1,5 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use tokio::sync::{mpsc, watch};
 
 use super::events::{ControllerEvent, SenderRole, UiEvent};
 use super::host::{BrokerHandle, Controller};
@@ -54,7 +57,9 @@ pub type SessionLister = Box<
 
 struct Peer {
     who: ClientIdentity,
-    controller: Controller,
+    // The edge's sending half. Its event stream is read by the broker (`PeerStreams`);
+    // dropping this detaches from the peer.
+    ui_tx: mpsc::Sender<UiEvent>,
     // True = this agent spawned the peer. The return edge stays unsupervised so a
     // child can't answer its parent's gated calls ahead of the human.
     supervised: bool,
@@ -136,12 +141,39 @@ impl PeerRegistration {
 }
 
 #[derive(Default)]
-pub struct PeerSet {
+struct PeerTable {
     peers: HashMap<PeerId, Peer>,
     next_id: PeerId,
     // Identities of edges that dropped (not ones dismissed or replaced), so a reference
     // to a peer that went away reads as a disconnect rather than a wrong name.
     disconnected: Vec<ClientIdentity>,
+    // Event streams of new edges, until the broker's `PeerStreams` adopts them.
+    unclaimed: Vec<(PeerId, mpsc::UnboundedReceiver<ControllerEvent>)>,
+}
+
+struct Shared {
+    table: Mutex<PeerTable>,
+    // Bumped on every roster change, so the broker adopts new streams and re-emits
+    // Capabilities whichever side made the change.
+    version: watch::Sender<u64>,
+}
+
+// The peers this agent is a client of, shared by the loop (steering, peer tools) and the
+// broker (which reads every edge's events). The lock is never held across an await.
+#[derive(Clone)]
+pub struct PeerSet {
+    shared: Arc<Shared>,
+}
+
+impl Default for PeerSet {
+    fn default() -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                table: Mutex::default(),
+                version: watch::channel(0).0,
+            }),
+        }
+    }
 }
 
 // Each carries the id of the edge that survived.
@@ -153,51 +185,45 @@ pub enum Registered {
 }
 
 impl PeerSet {
-    // One edge per peer session: a supervised or spawner edge replaces a plain one, and
-    // anything else is dropped, so a reconnect never downgrades an edge.
-    pub fn register(&mut self, reg: PeerRegistration) -> Registered {
-        let existing = reg.who.session_id.as_ref().and_then(|sid| {
-            self.peers
-                .iter()
-                .find(|(_, p)| p.who.session_id.as_ref() == Some(sid))
-                .map(|(id, p)| (*id, p.supervised || p.spawner))
-        });
-        match existing {
-            None => Registered::Added(self.insert(reg)),
-            Some((old, false)) if reg.supervised || reg.spawner => {
-                self.peers.remove(&old);
-                Registered::Replaced(self.insert(reg))
-            }
-            Some((old, _)) => Registered::Rejected(old),
-        }
+    fn lock(&self) -> MutexGuard<'_, PeerTable> {
+        self.shared.table.lock().unwrap()
     }
 
-    fn insert(&mut self, reg: PeerRegistration) -> PeerId {
-        self.disconnected.retain(|gone| {
-            gone.name != reg.who.name
-                && (gone.session_id.is_none() || gone.session_id != reg.who.session_id)
-        });
-        let id = self.next_id;
-        self.next_id += 1;
-        self.peers.insert(
-            id,
-            Peer {
-                who: reg.who,
-                controller: reg.controller,
-                supervised: reg.supervised,
-                spawner: reg.spawner,
-                recent: VecDeque::new(),
-            },
-        );
-        id
+    fn roster_changed(&self) {
+        self.shared.version.send_modify(|v| *v += 1);
+    }
+
+    // One edge per peer session: a supervised or spawner edge replaces a plain one, and
+    // anything else is dropped, so a reconnect never downgrades an edge.
+    pub fn register(&self, reg: PeerRegistration) -> Registered {
+        let registered = {
+            let mut table = self.lock();
+            let existing = reg.who.session_id.as_ref().and_then(|sid| {
+                table
+                    .peers
+                    .iter()
+                    .find(|(_, p)| p.who.session_id.as_ref() == Some(sid))
+                    .map(|(id, p)| (*id, p.supervised || p.spawner))
+            });
+            match existing {
+                None => Registered::Added(table.insert(reg)),
+                Some((old, false)) if reg.supervised || reg.spawner => {
+                    table.peers.remove(&old);
+                    Registered::Replaced(table.insert(reg))
+                }
+                Some((old, _)) => return Registered::Rejected(old),
+            }
+        };
+        self.roster_changed();
+        registered
     }
 
     pub fn is_supervised(&self, id: PeerId) -> bool {
-        self.peers.get(&id).is_some_and(|p| p.supervised)
+        self.lock().peers.get(&id).is_some_and(|p| p.supervised)
     }
 
     pub fn role(&self, id: PeerId) -> &'static str {
-        match self.peers.get(&id) {
+        match self.lock().peers.get(&id) {
             Some(p) if p.supervised => "supervised",
             Some(p) if p.spawner => "supervising",
             _ => "unsupervised",
@@ -205,19 +231,21 @@ impl PeerSet {
     }
 
     pub fn spawner_id(&self) -> Option<PeerId> {
-        self.peers
+        self.lock()
+            .peers
             .iter()
             .find(|(_, p)| p.spawner)
             .map(|(id, _)| *id)
     }
 
     pub fn has_supervised(&self) -> bool {
-        self.peers.values().any(|p| p.supervised)
+        self.lock().peers.values().any(|p| p.supervised)
     }
 
     // Unsupervised peers are never steered, so their activity isn't buffered.
-    pub fn record_activity(&mut self, id: PeerId, line: &str) {
-        let Some(p) = self.peers.get_mut(&id) else {
+    pub fn record_activity(&self, id: PeerId, line: &str) {
+        let mut table = self.lock();
+        let Some(p) = table.peers.get_mut(&id) else {
             return;
         };
         if !p.supervised {
@@ -236,31 +264,18 @@ impl PeerSet {
         p.recent.push_back(clipped);
     }
 
-    pub fn drain_activity(&mut self, id: PeerId) -> Vec<String> {
-        self.peers
+    pub fn drain_activity(&self, id: PeerId) -> Vec<String> {
+        self.lock()
+            .peers
             .get_mut(&id)
             .map(|p| p.recent.drain(..).collect())
             .unwrap_or_default()
     }
 
-    // Pends forever when empty (`select_all` panics on an empty iterator). `None` means
-    // that peer's stream closed; the caller reaps it with `disconnect`.
-    pub async fn recv(&mut self) -> (PeerId, Option<ControllerEvent>) {
-        if self.peers.is_empty() {
-            std::future::pending().await
-        } else {
-            let futures = self.peers.iter_mut().map(|(id, p)| {
-                let id = *id;
-                Box::pin(async move { (id, p.controller.events.recv().await) })
-            });
-            let ((id, ev), _idx, _rest) = futures::future::select_all(futures).await;
-            (id, ev)
-        }
-    }
-
     pub async fn drive(&self, id: PeerId, ev: UiEvent) -> anyhow::Result<()> {
-        let sent = match self.peers.get(&id) {
-            Some(p) => p.controller.ui_tx.send(ev).await.is_ok(),
+        let ui_tx = self.lock().peers.get(&id).map(|p| p.ui_tx.clone());
+        let sent = match ui_tx {
+            Some(tx) => tx.send(ev).await.is_ok(),
             None => false,
         };
         if !sent {
@@ -269,13 +284,14 @@ impl PeerSet {
         Ok(())
     }
 
-    // `recv` sees an edge close only while the loop is idle, so mid-turn a gone peer would
-    // stay in the roster. Returns the reaped names.
-    pub fn reap_closed(&mut self) -> Vec<String> {
+    // A far side can drop only its ui half, which the event stream never reports.
+    // Returns the reaped names.
+    pub fn reap_closed(&self) -> Vec<String> {
         let closed: Vec<PeerId> = self
+            .lock()
             .peers
             .iter()
-            .filter(|(_, p)| p.controller.ui_tx.is_closed())
+            .filter(|(_, p)| p.ui_tx.is_closed())
             .map(|(id, _)| *id)
             .collect();
         closed
@@ -284,22 +300,30 @@ impl PeerSet {
             .collect()
     }
 
-    // For an edge whose far side went away; returns its name.
-    pub fn disconnect(&mut self, id: PeerId) -> Option<String> {
-        let who = self.peers.remove(&id)?.who;
+    // For an edge whose far side went away; returns its name, or `None` if the edge was
+    // already gone (dismissed, replaced or reaped).
+    pub fn disconnect(&self, id: PeerId) -> Option<String> {
+        let who = {
+            let mut table = self.lock();
+            let who = table.peers.remove(&id)?.who;
+            table.disconnected.push(who.clone());
+            who
+        };
         tracing::info!(peer = %who.name, session = who.session_id.as_deref().map(tracing::field::display), "peer edge closed");
-        let name = who.name.clone();
-        self.disconnected.push(who);
-        Some(name)
+        self.roster_changed();
+        Some(who.name)
     }
 
-    pub fn remove(&mut self, id: PeerId) {
-        self.peers.remove(&id);
+    pub fn remove(&self, id: PeerId) {
+        if self.lock().peers.remove(&id).is_some() {
+            self.roster_changed();
+        }
     }
 
     // The name of a dropped edge `reference` matches by the `find` rule, if any.
     pub fn find_disconnected(&self, reference: &str) -> Option<String> {
         let candidates = self
+            .lock()
             .disconnected
             .iter()
             .map(|who| Candidate {
@@ -312,28 +336,35 @@ impl PeerSet {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.peers.is_empty()
+        self.lock().peers.is_empty()
     }
 
     // The rule in `core::reference`, over each edge's session id and announced name. Of
     // several edges sharing a name, the newest wins.
     pub fn find(&self, reference: &str) -> anyhow::Result<Option<PeerId>> {
-        let mut ids: Vec<PeerId> = self.peers.keys().copied().collect();
-        ids.sort();
-        let candidates = ids
-            .into_iter()
-            .map(|id| Candidate {
-                id: self.peers[&id].who.session_id.clone(),
-                name: Some(self.peers[&id].who.name.clone()),
-                item: id,
-            })
-            .collect();
+        let candidates = {
+            let table = self.lock();
+            let mut ids: Vec<PeerId> = table.peers.keys().copied().collect();
+            ids.sort();
+            ids.into_iter()
+                .map(|id| Candidate {
+                    id: table.peers[&id].who.session_id.clone(),
+                    name: Some(table.peers[&id].who.name.clone()),
+                    item: id,
+                })
+                .collect()
+        };
         Ok(reference::resolve(reference, candidates)?.into_iter().max())
     }
 
     // Sorted so the wording is deterministic.
     pub fn roster(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.peers.values().map(|p| p.who.name.clone()).collect();
+        let mut names: Vec<String> = self
+            .lock()
+            .peers
+            .values()
+            .map(|p| p.who.name.clone())
+            .collect();
         names.sort();
         names
     }
@@ -341,6 +372,7 @@ impl PeerSet {
     // Sorted so change detection against a prior snapshot is deterministic.
     pub fn infos(&self) -> Vec<super::events::PeerInfo> {
         let mut out: Vec<super::events::PeerInfo> = self
+            .lock()
             .peers
             .values()
             .map(|p| super::events::PeerInfo {
@@ -356,14 +388,114 @@ impl PeerSet {
     }
 
     pub fn display_name(&self, id: PeerId) -> String {
-        self.peers
+        self.lock()
+            .peers
             .get(&id)
             .map(|p| p.who.name.clone())
             .unwrap_or_else(|| format!("peer {id}"))
     }
 
-    pub fn session_id(&self, id: PeerId) -> Option<&str> {
-        self.peers.get(&id)?.who.session_id.as_deref()
+    pub fn session_id(&self, id: PeerId) -> Option<String> {
+        self.lock().peers.get(&id)?.who.session_id.clone()
+    }
+}
+
+impl PeerTable {
+    fn insert(&mut self, reg: PeerRegistration) -> PeerId {
+        self.disconnected.retain(|gone| {
+            gone.name != reg.who.name
+                && (gone.session_id.is_none() || gone.session_id != reg.who.session_id)
+        });
+        let id = self.next_id;
+        self.next_id += 1;
+        self.peers.insert(
+            id,
+            Peer {
+                who: reg.who,
+                ui_tx: reg.controller.ui_tx,
+                supervised: reg.supervised,
+                spawner: reg.spawner,
+                recent: VecDeque::new(),
+            },
+        );
+        self.unclaimed.push((id, reg.controller.events));
+        id
+    }
+}
+
+pub(crate) enum PeerSignal {
+    // `None`: that edge's stream closed.
+    Event(PeerId, Option<ControllerEvent>),
+    RosterChanged,
+}
+
+// Every edge's event stream, read by the broker whatever the loop is doing.
+pub(crate) struct PeerStreams {
+    peers: PeerSet,
+    streams: HashMap<PeerId, mpsc::UnboundedReceiver<ControllerEvent>>,
+    version: watch::Receiver<u64>,
+}
+
+impl PeerStreams {
+    pub(crate) fn new(peers: PeerSet) -> Self {
+        let version = peers.shared.version.subscribe();
+        let mut streams = Self {
+            peers,
+            streams: HashMap::new(),
+            version,
+        };
+        streams.adopt();
+        streams
+    }
+
+    // Takes new edges' streams and drops those of edges no longer held.
+    fn adopt(&mut self) {
+        let mut table = self.peers.lock();
+        self.streams.extend(table.unclaimed.drain(..));
+        self.streams.retain(|id, _| table.peers.contains_key(id));
+    }
+
+    pub(crate) async fn next(&mut self) -> PeerSignal {
+        let Self {
+            streams, version, ..
+        } = self;
+        let signal = tokio::select! {
+            _ = version.changed() => PeerSignal::RosterChanged,
+            (id, ev) = recv_any(streams) => PeerSignal::Event(id, ev),
+        };
+        match &signal {
+            PeerSignal::RosterChanged => self.adopt(),
+            PeerSignal::Event(id, None) => {
+                self.streams.remove(id);
+            }
+            PeerSignal::Event(..) => {}
+        }
+        signal
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn next_event(&mut self) -> (PeerId, Option<ControllerEvent>) {
+        loop {
+            if let PeerSignal::Event(id, ev) = self.next().await {
+                return (id, ev);
+            }
+        }
+    }
+}
+
+// Pends forever when empty (`select_all` panics on an empty iterator).
+async fn recv_any(
+    streams: &mut HashMap<PeerId, mpsc::UnboundedReceiver<ControllerEvent>>,
+) -> (PeerId, Option<ControllerEvent>) {
+    if streams.is_empty() {
+        std::future::pending().await
+    } else {
+        let futures = streams.iter_mut().map(|(id, rx)| {
+            let id = *id;
+            Box::pin(async move { (id, rx.recv().await) })
+        });
+        let ((id, ev), _idx, _rest) = futures::future::select_all(futures).await;
+        (id, ev)
     }
 }
 
@@ -392,7 +524,7 @@ mod tests {
 
     #[tokio::test]
     async fn recv_merges_and_tags_by_peer() {
-        let mut peers = PeerSet::default();
+        let peers = PeerSet::default();
         let (a_ctrl, a_ev, _a_ui) = fake_peer();
         let (b_ctrl, b_ev, _b_ui) = fake_peer();
         let Registered::Added(a) = peers.register(PeerRegistration::new(
@@ -406,12 +538,13 @@ mod tests {
         else {
             unreachable!()
         };
+        let mut streams = PeerStreams::new(peers.clone());
 
         b_ev.send(ControllerEvent::Notice {
             text: "from-b".into(),
         })
         .unwrap();
-        match peers.recv().await {
+        match streams.next_event().await {
             (id, Some(ControllerEvent::Notice { text })) => {
                 assert_eq!(id, b);
                 assert_eq!(text, "from-b");
@@ -423,7 +556,7 @@ mod tests {
             text: "from-a".into(),
         })
         .unwrap();
-        match peers.recv().await {
+        match streams.next_event().await {
             (id, Some(ControllerEvent::Notice { text })) => {
                 assert_eq!(id, a);
                 assert_eq!(text, "from-a");
@@ -434,7 +567,7 @@ mod tests {
 
     #[tokio::test]
     async fn drive_reaches_the_addressed_peer() {
-        let mut peers = PeerSet::default();
+        let peers = PeerSet::default();
         let (ctrl, _ev, mut ui_rx) = fake_peer();
         let Registered::Added(id) =
             peers.register(PeerRegistration::new(ctrl, ClientIdentity::human("child")))
@@ -454,7 +587,7 @@ mod tests {
 
     #[tokio::test]
     async fn closed_peer_reports_none_and_reaps_without_disturbing_others() {
-        let mut peers = PeerSet::default();
+        let peers = PeerSet::default();
         let (a_ctrl, a_ev, _a_ui) = fake_peer();
         let (b_ctrl, b_ev, _b_ui) = fake_peer();
         let Registered::Added(a) = peers.register(PeerRegistration::new(
@@ -468,9 +601,10 @@ mod tests {
         else {
             unreachable!()
         };
+        let mut streams = PeerStreams::new(peers.clone());
 
         drop(a_ev);
-        match peers.recv().await {
+        match streams.next_event().await {
             (id, None) => {
                 assert_eq!(id, a);
                 peers.remove(id);
@@ -482,7 +616,7 @@ mod tests {
             text: "still-here".into(),
         })
         .unwrap();
-        match peers.recv().await {
+        match streams.next_event().await {
             (id, Some(ControllerEvent::Notice { text })) => {
                 assert_eq!(id, b);
                 assert_eq!(text, "still-here");
@@ -505,7 +639,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stronger_edge_to_the_same_session_replaces_the_plain_one() {
-        let mut peers = PeerSet::default();
+        let peers = PeerSet::default();
         let (plain, mut plain_ui) = edge(Some("s"), false);
         let (strong, _strong_ui) = edge(Some("s"), true);
         assert_eq!(peers.register(plain), Registered::Added(0));
@@ -520,7 +654,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_weaker_or_equal_edge_to_the_same_session_is_rejected() {
-        let mut peers = PeerSet::default();
+        let peers = PeerSet::default();
         let (strong, _strong_ui) = edge(Some("s"), true);
         let (plain, mut plain_ui) = edge(Some("s"), false);
         let (again, _again_ui) = edge(Some("s"), true);
@@ -537,7 +671,7 @@ mod tests {
 
     #[test]
     fn edges_without_a_session_id_are_never_deduplicated() {
-        let mut peers = PeerSet::default();
+        let peers = PeerSet::default();
         let (a, _a_ui) = edge(None, false);
         let (b, _b_ui) = edge(None, true);
         assert_eq!(peers.register(a), Registered::Added(0));
@@ -547,8 +681,8 @@ mod tests {
 
     #[test]
     fn a_peer_is_found_by_session_id_short_id_or_announced_name() {
-        let mut peers = PeerSet::default();
-        let add = |peers: &mut PeerSet, session_id: Option<&str>, name: &str| {
+        let peers = PeerSet::default();
+        let add = |peers: &PeerSet, session_id: Option<&str>, name: &str| {
             let (ctrl, _ev, _ui) = fake_peer();
             let who = ClientIdentity {
                 session_id: session_id.map(String::from),
@@ -560,12 +694,12 @@ mod tests {
             id
         };
         let child = add(
-            &mut peers,
+            &peers,
             Some("f4b65f05-3333-4000-8000-000000000003"),
             "f4b65f05",
         );
-        let remote = add(&mut peers, None, "worker");
-        let newer_remote = add(&mut peers, None, "worker");
+        let remote = add(&peers, None, "worker");
+        let newer_remote = add(&peers, None, "worker");
 
         let find = |r: &str| peers.find(r).unwrap();
         assert_eq!(find("f4b65f05-3333-4000-8000-000000000003"), Some(child));
@@ -578,16 +712,8 @@ mod tests {
         assert_ne!(find("worker"), Some(remote));
         assert_eq!(find("ghost"), None);
 
-        add(
-            &mut peers,
-            Some("0e1b8a08-1111-4000-8000-000000000001"),
-            "a",
-        );
-        add(
-            &mut peers,
-            Some("0e1b8a08-2222-4000-8000-000000000002"),
-            "b",
-        );
+        add(&peers, Some("0e1b8a08-1111-4000-8000-000000000001"), "a");
+        add(&peers, Some("0e1b8a08-2222-4000-8000-000000000002"), "b");
         let err = peers.find("0e1b8a08").unwrap_err().to_string();
         assert!(err.contains("matches 2 sessions"), "{err}");
     }
