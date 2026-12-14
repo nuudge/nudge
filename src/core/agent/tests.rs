@@ -1895,7 +1895,8 @@ fn resume_messages_applies_attribution_from_persisted_sender() {
     let msgs = super::resume_messages(&entries);
     let texts: Vec<&str> = msgs
         .iter()
-        .map(|m| match &m.content[0] {
+        .flat_map(|m| &m.content)
+        .map(|b| match b {
             ContentBlock::Text { text } => text.as_str(),
             other => panic!("expected text block, got {other:?}"),
         })
@@ -2718,6 +2719,161 @@ async fn maxed_out_turn_reports_up_the_spawner_edge() {
 
     let text = woken_with(&mut peer_ui);
     assert!(text.contains("iteration limit (2)"), "{text}");
+}
+
+// `None` fails that call.
+struct FlakyProvider {
+    responses: std::sync::Mutex<Vec<Option<Response>>>,
+    seen_messages: std::sync::Arc<std::sync::Mutex<Vec<Message>>>,
+}
+impl Provider for FlakyProvider {
+    async fn complete(&self, req: &Request<'_>) -> Result<Response> {
+        *self.seen_messages.lock().unwrap() = req.messages.to_vec();
+        match self.responses.lock().unwrap().remove(0) {
+            Some(r) => Ok(r),
+            None => anyhow::bail!("simulated provider failure"),
+        }
+    }
+    async fn count_tokens(&self, _req: &Request<'_>) -> Result<u64> {
+        Ok(0)
+    }
+}
+
+fn is_tool_results_then(msg: &Message, prompt: &str) -> bool {
+    msg.role == "user"
+        && matches!(
+            msg.content.as_slice(),
+            [ContentBlock::ToolResult { .. }, ContentBlock::Text { text }] if text == prompt
+        )
+}
+
+// The limit is a notice for humans, never model speech: the next prompt joins the
+// turn's tool_results, and a rollback cuts a merged prompt back off.
+#[tokio::test]
+async fn a_prompt_after_the_iteration_limit_joins_the_tool_results() {
+    let (session, dir) = mk_session();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = FlakyProvider {
+        responses: std::sync::Mutex::new(vec![
+            Some(tool_use_response("FakeTool", serde_json::json!({}))),
+            Some(tool_use_response("FakeTool", serde_json::json!({}))),
+            None,
+            Some(end_turn_response("resumed")),
+        ]),
+        seen_messages: seen.clone(),
+    };
+    let mut cfg = mk_cfg();
+    cfg.max_iterations = 2;
+    let (ui_tx, ui_rx) = mpsc::channel(16);
+    let (agent_tx, mut agent_rx) = mpsc::channel(64);
+    let task = tokio::spawn(run_agent(
+        cfg,
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        mk_io(ui_rx, agent_tx, PeerSet::default(), None),
+    ));
+    let send = |text: &str| {
+        let ui_tx = ui_tx.clone();
+        let text = text.to_string();
+        async move {
+            ui_tx
+                .send((None, UiEvent::UserMessage { text }))
+                .await
+                .unwrap()
+        }
+    };
+
+    send("go").await;
+    let mut saw_notice = false;
+    loop {
+        match agent_rx.recv().await.expect("loop ended early") {
+            AgentEvent::Notice { text, .. } if text.contains("iteration limit (2)") => {
+                saw_notice = true
+            }
+            AgentEvent::AssistantText { text } => panic!("unexpected assistant text: {text}"),
+            AgentEvent::MaxIterations => break,
+            _ => {}
+        }
+    }
+    assert!(saw_notice, "the limit is shown as a notice");
+
+    send("continue").await;
+    drain_until(&mut agent_rx, |e| matches!(e, AgentEvent::Error { .. })).await;
+    let failed = seen.lock().unwrap().clone();
+    assert!(
+        is_tool_results_then(failed.last().unwrap(), "continue"),
+        "{failed:?}"
+    );
+
+    send("again").await;
+    drain_until(&mut agent_rx, |e| matches!(e, AgentEvent::TurnComplete)).await;
+    let msgs = seen.lock().unwrap().clone();
+    assert!(
+        is_tool_results_then(msgs.last().unwrap(), "again"),
+        "{msgs:?}"
+    );
+    assert!(
+        msgs.windows(2).all(|w| w[0].role != w[1].role),
+        "roles alternate: {msgs:?}"
+    );
+
+    ui_tx.send((None, UiEvent::Quit)).await.unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(
+        logged_roles(&dir),
+        [
+            "user",
+            "assistant",
+            "user",
+            "assistant",
+            "user",
+            "user",
+            "assistant"
+        ],
+        "the prompt is its own log entry"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn resuming_a_prompt_after_tool_results_merges_them() {
+    use crate::core::session::LoggedMessage;
+
+    let entry = |message: Message| LoggedMessage {
+        message,
+        sender: None,
+        sender_role: None,
+    };
+    let entries = vec![
+        entry(Message {
+            role: "user".into(),
+            content: vec![ContentBlock::Text { text: "go".into() }],
+        }),
+        entry(Message {
+            role: "assistant".into(),
+            content: tool_use_response("FakeTool", serde_json::json!({})).content,
+        }),
+        entry(Message {
+            role: "user".into(),
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "tu1".into(),
+                content: String::new(),
+                is_error: false,
+            }],
+        }),
+        entry(Message {
+            role: "user".into(),
+            content: vec![ContentBlock::Text {
+                text: "continue".into(),
+            }],
+        }),
+    ];
+
+    let msgs = super::resume_messages(&entries);
+    assert_eq!(msgs.len(), 3);
+    assert!(is_tool_results_then(&msgs[2], "continue"), "{msgs:?}");
 }
 
 #[tokio::test]

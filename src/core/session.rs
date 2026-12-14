@@ -102,9 +102,9 @@ impl Session {
             staged: Vec::new(),
         };
         // Persisted so the store keeps matching what the model is sent.
-        let closing = closing_messages(&entries);
-        let added = closing.len();
-        for message in closing {
+        let closing = closing_message(&entries);
+        let added = usize::from(closing.is_some());
+        if let Some(message) = closing {
             session.log_from(&message, None)?;
             entries.push(LoggedMessage {
                 message,
@@ -187,8 +187,8 @@ pub fn tilde_path(path: &Path) -> String {
     }
 }
 
-// Drops trailing prompts that never got a reply; they would precede the next prompt as
-// two consecutive user turns.
+// Drops trailing prompts that never got a reply; kept, they would be merged into the
+// next prompt as if sent with it.
 fn drop_unanswered_prompts(entries: &mut Vec<LoggedMessage>) {
     while entries.last().is_some_and(|e| {
         e.message.role == "user"
@@ -202,44 +202,27 @@ fn drop_unanswered_prompts(entries: &mut Vec<LoggedMessage>) {
     }
 }
 
-// The messages that close an interrupted turn so the API accepts the transcript: an
-// error tool_result for each tool_use left without one, then an assistant turn so the
-// next prompt doesn't follow a user turn.
-fn closing_messages(entries: &[LoggedMessage]) -> Vec<Message> {
-    let Some(last) = entries.last() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    if last.message.role == "assistant" {
-        let results: Vec<ContentBlock> = last
-            .message
-            .content
-            .iter()
-            .filter_map(|b| match b {
-                ContentBlock::ToolUse { id, .. } => Some(ContentBlock::ToolResult {
-                    tool_use_id: id.clone(),
-                    content: "Interrupted: this tool call did not run.".into(),
-                    is_error: true,
-                }),
-                _ => None,
-            })
-            .collect();
-        if results.is_empty() {
-            return out;
-        }
-        out.push(Message {
-            role: "user".into(),
-            content: results,
-        });
-    }
-    out.push(Message {
-        role: "assistant".into(),
-        content: vec![ContentBlock::Text {
-            text: "This turn was interrupted before it finished; the work above may be partial."
-                .into(),
-        }],
-    });
-    out
+// Error tool_results for the tool calls an interrupted turn left unanswered, so the API
+// accepts the transcript. The next prompt is merged into this user turn.
+fn closing_message(entries: &[LoggedMessage]) -> Option<Message> {
+    let last = entries.last().filter(|e| e.message.role == "assistant")?;
+    let results: Vec<ContentBlock> = last
+        .message
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::ToolUse { id, .. } => Some(ContentBlock::ToolResult {
+                tool_use_id: id.clone(),
+                content: "Interrupted: this tool call did not run.".into(),
+                is_error: true,
+            }),
+            _ => None,
+        })
+        .collect();
+    (!results.is_empty()).then(|| Message {
+        role: "user".into(),
+        content: results,
+    })
 }
 
 #[cfg(test)]
@@ -447,9 +430,9 @@ mod tests {
 
         let resumed = Session::open(&id, cwd(), store_at(&db)).unwrap();
         assert_eq!(resumed.dropped, 0);
-        assert_eq!(resumed.added, 2);
+        assert_eq!(resumed.added, 1);
         let msgs: Vec<&Message> = resumed.entries.iter().map(|e| &e.message).collect();
-        assert_eq!(msgs.len(), 14);
+        assert_eq!(msgs.len(), 13);
         match msgs[12].content.as_slice() {
             [
                 ContentBlock::ToolResult {
@@ -460,7 +443,6 @@ mod tests {
             ] => assert_eq!(tool_use_id, "cut"),
             other => panic!("expected an error tool_result for the cut call, got {other:?}"),
         }
-        assert_eq!(msgs[13].role, "assistant");
         assert!(
             msgs.windows(2).all(|w| w[0].role != w[1].role),
             "roles must alternate"
@@ -481,9 +463,35 @@ mod tests {
 
         let reopened = Session::open(&id, cwd(), store_at(&db)).unwrap();
         assert_eq!(reopened.added, 0);
-        assert_eq!(reopened.entries.len(), 14, "the repair is persisted once");
+        assert_eq!(reopened.entries.len(), 13, "the repair is persisted once");
 
         std::fs::remove_file(&db).ok();
+    }
+
+    fn logged(message: Message) -> LoggedMessage {
+        LoggedMessage {
+            message,
+            sender: None,
+            sender_role: None,
+        }
+    }
+
+    #[test]
+    fn closing_message_is_only_the_missing_tool_results() {
+        let interrupted = [logged(text_msg("user", "go")), logged(tool_use_msg("a"))];
+        let closing = closing_message(&interrupted).expect("the cut call needs a result");
+        assert_eq!(closing.role, "user");
+        assert!(matches!(
+            closing.content.as_slice(),
+            [ContentBlock::ToolResult { tool_use_id, is_error: true, .. }] if tool_use_id == "a"
+        ));
+
+        let ended_on_results = [
+            logged(text_msg("user", "go")),
+            logged(tool_use_msg("a")),
+            logged(tool_result_msg("a")),
+        ];
+        assert!(closing_message(&ended_on_results).is_none());
     }
 
     #[test]
