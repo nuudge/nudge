@@ -229,6 +229,7 @@ async fn run_loop<P: Provider, B: Backend>(
             messages.last_mut().unwrap(),
             multi_driver.load(std::sync::atomic::Ordering::Relaxed),
         );
+        let turn_start = messages.len();
 
         // A pause_turn during server-side code execution must resume in the same
         // container; a paused response may not repeat its id, so keep the latest.
@@ -277,6 +278,13 @@ async fn run_loop<P: Provider, B: Backend>(
                             message: format!("{e:#}"),
                         })
                         .await;
+                    peer_tools::wake_spawner(
+                        &peers,
+                        who.as_ref(),
+                        &messages[turn_start..],
+                        &format!("the API call failed ({e:#}) and the turn was rolled back"),
+                    )
+                    .await;
                     messages.truncate(last_good_snapshot);
                     session.rollback();
                     break;
@@ -409,6 +417,13 @@ async fn run_loop<P: Provider, B: Backend>(
                 last_good_snapshot = messages.len();
                 session.commit()?;
                 let _ = agent_tx.send(AgentEvent::TurnComplete).await;
+                peer_tools::wake_spawner(
+                    &peers,
+                    who.as_ref(),
+                    &messages[turn_start..],
+                    "I ended the turn",
+                )
+                .await;
                 emit_session_info_if_changed(
                     &agent_tx,
                     &cfg.model,
@@ -542,21 +557,16 @@ async fn run_loop<P: Provider, B: Backend>(
                 last_good_snapshot = messages.len();
                 session.commit()?;
                 let _ = agent_tx.send(AgentEvent::MaxIterations).await;
-                // Notices never reach a spawner's model, so wake it with a message or
-                // the child stalls until a human notices.
-                if let Some(spawner) = peers.spawner_id() {
-                    let _ = peers
-                        .drive(
-                            spawner,
-                            UiEvent::UserMessage {
-                                text: format!(
-                                    "I've hit my iteration limit ({}) for this turn; my work is paused and partial. Reply 'continue' via MessagePeer to let me resume, or ask me for a status report so you can decide what to do next.",
-                                    cfg.max_iterations
-                                ),
-                            },
-                        )
-                        .await;
-                }
+                peer_tools::wake_spawner(
+                    &peers,
+                    who.as_ref(),
+                    &messages[turn_start..],
+                    &format!(
+                        "I hit the iteration limit ({}) and my work is partial; reply 'continue' via MessagePeer to let me resume, or ask for a status report",
+                        cfg.max_iterations
+                    ),
+                )
+                .await;
                 emit_session_info_if_changed(
                     &agent_tx,
                     &cfg.model,

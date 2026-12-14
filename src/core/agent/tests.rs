@@ -2636,30 +2636,34 @@ async fn second_connected_human_makes_messages_attributed() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-// Without the report, a maxed-out child stalls until a human notices.
-#[tokio::test]
-async fn maxed_out_turn_reports_up_the_spawner_edge() {
-    let (session, dir) = mk_session();
-    let provider = ScriptedProvider {
-        // tool_use on every call, so the turn never ends before the budget does.
-        responses: std::sync::Mutex::new(vec![
-            tool_use_response("FakeTool", serde_json::json!({})),
-            tool_use_response("FakeTool", serde_json::json!({})),
-        ]),
-        seen_messages: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-        seen_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-    };
-    let mut cfg = mk_cfg();
-    cfg.max_iterations = 2;
-
+// A child whose spawner edge is to session "parent-s"; keep the event sender alive or
+// the edge is reaped.
+fn child_of_spawner() -> (
+    PeerSet,
+    mpsc::UnboundedSender<ControllerEvent>,
+    mpsc::Receiver<UiEvent>,
+) {
     let mut peers = PeerSet::default();
-    let (peer_ctrl, _peer_ev, mut peer_ui) = fake_peer();
-    let mut reg = PeerRegistration::new(peer_ctrl, agent_who("parent-1"));
-    reg.spawner = true;
-    peers.register(reg);
+    let (peer_ctrl, peer_ev, peer_ui) = fake_peer();
+    peers.register(PeerRegistration::back(
+        peer_ctrl,
+        session_who("parent-s"),
+        true,
+    ));
+    (peers, peer_ev, peer_ui)
+}
 
+// Runs one turn sent by `from` to completion, then shuts the loop down.
+async fn run_child_turn<P: Provider + Send + Sync + 'static>(
+    cfg: AgentConfig,
+    provider: P,
+    peers: PeerSet,
+    from: Option<Author>,
+    done: fn(&AgentEvent) -> bool,
+) {
+    let (session, dir) = mk_session();
     let (ui_tx, ui_rx) = mpsc::channel(16);
-    let (agent_tx, _agent_rx) = mpsc::channel(64);
+    let (agent_tx, mut agent_rx) = mpsc::channel(64);
     let task = tokio::spawn(run_agent(
         cfg,
         provider,
@@ -2668,22 +2672,116 @@ async fn maxed_out_turn_reports_up_the_spawner_edge() {
         Vec::new(),
         mk_io(ui_rx, agent_tx, peers, None),
     ));
-
     ui_tx
-        .send((None, UiEvent::UserMessage { text: "go".into() }))
+        .send((from, UiEvent::UserMessage { text: "go".into() }))
         .await
         .unwrap();
-
-    match peer_ui.recv().await {
-        Some(UiEvent::UserMessage { text }) => {
-            assert!(text.contains("iteration limit (2)"), "{text}");
-        }
-        other => panic!("expected the limit report driven up the spawner edge, got {other:?}"),
-    }
-
+    drain_until(&mut agent_rx, done).await;
     ui_tx.send((None, UiEvent::Quit)).await.unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
+}
+
+fn from_spawner() -> Option<Author> {
+    Some(author(session_who("parent-s")))
+}
+
+fn scripted(responses: Vec<Response>) -> ScriptedProvider {
+    ScriptedProvider {
+        responses: std::sync::Mutex::new(responses),
+        seen_messages: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        seen_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+    }
+}
+
+fn woken_with(peer_ui: &mut mpsc::Receiver<UiEvent>) -> String {
+    match peer_ui.try_recv() {
+        Ok(UiEvent::UserMessage { text }) => text,
+        other => panic!("expected a wake up the spawner edge, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn maxed_out_turn_reports_up_the_spawner_edge() {
+    let mut cfg = mk_cfg();
+    cfg.max_iterations = 2;
+    let (peers, _peer_ev, mut peer_ui) = child_of_spawner();
+    // tool_use on every call, so the turn never ends before the budget does.
+    let provider = scripted(vec![
+        tool_use_response("FakeTool", serde_json::json!({})),
+        tool_use_response("FakeTool", serde_json::json!({})),
+    ]);
+    run_child_turn(cfg, provider, peers, from_spawner(), |e| {
+        matches!(e, AgentEvent::MaxIterations)
+    })
+    .await;
+
+    let text = woken_with(&mut peer_ui);
+    assert!(text.contains("iteration limit (2)"), "{text}");
+}
+
+#[tokio::test]
+async fn a_silent_end_turn_wakes_the_spawner_with_the_final_text() {
+    let (peers, _peer_ev, mut peer_ui) = child_of_spawner();
+    let provider = scripted(vec![end_turn_response("all done, tests pass")]);
+    run_child_turn(mk_cfg(), provider, peers, from_spawner(), |e| {
+        matches!(e, AgentEvent::TurnComplete)
+    })
+    .await;
+
+    let text = woken_with(&mut peer_ui);
+    assert!(text.contains("I ended the turn"), "{text}");
+    assert!(text.contains("all done, tests pass"), "{text}");
+}
+
+#[tokio::test]
+async fn a_turn_that_reported_to_the_spawner_sends_no_wake() {
+    let (peers, _peer_ev, mut peer_ui) = child_of_spawner();
+    let provider = scripted(vec![
+        tool_use_response(
+            "MessagePeer",
+            serde_json::json!({"peer": "x", "message": "report"}),
+        ),
+        end_turn_response("done"),
+    ]);
+    run_child_turn(mk_cfg(), provider, peers, from_spawner(), |e| {
+        matches!(e, AgentEvent::TurnComplete)
+    })
+    .await;
+
+    assert_eq!(woken_with(&mut peer_ui), "report");
+    assert!(peer_ui.try_recv().is_err(), "no wake after a report");
+}
+
+#[tokio::test]
+async fn an_api_error_wakes_the_spawner() {
+    let (peers, _peer_ev, mut peer_ui) = child_of_spawner();
+    let provider = FailOnNthProvider {
+        calls: std::sync::Mutex::new(0),
+        fail_on: 1,
+    };
+    run_child_turn(mk_cfg(), provider, peers, from_spawner(), |e| {
+        matches!(e, AgentEvent::Error { .. })
+    })
+    .await;
+
+    let text = woken_with(&mut peer_ui);
+    assert!(text.contains("simulated provider failure"), "{text}");
+}
+
+#[tokio::test]
+async fn a_human_started_turn_does_not_wake_the_spawner() {
+    let (peers, _peer_ev, mut peer_ui) = child_of_spawner();
+    let provider = scripted(vec![end_turn_response("hi human")]);
+    run_child_turn(mk_cfg(), provider, peers, None, |e| {
+        matches!(e, AgentEvent::TurnComplete)
+    })
+    .await;
+
+    assert!(
+        peer_ui.try_recv().is_err(),
+        "a human's turn is not reported"
+    );
 }
 
 async fn send_command(ui_tx: &mpsc::Sender<LoopInput>, line: &str) {
