@@ -5347,3 +5347,68 @@ async fn building_a_request_never_blocks_a_state_change() {
     host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// A check-in waits out the turn; if the parent dismissed that child meanwhile, nobody is
+// left to answer, so it must not be steered or escalated.
+#[tokio::test]
+async fn a_check_in_from_a_child_dismissed_mid_turn_is_dropped() {
+    let models = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (provider, mut gate) = parked(ModelLogProvider {
+        responses: std::sync::Mutex::new(vec![
+            tool_use_response("DismissPeer", serde_json::json!({"peer": "child-1"})),
+            end_turn_response("done"),
+            tool_use_response("RespondToPeer", serde_json::json!({"verdict": "escalate"})),
+        ]),
+        models: models.clone(),
+    });
+    let (host, mut ctrl, dir, child_ev, _child_ui) = live_with_child(provider).await;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    gate.parked().await;
+    child_ev
+        .send(ControllerEvent::PermissionRequest {
+            tool_use_id: "t1".into(),
+            tool_name: "Bash".into(),
+            summary: "run ls".into(),
+        })
+        .unwrap();
+    next_event(&mut ctrl, notice_with("[peer child-1] checks in")).await;
+
+    gate.release(3);
+    match next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::PermissionRequest { .. })
+    })
+    .await
+    {
+        ControllerEvent::PermissionRequest {
+            tool_use_id,
+            tool_name,
+            ..
+        } => {
+            assert_eq!(tool_name, "DismissPeer");
+            ctrl.ui_tx
+                .send(UiEvent::PermissionResponse {
+                    tool_use_id,
+                    allow: true,
+                })
+                .await
+                .unwrap();
+        }
+        _ => unreachable!(),
+    }
+    next_event(&mut ctrl, |ev| matches!(ev, ControllerEvent::TurnComplete)).await;
+
+    // Give a wrongly kept check-in time to reach the model or the human.
+    let extra =
+        tokio::time::timeout(std::time::Duration::from_millis(300), ctrl.events.recv()).await;
+    assert!(
+        !matches!(extra, Ok(Some(ControllerEvent::PermissionRequest { .. }))),
+        "the dropped check-in was escalated: {extra:?}"
+    );
+    assert_eq!(models.lock().unwrap().len(), 2, "no steering request");
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}

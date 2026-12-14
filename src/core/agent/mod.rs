@@ -124,6 +124,12 @@ async fn run_loop<P: Provider, B: Backend>(
                     // Read only here, between turns: steering adds to `messages`, which
                     // mid-turn would split a tool_use from its tool_result.
                     Some(checkin) = checkin_rx.recv() => {
+                        // It waited out the turn, during which its edge may have been
+                        // dismissed, replaced or lost; ids are never reused.
+                        if !peers.is_supervised(checkin.pid) {
+                            tracing::info!(tool_use_id = %checkin.tool_use_id, "check-in dropped: its edge is gone");
+                            continue;
+                        }
                         let snapshot = state.borrow().clone();
                         steering::run_steering_turn(
                             &cfg,
