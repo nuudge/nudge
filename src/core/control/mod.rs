@@ -18,6 +18,7 @@ use crate::llm::{ContentBlock, Message, Provider, Request, Response};
 
 pub(crate) mod command;
 mod naming;
+pub(crate) mod peers;
 
 pub use command::command_catalog;
 pub(crate) use command::pre_approves_permissions;
@@ -107,6 +108,14 @@ pub(crate) enum Outcome {
         requester: u64,
         sessions: anyhow::Result<Vec<SessionChoice>>,
     },
+}
+
+// What an outcome produced: events for every client, and a session picker for the one
+// controller that asked for it.
+#[derive(Default)]
+pub(crate) struct Applied {
+    pub events: Vec<AgentEvent>,
+    pub picker: Option<(u64, Vec<SessionChoice>)>,
 }
 
 pub(crate) struct ControlParts {
@@ -242,7 +251,7 @@ impl ControlPlane {
 
     // The sessions to offer, other than this one, marked when already held. An empty list
     // is reported by the notice instead.
-    pub(crate) fn picker(
+    fn picker(
         &self,
         sessions: anyhow::Result<Vec<SessionChoice>>,
     ) -> (Option<AgentEvent>, Vec<SessionChoice>) {
@@ -266,18 +275,31 @@ impl ControlPlane {
         (notice, sessions)
     }
 
-    pub(crate) fn apply(&self, outcome: Outcome) -> Vec<AgentEvent> {
-        match outcome {
+    pub(crate) fn apply(&self, outcome: Outcome) -> Applied {
+        let events = match outcome {
             Outcome::Named { name, rename } => {
                 // A later rename, explicit or derived, has taken its place.
                 if rename != self.renames.load(Ordering::Relaxed) {
-                    return Vec::new();
+                    return Applied::default();
                 }
                 self.finish_rename(name)
             }
             Outcome::Event(ev) => vec![ev],
             Outcome::McpLoaded(text) => vec![notice(text), self.capabilities()],
-            Outcome::Picker { .. } => unreachable!("the broker routes it to its requester"),
+            Outcome::Picker {
+                requester,
+                sessions,
+            } => {
+                let (notice, sessions) = self.picker(sessions);
+                return Applied {
+                    events: notice.into_iter().collect(),
+                    picker: (!sessions.is_empty()).then_some((requester, sessions)),
+                };
+            }
+        };
+        Applied {
+            events,
+            picker: None,
         }
     }
 

@@ -8,16 +8,14 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use super::agent::supervision::{
-    CheckIn, recv_registration, supervise_peer_event, take_registration,
-};
 use super::agent::{AgentConfig, AgentIo, Backend, LoopInput, run_agent};
+use super::control::peers::{BrokerPeers, PeerUpdate};
 use super::control::{
     ControlInit, ControlParts, ControlPlane, Outcome, ask_with, pre_approves_permissions,
 };
 use super::events::{AgentEvent, ControllerEvent, SenderRole, UiEvent};
 use super::identity::{Author, ClientIdentity, ClientKind};
-use super::peer::{PeerRegistration, PeerSet, PeerSignal, PeerStreams, PeerWiring};
+use super::peer::PeerWiring;
 use super::profile::{ClientProfile, CommandScope};
 use super::session::Session;
 use crate::llm::{Message, Provider};
@@ -141,6 +139,7 @@ impl SessionHost {
         // Set stickily by the broker on the second distinct driving sender.
         let multi_driver = Arc::new(AtomicBool::new(false));
         let provider = Arc::new(provider);
+        let (branch_tx, branch_rx) = watch::channel(control.state.branch.clone());
         let (state_tx, state_rx) = watch::channel(control.state);
         let (plane, outcomes) = ControlPlane::new(ControlParts {
             state: state_tx,
@@ -175,6 +174,7 @@ impl SessionHost {
                 self_handle,
                 multi_driver: multi_driver.clone(),
                 state: state_rx,
+                branch: branch_tx,
             },
         ));
 
@@ -189,6 +189,7 @@ impl SessionHost {
             plane,
             outcomes,
             broker_peers,
+            branch_rx,
         ));
 
         Self {
@@ -454,9 +455,6 @@ fn translate(ev: AgentEvent, pending: &mut HashMap<String, PendingPrompt>) -> Co
             warn!(message = %message, "error sent to controllers");
             ControllerEvent::Error { message }
         }
-        AgentEvent::GitBranch { .. } => {
-            unreachable!("the broker applies it to session state")
-        }
     }
 }
 
@@ -543,79 +541,6 @@ async fn recv_any_ui(
     }
 }
 
-// The broker's side of the peer edges: it reads every edge's events and registers the
-// edges added at runtime, so narration and disconnects are live mid-turn.
-pub(crate) struct BrokerPeers {
-    set: PeerSet,
-    streams: PeerStreams,
-    register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
-    // Check-ins wait for the loop's next idle moment.
-    checkins: mpsc::UnboundedSender<CheckIn>,
-}
-
-pub(crate) enum PeerUpdate {
-    RosterChanged,
-    // Notices for clients, and a check-in to hand to the loop once they're recorded.
-    Observed {
-        notices: Vec<AgentEvent>,
-        checkin: Option<CheckIn>,
-    },
-}
-
-impl BrokerPeers {
-    pub(crate) fn new(
-        set: PeerSet,
-        register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
-        checkins: mpsc::UnboundedSender<CheckIn>,
-    ) -> Self {
-        Self {
-            streams: PeerStreams::new(set.clone()),
-            set,
-            register_rx,
-            checkins,
-        }
-    }
-
-    // The next thing any peer edge or the registrar did.
-    pub(crate) async fn next(&mut self) -> PeerUpdate {
-        tokio::select! {
-            signal = self.streams.next() => match signal {
-                PeerSignal::RosterChanged => PeerUpdate::RosterChanged,
-                PeerSignal::Event(pid, ev) => {
-                    let (notices, checkin) = supervise_peer_event(&self.set, pid, ev);
-                    PeerUpdate::Observed { notices, checkin }
-                }
-            },
-            reg = recv_registration(&mut self.register_rx) => {
-                let notices = match reg {
-                    Some(reg) => vec![take_registration(reg, &self.set)],
-                    None => {
-                        self.register_rx = None;
-                        Vec::new()
-                    }
-                };
-                PeerUpdate::Observed { notices, checkin: None }
-            }
-        }
-    }
-
-    pub(crate) fn forward(&self, checkin: Option<CheckIn>) {
-        if let Some(checkin) = checkin {
-            let _ = self.checkins.send(checkin);
-        }
-    }
-
-    // A child's return edge is queued alongside its task, so registrations are taken
-    // before any input is forwarded: the edge must be usable from the first request.
-    fn drain_registrations(&mut self) -> Vec<AgentEvent> {
-        let mut notices = Vec::new();
-        while let Some(reg) = self.register_rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
-            notices.push(take_registration(reg, &self.set));
-        }
-        notices
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn broker(
     loop_ui_tx: mpsc::UnboundedSender<LoopInput>,
@@ -626,6 +551,8 @@ async fn broker(
     control: ControlPlane,
     mut outcomes: mpsc::UnboundedReceiver<Outcome>,
     mut peers: BrokerPeers,
+    // The loop's read of the git branch at each turn end.
+    mut branch_rx: watch::Receiver<Option<String>>,
 ) {
     let mut attached: HashMap<ControllerId, ControllerChannels> = HashMap::new();
     let mut next_id: ControllerId = 0;
@@ -706,34 +633,28 @@ async fn broker(
             }
             ev = loop_agent_rx.recv() => {
                 match ev {
-                    Some(AgentEvent::GitBranch { branch }) => {
-                        if let Some(ev) = control.set_branch(branch) {
-                            record(translate(ev, &mut pending), &mut buffer, &mut attached);
-                        }
-                    }
                     Some(ev) => record(translate(ev, &mut pending), &mut buffer, &mut attached),
                     None => return,
                 }
             }
-            Some(outcome) = outcomes.recv() => match outcome {
+            Ok(()) = branch_rx.changed() => {
+                let branch = branch_rx.borrow_and_update().clone();
+                if let Some(ev) = control.set_branch(branch) {
+                    record(translate(ev, &mut pending), &mut buffer, &mut attached);
+                }
+            }
+            Some(outcome) = outcomes.recv() => {
+                let applied = control.apply(outcome);
+                for ev in applied.events {
+                    record(translate(ev, &mut pending), &mut buffer, &mut attached);
+                }
                 // Only the controller that typed the bare `/connect-peer` gets the picker.
-                Outcome::Picker { requester, sessions } => {
-                    let (notice, sessions) = control.picker(sessions);
-                    if let Some(ev) = notice {
-                        record(translate(ev, &mut pending), &mut buffer, &mut attached);
-                    }
-                    if let Some(c) = attached.get(&requester)
-                        && !sessions.is_empty()
-                    {
-                        let _ = c.event_tx.send(ControllerEvent::SessionPicker { sessions });
-                    }
+                if let Some((requester, sessions)) = applied.picker
+                    && let Some(c) = attached.get(&requester)
+                {
+                    let _ = c.event_tx.send(ControllerEvent::SessionPicker { sessions });
                 }
-                outcome => {
-                    for ev in control.apply(outcome) {
-                        record(translate(ev, &mut pending), &mut buffer, &mut attached);
-                    }
-                }
-            },
+            }
             update = peers.next() => match update {
                 PeerUpdate::RosterChanged => {
                     record(translate(control.capabilities(), &mut pending), &mut buffer, &mut attached);
@@ -886,6 +807,7 @@ pub(crate) fn spawn_listing_broker(
 ) -> BareBroker {
     use super::control::{McpControl, SessionMeta};
     use super::events::McpServerInfo;
+    use super::peer::PeerSet;
     use super::session::SessionMode;
     use super::store::SessionStore;
 
@@ -949,6 +871,7 @@ pub(crate) fn spawn_listing_broker(
         control,
         outcomes,
         BrokerPeers::new(peers, None, mpsc::unbounded_channel().0),
+        watch::channel(None).1,
     ));
     BareBroker {
         handle: BrokerHandle { ctl_tx },

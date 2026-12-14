@@ -68,4 +68,6 @@ pub struct AgentIo {
     // request and per tool call. Copy the value out: a held borrow blocks the broker's
     // writes.
     pub state: tokio::sync::watch::Receiver<SessionMeta>,
+    // The git branch as read at each turn end, for the control plane's session state.
+    pub branch: tokio::sync::watch::Sender<Option<String>>,
 }

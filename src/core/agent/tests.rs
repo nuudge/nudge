@@ -3,8 +3,8 @@ use serde_json::Value;
 use std::path::PathBuf;
 use tokio::sync::{mpsc, watch};
 
-use super::supervision::peer_notice;
 use super::{AgentConfig, AgentIo, Backend, LoopInput, run_agent};
+use crate::core::control::peers::{peer_notice, supervise_peer_event};
 use crate::core::control::{ControlInit, McpControl, SessionMeta};
 use crate::core::events::{AgentEvent, ControllerEvent, SenderRole, UiEvent};
 use crate::core::host::Controller;
@@ -337,6 +337,7 @@ fn mk_io(
         self_handle: crate::core::host::spawn_bare_broker(Vec::new()).handle,
         multi_driver: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         state: fixed_state(SessionMode::Normal),
+        branch: watch::channel(None).0,
     }
 }
 
@@ -348,7 +349,7 @@ fn pump_peers(
     agent_tx: mpsc::WeakSender<AgentEvent>,
     checkins: mpsc::UnboundedSender<super::supervision::CheckIn>,
 ) {
-    use crate::core::host::{BrokerPeers, PeerUpdate};
+    use crate::core::control::peers::{BrokerPeers, PeerUpdate};
 
     let loop_end = checkins.clone();
     let mut half = BrokerPeers::new(peers, register_rx, checkins);
@@ -1147,7 +1148,7 @@ async fn relayed_peer_content_is_kept_out_of_the_log() {
             summary: "rm -rf build".into(),
         },
     ] {
-        let (notices, _) = super::supervision::supervise_peer_event(&peers, pid, Some(ev));
+        let (notices, _) = supervise_peer_event(&peers, pid, Some(ev));
         match notices.as_slice() {
             [AgentEvent::Notice { log, .. }] => assert!(!log),
             other => panic!("expected a Notice, got {other:?}"),

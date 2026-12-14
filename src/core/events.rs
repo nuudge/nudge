@@ -75,11 +75,6 @@ pub enum AgentEvent {
         auto: bool,
         yolo: bool,
     },
-    // The loop's read of the branch at a turn boundary, for the control plane's state.
-    // Never reaches a controller.
-    GitBranch {
-        branch: Option<String>,
-    },
     Capabilities {
         commands: Vec<CommandInfo>,
         models: Vec<ModelInfo>,

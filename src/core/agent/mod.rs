@@ -59,6 +59,7 @@ async fn run_loop<P: Provider, B: Backend>(
         self_handle,
         multi_driver,
         state,
+        branch,
     } = io;
     let mut messages: Vec<Message> = initial_messages;
     // Rollback point on a mid-turn API error: the API rejects consecutive user turns and
@@ -390,7 +391,7 @@ async fn run_loop<P: Provider, B: Backend>(
                     "I ended the turn",
                 )
                 .await;
-                report_branch(&agent_tx, &backend).await;
+                report_branch(&branch, &backend);
                 break;
             }
 
@@ -423,7 +424,7 @@ async fn run_loop<P: Provider, B: Backend>(
             let mut guidance_sender: Option<Author> = None;
             if denied {
                 let _ = agent_tx.send(AgentEvent::TurnComplete).await;
-                report_branch(&agent_tx, &backend).await;
+                report_branch(&branch, &backend);
                 loop {
                     let input = match pending_input.take() {
                         Some(p) => p,
@@ -481,15 +482,19 @@ async fn run_loop<P: Provider, B: Backend>(
                     ),
                 )
                 .await;
-                report_branch(&agent_tx, &backend).await;
+                report_branch(&branch, &backend);
             }
         }
     }
 }
 
-async fn report_branch<B: Backend>(agent_tx: &tokio::sync::mpsc::Sender<AgentEvent>, backend: &B) {
-    let branch = backend.git_branch();
-    let _ = agent_tx.send(AgentEvent::GitBranch { branch }).await;
+fn report_branch<B: Backend>(branch: &tokio::sync::watch::Sender<Option<String>>, backend: &B) {
+    let read = backend.git_branch();
+    branch.send_if_modified(|b| {
+        let changed = *b != read;
+        *b = read;
+        changed
+    });
 }
 
 // Two unstamped (None) senders count as the same.
