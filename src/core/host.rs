@@ -157,12 +157,8 @@ impl SessionHost {
             ask: ask_with(provider.clone()),
         });
         let (checkins, checkin_rx) = mpsc::unbounded_channel();
-        let broker_peers = BrokerPeers {
-            set: peers.initial_peers.clone(),
-            streams: PeerStreams::new(peers.initial_peers.clone()),
-            register_rx: peers.register_rx,
-            checkins,
-        };
+        let broker_peers =
+            BrokerPeers::new(peers.initial_peers.clone(), peers.register_rx, checkins);
 
         let agent_task = tokio::spawn(run_agent(
             cfg,
@@ -549,7 +545,7 @@ async fn recv_any_ui(
 
 // The broker's side of the peer edges: it reads every edge's events and registers the
 // edges added at runtime, so narration and disconnects are live mid-turn.
-struct BrokerPeers {
+pub(crate) struct BrokerPeers {
     set: PeerSet,
     streams: PeerStreams,
     register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
@@ -557,7 +553,58 @@ struct BrokerPeers {
     checkins: mpsc::UnboundedSender<CheckIn>,
 }
 
+pub(crate) enum PeerUpdate {
+    RosterChanged,
+    // Notices for clients, and a check-in to hand to the loop once they're recorded.
+    Observed {
+        notices: Vec<AgentEvent>,
+        checkin: Option<CheckIn>,
+    },
+}
+
 impl BrokerPeers {
+    pub(crate) fn new(
+        set: PeerSet,
+        register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
+        checkins: mpsc::UnboundedSender<CheckIn>,
+    ) -> Self {
+        Self {
+            streams: PeerStreams::new(set.clone()),
+            set,
+            register_rx,
+            checkins,
+        }
+    }
+
+    // The next thing any peer edge or the registrar did.
+    pub(crate) async fn next(&mut self) -> PeerUpdate {
+        tokio::select! {
+            signal = self.streams.next() => match signal {
+                PeerSignal::RosterChanged => PeerUpdate::RosterChanged,
+                PeerSignal::Event(pid, ev) => {
+                    let (notices, checkin) = supervise_peer_event(&self.set, pid, ev);
+                    PeerUpdate::Observed { notices, checkin }
+                }
+            },
+            reg = recv_registration(&mut self.register_rx) => {
+                let notices = match reg {
+                    Some(reg) => vec![take_registration(reg, &self.set)],
+                    None => {
+                        self.register_rx = None;
+                        Vec::new()
+                    }
+                };
+                PeerUpdate::Observed { notices, checkin: None }
+            }
+        }
+    }
+
+    pub(crate) fn forward(&self, checkin: Option<CheckIn>) {
+        if let Some(checkin) = checkin {
+            let _ = self.checkins.send(checkin);
+        }
+    }
+
     // A child's return edge is queued alongside its task, so registrations are taken
     // before any input is forwarded: the edge must be usable from the first request.
     fn drain_registrations(&mut self) -> Vec<AgentEvent> {
@@ -687,26 +734,16 @@ async fn broker(
                     }
                 }
             },
-            signal = peers.streams.next() => match signal {
-                PeerSignal::RosterChanged => {
+            update = peers.next() => match update {
+                PeerUpdate::RosterChanged => {
                     record(translate(control.capabilities(), &mut pending), &mut buffer, &mut attached);
                 }
-                PeerSignal::Event(pid, ev) => {
-                    let (notices, checkin) = supervise_peer_event(&peers.set, pid, ev);
+                PeerUpdate::Observed { notices, checkin } => {
                     for ev in notices {
                         record(translate(ev, &mut pending), &mut buffer, &mut attached);
                     }
-                    if let Some(checkin) = checkin {
-                        let _ = peers.checkins.send(checkin);
-                    }
+                    peers.forward(checkin);
                 }
-            },
-            reg = recv_registration(&mut peers.register_rx) => match reg {
-                Some(reg) => {
-                    let ev = take_registration(reg, &peers.set);
-                    record(translate(ev, &mut pending), &mut buffer, &mut attached);
-                }
-                None => peers.register_rx = None,
             },
             (id, ui) = recv_any_ui(&mut attached) => {
                 match ui {
@@ -911,12 +948,7 @@ pub(crate) fn spawn_listing_broker(
         multi_driver.clone(),
         control,
         outcomes,
-        BrokerPeers {
-            set: peers.clone(),
-            streams: PeerStreams::new(peers),
-            register_rx: None,
-            checkins: mpsc::unbounded_channel().0,
-        },
+        BrokerPeers::new(peers, None, mpsc::unbounded_channel().0),
     ));
     BareBroker {
         handle: BrokerHandle { ctl_tx },

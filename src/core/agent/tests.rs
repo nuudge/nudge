@@ -340,54 +340,38 @@ fn mk_io(
     }
 }
 
-// The broker's peer half for a loop driven without a broker: it reads the edges,
-// narrates, registers, and hands check-ins over after their notice. Ends with the loop.
+// Runs the broker's own peer half for a loop driven without a broker, delivering its
+// notices straight to the loop's event channel. Ends with the loop.
 fn pump_peers(
     peers: PeerSet,
-    mut register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
+    register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
     agent_tx: mpsc::WeakSender<AgentEvent>,
     checkins: mpsc::UnboundedSender<super::supervision::CheckIn>,
 ) {
-    use super::supervision::{recv_registration, supervise_peer_event, take_registration};
-    use crate::core::peer::{PeerSignal, PeerStreams};
+    use crate::core::host::{BrokerPeers, PeerUpdate};
 
-    let mut streams = PeerStreams::new(peers.clone());
+    let loop_end = checkins.clone();
+    let mut half = BrokerPeers::new(peers, register_rx, checkins);
     tokio::spawn(async move {
         loop {
-            let (events, checkin) = tokio::select! {
+            let update = tokio::select! {
                 // The loop dropped its check-in receiver: it ended.
-                _ = checkins.closed() => return,
-                signal = streams.next() => match signal {
-                    PeerSignal::RosterChanged => (
-                        vec![AgentEvent::Capabilities {
-                            commands: Vec::new(),
-                            models: Vec::new(),
-                            mcp: Vec::new(),
-                            peers: peers.infos(),
-                        }],
-                        None,
-                    ),
-                    PeerSignal::Event(pid, ev) => supervise_peer_event(&peers, pid, ev),
-                },
-                reg = recv_registration(&mut register_rx) => match reg {
-                    Some(reg) => (vec![take_registration(reg, &peers)], None),
-                    None => {
-                        register_rx = None;
-                        (Vec::new(), None)
-                    }
-                },
+                _ = loop_end.closed() => return,
+                update = half.next() => update,
+            };
+            // A roster change only feeds Capabilities, which the control plane builds.
+            let PeerUpdate::Observed { notices, checkin } = update else {
+                continue;
             };
             let Some(tx) = agent_tx.upgrade() else {
                 return;
             };
-            for ev in events {
+            for ev in notices {
                 if tx.send(ev).await.is_err() {
                     return;
                 }
             }
-            if let Some(checkin) = checkin {
-                let _ = checkins.send(checkin);
-            }
+            half.forward(checkin);
         }
     });
 }
