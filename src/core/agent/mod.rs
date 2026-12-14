@@ -205,13 +205,14 @@ async fn run_loop<P: Provider, B: Backend>(
                     })
                     .await;
             }
+            let mode = state.borrow().mode;
             let req = turn_request(
                 &cfg,
                 &model,
                 &backend,
                 &peers,
                 &peer_factory,
-                state.borrow().mode,
+                mode,
                 &messages,
                 if resuming_pause {
                     container.as_deref()

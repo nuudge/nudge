@@ -65,6 +65,7 @@ pub struct AgentIo {
     // Sticky: set once two distinct driving senders have connected.
     pub multi_driver: std::sync::Arc<std::sync::atomic::AtomicBool>,
     // Owned by the control plane; read at fixed points: model at turn start, mode per
-    // request and per tool call.
+    // request and per tool call. Copy the value out: a held borrow blocks the broker's
+    // writes.
     pub state: tokio::sync::watch::Receiver<SessionMeta>,
 }

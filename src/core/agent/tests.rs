@@ -5267,3 +5267,83 @@ async fn a_check_in_raised_mid_turn_is_decided_after_the_turn() {
     host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// Builds its system prompt slowly, as the real backend's synchronous git calls can.
+struct SlowPromptBackend {
+    building: mpsc::UnboundedSender<()>,
+}
+impl Backend for SlowPromptBackend {
+    fn system_blocks(&self) -> Vec<SystemBlock> {
+        let _ = self.building.send(());
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        Vec::new()
+    }
+    fn tool_schemas(&self) -> (Vec<Value>, Option<usize>) {
+        (Vec::new(), None)
+    }
+    fn tool_summary(&self, _name: &str, _input: &Value) -> String {
+        String::new()
+    }
+    fn requires_permission(&self, _name: &str) -> bool {
+        false
+    }
+    fn permission_summary(&self, _name: &str, _input: &Value) -> String {
+        String::new()
+    }
+    async fn execute(
+        &mut self,
+        _name: &str,
+        _input: &Value,
+        _notify: &mpsc::Sender<AgentEvent>,
+    ) -> Result<String> {
+        Ok(String::new())
+    }
+}
+
+// The loop must not hold its read of session state while it builds a request, or the
+// broker's write for `/model` waits behind the whole build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn building_a_request_never_blocks_a_state_change() {
+    let (session, dir) = mk_session();
+    let (building_tx, mut building) = mpsc::unbounded_channel();
+    let host = SessionHost::spawn(
+        mk_cfg(),
+        FakeProvider,
+        SlowPromptBackend {
+            building: building_tx,
+        },
+        session,
+        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
+        crate::core::PeerWiring::default(),
+    );
+    let mut ctrl = host.attach(ClientIdentity::human("h")).await.unwrap();
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    building.recv().await.unwrap();
+
+    // Wall-clock time: a blocked broker can also hold up the runtime's timers.
+    let sent = std::time::Instant::now();
+    command(&ctrl, "/model next-model").await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match ctrl.events.recv().await {
+                Some(ControllerEvent::SessionInfo { model, .. }) if model == "next-model" => break,
+                Some(_) => {}
+                None => panic!("the session ended"),
+            }
+        }
+    })
+    .await
+    .expect("/model was never answered");
+    assert!(
+        sent.elapsed() < std::time::Duration::from_millis(500),
+        "/model waited {:?} for the request build",
+        sent.elapsed()
+    );
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
