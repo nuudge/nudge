@@ -301,6 +301,9 @@ impl App {
             Span::styled("nudge", self.theme.accent),
             Span::styled(concat!(" v", env!("CARGO_PKG_VERSION")), self.theme.muted),
         ]));
+        if let Some(summary) = &self.summary {
+            row(&mut out, "summary", summary, hint);
+        }
 
         heading(&mut out, "Session");
         let name = self.session_name.as_deref().unwrap_or("unnamed");
@@ -372,9 +375,24 @@ impl App {
             if let Some(id) = &peer.session_id {
                 row(&mut out, "session", id, hint);
             }
-            if let Some(task) = &peer.task {
+            if let Some(summary) = &peer.summary {
+                row(&mut out, "summary", summary, hint);
+            } else if let Some(task) = &peer.task {
                 let task = task.split_whitespace().collect::<Vec<_>>().join(" ");
-                row(&mut out, "task", &task, hint);
+                let spans = |task: &str| {
+                    vec![
+                        Span::styled(format!("{:<LABEL_WIDTH$}", "task"), self.theme.keys),
+                        Span::styled(sanitize_span_text(task), hint),
+                    ]
+                };
+                let mut lines = wrap_spans(spans(&task), width, LABEL_WIDTH);
+                // A spawn task can be pages long; the summary replaces it once known.
+                if lines.len() > 2 {
+                    lines = wrap_spans(spans(&task), width.saturating_sub(1), LABEL_WIDTH);
+                    lines.truncate(2);
+                    lines[1].push_span(Span::styled("…", hint));
+                }
+                out.extend(lines);
             }
         }
 
@@ -1527,6 +1545,7 @@ mod tests {
             supervised,
             session_id: Some(format!("{name}-session-id")),
             task: task.map(Into::into),
+            summary: None,
         };
         app.peers = vec![
             peer(
@@ -1590,8 +1609,7 @@ mod tests {
             "worker  supervised",
             "session   worker-session-id",
             "task      fix the flaky tests in the",
-            "          relay crate and report back",
-            "          second line",
+            "          relay crate and report back…",
             "alice  unsupervised",
             "xerj  loaded",
             "everything  not loaded",
@@ -1600,6 +1618,45 @@ mod tests {
             assert!(text.contains(needle), "{needle} missing:\n{text}");
         }
         assert!(!text.contains("more"), "everything fits: {text}");
+        assert!(
+            !text.contains("second line"),
+            "a task keeps two rows: {text}"
+        );
+        assert!(!text.contains("summary"), "no summary yet: {text}");
+    }
+
+    #[test]
+    fn the_card_shows_the_session_summary_and_a_peers_summary_in_place_of_its_task() {
+        let mut app = card_app();
+        app.summary = Some("Adding session summaries to the card and its peers.".into());
+        app.peers[0].summary = Some("Fixing flaky relay tests.".into());
+        let card: Vec<String> = rows_of(&draw(&mut app, 120, 50))
+            .iter()
+            .map(|r| r.chars().skip(76).collect())
+            .collect();
+        let at = card
+            .iter()
+            .position(|r| r.contains(&format!("nudge {VERSION}")))
+            .unwrap();
+        assert!(
+            card[at + 1].contains("summary   Adding session summaries to"),
+            "{}",
+            card[at + 1]
+        );
+        assert!(
+            card[at + 2].contains("          the card and its peers."),
+            "{}",
+            card[at + 2]
+        );
+        let text = card.join("\n");
+        assert!(
+            text.contains("summary   Fixing flaky relay tests."),
+            "{text}"
+        );
+        assert!(
+            !text.contains("task "),
+            "the summary replaces the task: {text}"
+        );
     }
 
     #[test]

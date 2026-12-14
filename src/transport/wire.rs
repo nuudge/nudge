@@ -532,16 +532,27 @@ mod tests {
                 supervised: true,
                 session_id: Some("s1".into()),
                 task: None,
+                summary: Some("Fixing flaky tests.".into()),
             }],
         };
         assert_eq!(
             serde_json::to_string(&cap).unwrap(),
-            r#"{"Capabilities":{"commands":[{"name":"/model","usage":"u"}],"models":[{"id":"id1","label":"L1","context_window":200000}],"mcp":[{"name":"gitlab","description":"d","loaded":false}],"peers":[{"name":"child-ab12cd34","kind":"Agent","supervised":true,"session_id":"s1","task":null}]}}"#
+            r#"{"Capabilities":{"commands":[{"name":"/model","usage":"u"}],"models":[{"id":"id1","label":"L1","context_window":200000}],"mcp":[{"name":"gitlab","description":"d","loaded":false}],"peers":[{"name":"child-ab12cd34","kind":"Agent","supervised":true,"session_id":"s1","task":null,"summary":"Fixing flaky tests."}]}}"#
         );
     }
 
-    // Pinned for the Kotlin mirror (FramesTest). A frame without `auto` or `yolo` must
-    // still decode, as both off.
+    // A peer from an older daemon carries no summary.
+    #[test]
+    fn peer_info_without_summary_decodes() {
+        let peer: crate::core::events::PeerInfo = serde_json::from_str(
+            r#"{"name":"p","kind":"Agent","supervised":false,"session_id":null,"task":null}"#,
+        )
+        .unwrap();
+        assert_eq!(peer.summary, None);
+    }
+
+    // Pinned for the Kotlin mirror (FramesTest). A frame without `auto`, `yolo` or
+    // `summary` must still decode, with the modes off and no summary.
     #[test]
     fn session_info_wire_bytes() {
         use crate::core::ControllerEvent;
@@ -554,10 +565,11 @@ mod tests {
             session_name: None,
             auto: false,
             yolo: true,
+            summary: Some("Fixing the login bug.".into()),
         };
         assert_eq!(
             serde_json::to_string(&info).unwrap(),
-            r#"{"SessionInfo":{"model":"m","cwd":"/tmp","git_branch":null,"session_id":"id","session_name":null,"auto":false,"yolo":true}}"#
+            r#"{"SessionInfo":{"model":"m","cwd":"/tmp","git_branch":null,"session_id":"id","session_name":null,"auto":false,"yolo":true,"summary":"Fixing the login bug."}}"#
         );
 
         let legacy: ControllerEvent = serde_json::from_str(
@@ -569,6 +581,7 @@ mod tests {
             ControllerEvent::SessionInfo {
                 auto: false,
                 yolo: false,
+                summary: None,
                 ..
             }
         ));

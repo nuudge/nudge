@@ -274,6 +274,7 @@ fn mk_state(mode: SessionMode) -> SessionMeta {
         mode,
         name: None,
         branch: None,
+        summary: None,
     }
 }
 
@@ -4533,15 +4534,26 @@ async fn an_edge_queued_with_the_task_is_usable_from_the_first_request() {
 // Each request's system text and messages.
 type SeenRequests = Vec<(String, Vec<Message>)>;
 
-// Drops the peer's far end during the first request, so the edge closes mid-turn.
+// Drops the peer's far end during the first request, so the edge closes mid-turn, and
+// returns once the broker has noticed, as it does during a real request's latency.
 struct DisconnectingProvider {
     far_end: std::sync::Mutex<Option<mpsc::Receiver<UiEvent>>>,
+    peers: PeerSet,
     responses: std::sync::Mutex<Vec<Response>>,
     seen: std::sync::Arc<std::sync::Mutex<SeenRequests>>,
 }
 impl Provider for DisconnectingProvider {
     async fn complete(&self, req: &Request<'_>) -> Result<Response> {
-        self.far_end.lock().unwrap().take();
+        let dropped = self.far_end.lock().unwrap().take().is_some();
+        if dropped {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !self.peers.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the broker never noticed the dropped edge");
+        }
         let system = req.system.iter().map(|b| b.text.as_str()).collect();
         self.seen
             .lock()
@@ -4563,6 +4575,7 @@ async fn message_to_a_peer_gone_mid_turn_fails_and_the_peer_is_reaped() {
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let provider = DisconnectingProvider {
         far_end: std::sync::Mutex::new(Some(peer_ui)),
+        peers: peers.clone(),
         responses: std::sync::Mutex::new(vec![
             tool_use_response(
                 "MessagePeer",
@@ -5597,4 +5610,270 @@ async fn a_picker_for_a_detached_requester_is_dropped() {
 
     host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// A far side that drops only its ui half is noticed by the broker with no turn running.
+#[tokio::test]
+async fn an_idle_session_notices_a_peer_dropping_only_its_ui_half() {
+    let (host, mut ctrl, dir, _child_ev, child_ui) = live_with_child(FakeProvider).await;
+    drop(child_ui);
+
+    next_event(&mut ctrl, notice_with("[peer child-1] disconnected")).await;
+    match next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::Capabilities { .. })
+    })
+    .await
+    {
+        ControllerEvent::Capabilities { peers, .. } => assert!(peers.is_empty(), "{peers:?}"),
+        _ => unreachable!(),
+    }
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// Answers the agent at once; each summary request records its model, then waits for a
+// permit and replies "Summary <n>.".
+struct Summarizer {
+    models: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    entered: mpsc::UnboundedSender<()>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+}
+impl Provider for Summarizer {
+    async fn complete(&self, req: &Request<'_>) -> Result<Response> {
+        let is_summary = matches!(
+            req.messages[0].content.first(),
+            Some(ContentBlock::Text { text }) if text.contains("Summarize the session")
+        );
+        if !is_summary {
+            return Ok(end_turn_response("ok"));
+        }
+        let n = {
+            let mut models = self.models.lock().unwrap();
+            models.push(req.model.to_string());
+            models.len()
+        };
+        let _ = self.entered.send(());
+        self.permits.acquire().await?.forget();
+        Ok(end_turn_response(&format!("Summary {n}.")))
+    }
+    async fn count_tokens(&self, _req: &Request<'_>) -> Result<u64> {
+        Ok(0)
+    }
+}
+
+type SummaryModels = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+fn summarizer() -> (Summarizer, Gate, SummaryModels) {
+    let (entered_tx, entered) = mpsc::unbounded_channel();
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let models = SummaryModels::default();
+    (
+        Summarizer {
+            models: models.clone(),
+            entered: entered_tx,
+            permits: permits.clone(),
+        },
+        Gate { entered, permits },
+        models,
+    )
+}
+
+// A whole session that knows a Haiku model, resumed with `summary` over `seed`.
+async fn live_summaries(
+    provider: Summarizer,
+    summary: Option<&str>,
+    seed: Vec<ControllerEvent>,
+) -> (SessionHost, Controller, String, PathBuf) {
+    let (session, dir) = mk_session();
+    let id = session.id.clone();
+    let model = |id: &str| crate::core::events::ModelInfo {
+        id: id.into(),
+        label: id.into(),
+        context_window: None,
+    };
+    let host = SessionHost::spawn(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        ControlInit {
+            seed,
+            state: SessionMeta {
+                summary: summary.map(Into::into),
+                ..mk_state(SessionMode::Normal)
+            },
+            models: vec![model("claude-opus-4-6"), model("claude-haiku-4-5")],
+            ..mk_control(&dir, SessionMode::Normal)
+        },
+        Default::default(),
+    );
+    let ctrl = host.attach(ClientIdentity::human("h")).await.unwrap();
+    (host, ctrl, id, dir)
+}
+
+async fn say(ctrl: &mut Controller, text: &str) {
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: text.into() })
+        .await
+        .unwrap();
+    next_event(ctrl, |ev| matches!(ev, ControllerEvent::TurnComplete)).await;
+}
+
+async fn wait_secs(secs: u64) {
+    tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+}
+
+fn summary_info(want: &str) -> impl Fn(&ControllerEvent) -> bool + '_ {
+    move |ev| matches!(ev, ControllerEvent::SessionInfo { summary: Some(s), .. } if s == want)
+}
+
+// Neither a fresh idle session nor a resumed one whose summary covers its history asks.
+#[tokio::test(start_paused = true)]
+async fn no_summary_is_requested_without_new_text() {
+    let (provider, _gate, models) = summarizer();
+    let (host, _ctrl, _, dir) = live_summaries(provider, None, Vec::new()).await;
+    wait_secs(300).await;
+    assert!(models.lock().unwrap().is_empty());
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+
+    let (provider, _gate, models) = summarizer();
+    let seed = vec![ControllerEvent::UserMessage {
+        text: "fix the login bug".into(),
+        sender: "h".into(),
+        role: SenderRole::Supervisor,
+    }];
+    let (host, _ctrl, _, dir) = live_summaries(provider, Some("Fixing it."), seed).await;
+    wait_secs(300).await;
+    assert!(models.lock().unwrap().is_empty());
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// Ticks fall at 60 s, 120 s, … after the broker starts; waits are offset by 1 s from them.
+#[tokio::test(start_paused = true)]
+async fn the_summary_refreshes_at_most_once_a_minute_with_one_request_out() {
+    let (provider, mut gate, models) = summarizer();
+    let (host, mut ctrl, id, dir) = live_summaries(provider, None, Vec::new()).await;
+
+    say(&mut ctrl, "fix the login bug").await;
+    wait_secs(61).await;
+    gate.parked().await;
+    assert_eq!(*models.lock().unwrap(), ["claude-haiku-4-5"]);
+
+    say(&mut ctrl, "now the signup page").await;
+    wait_secs(120).await;
+    assert_eq!(models.lock().unwrap().len(), 1, "one request out at a time");
+
+    gate.release(1);
+    next_event(&mut ctrl, summary_info("Summary 1.")).await;
+    let store = SessionStore::open(&dir.join("nudge.db")).unwrap();
+    assert_eq!(store.summary(&id).unwrap().as_deref(), Some("Summary 1."));
+
+    // The text sent while the first request was out earns a second one at the next tick.
+    wait_secs(60).await;
+    gate.parked().await;
+    gate.release(1);
+    next_event(&mut ctrl, summary_info("Summary 2.")).await;
+
+    say(&mut ctrl, "and the logout button").await;
+    wait_secs(58).await;
+    assert_eq!(models.lock().unwrap().len(), 2, "rate-limited");
+    wait_secs(2).await;
+    gate.parked().await;
+    gate.release(1);
+    next_event(&mut ctrl, summary_info("Summary 3.")).await;
+
+    wait_secs(300).await;
+    assert_eq!(models.lock().unwrap().len(), 3, "nothing new to summarize");
+    assert_eq!(store.summary(&id).unwrap().as_deref(), Some("Summary 3."));
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_peers_summary_reaches_capabilities() {
+    let peers = PeerSet::default();
+    let (peer_ctrl, peer_ev, _peer_ui) = fake_peer();
+    peers.register(PeerRegistration::new(peer_ctrl, agent_who("worker")));
+    let (host, mut ctrl, dir) = live_peers(FakeProvider, peers, |_| None).await;
+
+    peer_ev
+        .send(ControllerEvent::SessionInfo {
+            model: "m".into(),
+            cwd: "/w".into(),
+            git_branch: None,
+            session_id: "w".into(),
+            session_name: None,
+            auto: false,
+            yolo: false,
+            summary: Some("Fixing flaky tests.".into()),
+        })
+        .unwrap();
+    next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::Capabilities { peers, .. }
+            if peers.len() == 1 && peers[0].summary.as_deref() == Some("Fixing flaky tests."))
+    })
+    .await;
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// A peer edge gets no replay, so it opens with the current state, summary included.
+#[tokio::test]
+async fn an_unreplayed_attach_starts_from_the_current_session_info() {
+    let (provider, _gate, _) = summarizer();
+    let (host, _ctrl, _, dir) =
+        live_summaries(provider, Some("Fixing the login bug."), Vec::new()).await;
+    let mut peer = host
+        .broker_handle()
+        .attach_live(
+            agent_who("p"),
+            crate::core::ClientProfile::agent(),
+            SenderRole::Peer,
+        )
+        .await
+        .unwrap();
+    match peer.events.try_recv() {
+        Ok(ControllerEvent::SessionInfo { summary, .. }) => {
+            assert_eq!(summary.as_deref(), Some("Fixing the login bug."))
+        }
+        other => panic!("expected the current SessionInfo, got {other:?}"),
+    }
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_connected_peers_stored_summary_shows_without_it_emitting_anything() {
+    let (provider, _gate, _) = summarizer();
+    let (child, _child_ctrl, _, child_dir) =
+        live_summaries(provider, Some("Fixing flaky tests."), Vec::new()).await;
+    let edge = child
+        .broker_handle()
+        .attach_live(
+            agent_who("parent"),
+            crate::core::ClientProfile::agent(),
+            SenderRole::Peer,
+        )
+        .await
+        .unwrap();
+    let peers = PeerSet::default();
+    peers.register(PeerRegistration::new(edge, agent_who("child")));
+    let (host, mut ctrl, dir) = live_peers(FakeProvider, peers, |_| None).await;
+
+    next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::Capabilities { peers, .. }
+            if peers.len() == 1 && peers[0].summary.as_deref() == Some("Fixing flaky tests."))
+    })
+    .await;
+
+    host.shutdown().await.unwrap();
+    child.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&child_dir).ok();
 }

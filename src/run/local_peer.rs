@@ -460,12 +460,11 @@ mod tests {
             .await
             .expect("the child registered its back edge")
             .unwrap();
-        assert!(
-            timeout(Duration::from_secs(5), edge.controller.events.recv())
-                .await
-                .expect("the dropped edge must close the connection")
-                .is_none()
-        );
+        timeout(Duration::from_secs(5), async {
+            while edge.controller.events.recv().await.is_some() {}
+        })
+        .await
+        .expect("the dropped edge must close the connection");
 
         serve.abort();
         child.task.abort();

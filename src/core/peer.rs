@@ -68,6 +68,8 @@ struct Peer {
     // Capped and drained per check-in, so supervision cost scales with check-ins,
     // not the peer's verbosity.
     recent: VecDeque<String>,
+    // From the peer's latest SessionInfo.
+    summary: Option<String>,
 }
 
 const RECENT_LINES_CAP: usize = 10;
@@ -147,8 +149,8 @@ struct PeerTable {
     // Identities of edges that dropped (not ones dismissed or replaced), so a reference
     // to a peer that went away reads as a disconnect rather than a wrong name.
     disconnected: Vec<ClientIdentity>,
-    // Event streams of new edges, until the broker's `PeerStreams` adopts them.
-    unclaimed: Vec<(PeerId, mpsc::UnboundedReceiver<ControllerEvent>)>,
+    // New edges, until the broker's `PeerStreams` adopts them.
+    unclaimed: Vec<(PeerId, Edge)>,
 }
 
 struct Shared {
@@ -208,7 +210,7 @@ impl PeerSet {
             match existing {
                 None => Registered::Added(table.insert(reg)),
                 Some((old, false)) if reg.supervised || reg.spawner => {
-                    table.peers.remove(&old);
+                    table.drop_edge(old);
                     Registered::Replaced(table.insert(reg))
                 }
                 Some((old, _)) => return Registered::Rejected(old),
@@ -272,6 +274,18 @@ impl PeerSet {
             .unwrap_or_default()
     }
 
+    // A change counts as a roster change, so Capabilities carries it to clients.
+    pub fn set_summary(&self, id: PeerId, summary: Option<String>) {
+        let changed = self
+            .lock()
+            .peers
+            .get_mut(&id)
+            .is_some_and(|p| std::mem::replace(&mut p.summary, summary.clone()) != summary);
+        if changed {
+            self.roster_changed();
+        }
+    }
+
     pub async fn drive(&self, id: PeerId, ev: UiEvent) -> anyhow::Result<()> {
         let ui_tx = self.lock().peers.get(&id).map(|p| p.ui_tx.clone());
         let sent = match ui_tx {
@@ -284,28 +298,12 @@ impl PeerSet {
         Ok(())
     }
 
-    // A far side can drop only its ui half, which the event stream never reports.
-    // Returns the reaped names.
-    pub fn reap_closed(&self) -> Vec<String> {
-        let closed: Vec<PeerId> = self
-            .lock()
-            .peers
-            .iter()
-            .filter(|(_, p)| p.ui_tx.is_closed())
-            .map(|(id, _)| *id)
-            .collect();
-        closed
-            .into_iter()
-            .filter_map(|id| self.disconnect(id))
-            .collect()
-    }
-
     // For an edge whose far side went away; returns its name, or `None` if the edge was
     // already gone (dismissed, replaced or reaped).
     pub fn disconnect(&self, id: PeerId) -> Option<String> {
         let who = {
             let mut table = self.lock();
-            let who = table.peers.remove(&id)?.who;
+            let who = table.drop_edge(id)?.who;
             table.disconnected.push(who.clone());
             who
         };
@@ -315,7 +313,7 @@ impl PeerSet {
     }
 
     pub fn remove(&self, id: PeerId) {
-        if self.lock().peers.remove(&id).is_some() {
+        if self.lock().drop_edge(id).is_some() {
             self.roster_changed();
         }
     }
@@ -381,6 +379,7 @@ impl PeerSet {
                 supervised: p.supervised,
                 session_id: p.who.session_id.clone(),
                 task: p.who.task.clone(),
+                summary: p.summary.clone(),
             })
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -401,6 +400,13 @@ impl PeerSet {
 }
 
 impl PeerTable {
+    // An unadopted edge's `ui_closed` clone must go too, or the far side never sees the
+    // edge drop.
+    fn drop_edge(&mut self, id: PeerId) -> Option<Peer> {
+        self.unclaimed.retain(|(unclaimed, _)| *unclaimed != id);
+        self.peers.remove(&id)
+    }
+
     fn insert(&mut self, reg: PeerRegistration) -> PeerId {
         self.disconnected.retain(|gone| {
             gone.name != reg.who.name
@@ -408,6 +414,7 @@ impl PeerTable {
         });
         let id = self.next_id;
         self.next_id += 1;
+        let ui_closed = reg.controller.ui_tx.clone();
         self.peers.insert(
             id,
             Peer {
@@ -416,23 +423,38 @@ impl PeerTable {
                 supervised: reg.supervised,
                 spawner: reg.spawner,
                 recent: VecDeque::new(),
+                summary: None,
             },
         );
-        self.unclaimed.push((id, reg.controller.events));
+        self.unclaimed.push((
+            id,
+            Edge {
+                events: reg.controller.events,
+                ui_closed,
+            },
+        ));
         id
     }
 }
 
 pub(crate) enum PeerSignal {
-    // `None`: that edge's stream closed.
+    // `None`: that edge closed, either half.
     Event(PeerId, Option<ControllerEvent>),
     RosterChanged,
 }
 
-// Every edge's event stream, read by the broker whatever the loop is doing.
+// What the broker watches on one edge. The far side can drop just its ui half, which
+// the event stream alone never reports, so the ui sender is watched too.
+struct Edge {
+    events: mpsc::UnboundedReceiver<ControllerEvent>,
+    ui_closed: mpsc::Sender<UiEvent>,
+}
+
+// Every edge's event stream, read by the broker whatever the loop is doing. Dropping an
+// edge here also drops its `ui_closed` clone, so a removed peer is pruned at once.
 pub(crate) struct PeerStreams {
     peers: PeerSet,
-    streams: HashMap<PeerId, mpsc::UnboundedReceiver<ControllerEvent>>,
+    streams: HashMap<PeerId, Edge>,
     version: watch::Receiver<u64>,
 }
 
@@ -484,15 +506,19 @@ impl PeerStreams {
 }
 
 // Pends forever when empty (`select_all` panics on an empty iterator).
-async fn recv_any(
-    streams: &mut HashMap<PeerId, mpsc::UnboundedReceiver<ControllerEvent>>,
-) -> (PeerId, Option<ControllerEvent>) {
+async fn recv_any(streams: &mut HashMap<PeerId, Edge>) -> (PeerId, Option<ControllerEvent>) {
     if streams.is_empty() {
         std::future::pending().await
     } else {
-        let futures = streams.iter_mut().map(|(id, rx)| {
+        let futures = streams.iter_mut().map(|(id, edge)| {
             let id = *id;
-            Box::pin(async move { (id, rx.recv().await) })
+            Box::pin(async move {
+                let ev = tokio::select! {
+                    ev = edge.events.recv() => ev,
+                    () = edge.ui_closed.closed() => None,
+                };
+                (id, ev)
+            })
         });
         let ((id, ev), _idx, _rest) = futures::future::select_all(futures).await;
         (id, ev)

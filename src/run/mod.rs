@@ -37,7 +37,7 @@ pub async fn host(cli: Cli) -> Result<()> {
     if cli.daemon && !cli.local && config.relay.is_none() {
         anyhow::bail!("--daemon serves the relay too: set NUDGE_RELAY, or pass --local");
     }
-    let (session, entries, dropped, added, name, session_mode) = match &cli.resume {
+    let (session, entries, dropped, added, name, session_mode, summary) = match &cli.resume {
         None => (
             coding::open_new()?,
             Vec::new(),
@@ -45,10 +45,13 @@ pub async fn host(cli: Cli) -> Result<()> {
             0,
             None,
             SessionMode::Normal,
+            None,
         ),
         Some(id) => {
             let r = coding::open_resume(id)?;
-            (r.session, r.entries, r.dropped, r.added, r.name, r.mode)
+            (
+                r.session, r.entries, r.dropped, r.added, r.name, r.mode, r.summary,
+            )
         }
     };
 
@@ -164,6 +167,7 @@ pub async fn host(cli: Cli) -> Result<()> {
         mode: session_mode,
         name,
         branch: backend.git_branch(),
+        summary,
     };
 
     // Front-ends rebuild history purely from the replayed event stream; the
@@ -182,6 +186,7 @@ pub async fn host(cli: Cli) -> Result<()> {
             session_name: state.name.clone(),
             auto: state.mode == SessionMode::Auto,
             yolo: state.mode == SessionMode::Yolo,
+            summary: state.summary.clone(),
         },
     );
     seed.insert(
