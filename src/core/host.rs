@@ -13,7 +13,7 @@ use super::agent::supervision::{
 };
 use super::agent::{AgentConfig, AgentIo, Backend, LoopInput, run_agent};
 use super::control::{
-    ControlInit, ControlPlane, Outcome, ask_with, pre_approves_permissions, requests_session_picker,
+    ControlInit, ControlParts, ControlPlane, Outcome, ask_with, pre_approves_permissions,
 };
 use super::events::{AgentEvent, ControllerEvent, SenderRole, UiEvent};
 use super::identity::{Author, ClientIdentity, ClientKind};
@@ -142,17 +142,20 @@ impl SessionHost {
         let multi_driver = Arc::new(AtomicBool::new(false));
         let provider = Arc::new(provider);
         let (state_tx, state_rx) = watch::channel(control.state);
-        let (plane, outcomes) = ControlPlane::new(
-            state_tx,
-            control.store,
-            control.mcp,
-            control.models,
-            peers.initial_peers.clone(),
-            session.id.clone(),
-            session.cwd.clone(),
-            peers.factory.is_some(),
-            ask_with(provider.clone()),
-        );
+        let (plane, outcomes) = ControlPlane::new(ControlParts {
+            state: state_tx,
+            store: control.store,
+            mcp: control.mcp,
+            models: control.models,
+            peers: peers.initial_peers.clone(),
+            dialer: peers.dialer,
+            lister: peers.lister,
+            self_handle: self_handle.clone(),
+            session_id: session.id.clone(),
+            cwd: session.cwd.clone(),
+            can_spawn: peers.factory.is_some(),
+            ask: ask_with(provider.clone()),
+        });
         let (checkins, checkin_rx) = mpsc::unbounded_channel();
         let broker_peers = BrokerPeers {
             set: peers.initial_peers.clone(),
@@ -173,8 +176,6 @@ impl SessionHost {
                 agent_tx: loop_agent_tx,
                 peers: peers.initial_peers,
                 peer_factory: peers.factory,
-                peer_dialer: peers.dialer,
-                session_lister: peers.lister,
                 self_handle,
                 multi_driver: multi_driver.clone(),
                 state: state_rx,
@@ -456,7 +457,6 @@ fn translate(ev: AgentEvent, pending: &mut HashMap<String, PendingPrompt>) -> Co
             warn!(message = %message, "error sent to controllers");
             ControllerEvent::Error { message }
         }
-        AgentEvent::SessionPicker { sessions } => ControllerEvent::SessionPicker { sessions },
         AgentEvent::GitBranch { .. } => {
             unreachable!("the broker applies it to session state")
         }
@@ -597,9 +597,6 @@ async fn broker(
     }
     let mut buffer: Vec<ControllerEvent> = seed;
     let mut pending: HashMap<String, PendingPrompt> = HashMap::new();
-    // The loop takes commands in the order they're forwarded and answers each bare
-    // `/connect-peer` with exactly one SessionPicker, so replies pop in order.
-    let mut picker_requesters: std::collections::VecDeque<ControllerId> = Default::default();
     let (answerers, _) = watch::channel(0usize);
 
     loop {
@@ -666,26 +663,29 @@ async fn broker(
                             record(translate(ev, &mut pending), &mut buffer, &mut attached);
                         }
                     }
-                    Some(ev) => match translate(ev, &mut pending) {
-                        // An empty list is reported by the loop's Notice instead.
-                        ControllerEvent::SessionPicker { sessions } => {
-                            let requester = picker_requesters.pop_front();
-                            if let Some(c) = requester.and_then(|id| attached.get(&id))
-                                && !sessions.is_empty()
-                            {
-                                let _ = c.event_tx.send(ControllerEvent::SessionPicker { sessions });
-                            }
-                        }
-                        cev => record(cev, &mut buffer, &mut attached),
-                    },
+                    Some(ev) => record(translate(ev, &mut pending), &mut buffer, &mut attached),
                     None => return,
                 }
             }
-            Some(outcome) = outcomes.recv() => {
-                for ev in control.apply(outcome) {
-                    record(translate(ev, &mut pending), &mut buffer, &mut attached);
+            Some(outcome) = outcomes.recv() => match outcome {
+                // Only the controller that typed the bare `/connect-peer` gets the picker.
+                Outcome::Picker { requester, sessions } => {
+                    let (notice, sessions) = control.picker(sessions);
+                    if let Some(ev) = notice {
+                        record(translate(ev, &mut pending), &mut buffer, &mut attached);
+                    }
+                    if let Some(c) = attached.get(&requester)
+                        && !sessions.is_empty()
+                    {
+                        let _ = c.event_tx.send(ControllerEvent::SessionPicker { sessions });
+                    }
                 }
-            }
+                outcome => {
+                    for ev in control.apply(outcome) {
+                        record(translate(ev, &mut pending), &mut buffer, &mut attached);
+                    }
+                }
+            },
             signal = peers.streams.next() => match signal {
                 PeerSignal::RosterChanged => {
                     record(translate(control.capabilities(), &mut pending), &mut buffer, &mut attached);
@@ -792,17 +792,9 @@ async fn broker(
                             if let Some(c) = attached.get(&id) {
                                 refuse(c, "commands are not permitted for this client");
                             }
-                        } else if let Some(events) = control.command(&line, &buffer) {
-                            for ev in events {
-                                record(translate(ev, &mut pending), &mut buffer, &mut attached);
-                            }
                         } else {
-                            let author = attached.get(&id).map(ControllerChannels::author);
-                            let picker = requests_session_picker(&line);
-                            if loop_ui_tx.send((author, UiEvent::Command { line })).is_ok()
-                                && picker
-                            {
-                                picker_requesters.push_back(id);
+                            for ev in control.command(&line, &buffer, id) {
+                                record(translate(ev, &mut pending), &mut buffer, &mut attached);
                             }
                         }
                     }
@@ -845,6 +837,15 @@ pub(crate) struct BareBroker {
 // derived rename falls back.
 #[cfg(test)]
 pub(crate) fn spawn_bare_broker(seed: Vec<ControllerEvent>) -> BareBroker {
+    spawn_listing_broker(seed, None)
+}
+
+// As `spawn_bare_broker`, with `lister` answering a bare `/connect-peer`.
+#[cfg(test)]
+pub(crate) fn spawn_listing_broker(
+    seed: Vec<ControllerEvent>,
+    lister: Option<super::peer::SessionLister>,
+) -> BareBroker {
     use super::control::{McpControl, SessionMeta};
     use super::events::McpServerInfo;
     use super::session::SessionMode;
@@ -885,17 +886,22 @@ pub(crate) fn spawn_bare_broker(seed: Vec<ControllerEvent>) -> BareBroker {
         branch: None,
     });
     let peers = PeerSet::default();
-    let (control, outcomes) = ControlPlane::new(
+    let (control, outcomes) = ControlPlane::new(ControlParts {
         state,
         store,
-        Arc::new(NoMcp),
-        Vec::new(),
-        peers.clone(),
-        "bare".into(),
-        "/bare".into(),
-        false,
-        Arc::new(|_, _| Box::pin(async { anyhow::bail!("a bare broker has no model") })),
-    );
+        mcp: Arc::new(NoMcp),
+        models: Vec::new(),
+        peers: peers.clone(),
+        dialer: None,
+        lister,
+        self_handle: BrokerHandle {
+            ctl_tx: ctl_tx.clone(),
+        },
+        session_id: "bare".into(),
+        cwd: "/bare".into(),
+        can_spawn: false,
+        ask: Arc::new(|_, _| Box::pin(async { anyhow::bail!("a bare broker has no model") })),
+    });
     let task = tokio::spawn(broker(
         loop_ui_tx,
         loop_agent_rx,
@@ -923,149 +929,6 @@ pub(crate) fn spawn_bare_broker(seed: Vec<ControllerEvent>) -> BareBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn picker_of(id: &str) -> AgentEvent {
-        AgentEvent::SessionPicker {
-            sessions: vec![crate::core::events::SessionChoice {
-                id: id.into(),
-                name: None,
-                live: true,
-                turns: 0,
-                last_activity: 0,
-                connected: false,
-            }],
-        }
-    }
-
-    // A command is forwarded before the next one is sent, fixing the request order.
-    async fn request_picker(bb: &mut BareBroker, ctrl: &Controller) {
-        ctrl.ui_tx
-            .send(UiEvent::Command {
-                line: "/connect-peer".into(),
-            })
-            .await
-            .unwrap();
-        let (_, ev) = bb.loop_ui_rx.recv().await.unwrap();
-        assert!(matches!(ev, UiEvent::Command { .. }));
-    }
-
-    // The marker is broadcast after the replies, so everything before it is what each
-    // controller was sent.
-    async fn events_until_marker(ctrl: &mut Controller) -> Vec<ControllerEvent> {
-        let mut seen = Vec::new();
-        loop {
-            match tokio::time::timeout(std::time::Duration::from_secs(5), ctrl.events.recv())
-                .await
-                .expect("marker never arrived")
-                .unwrap()
-            {
-                ControllerEvent::AssistantText { text } if text == "marker" => return seen,
-                ev => seen.push(ev),
-            }
-        }
-    }
-
-    fn picked(events: &[ControllerEvent]) -> Vec<String> {
-        events
-            .iter()
-            .filter_map(|ev| match ev {
-                ControllerEvent::SessionPicker { sessions } => Some(sessions[0].id.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn session_picker_replies_reach_only_their_requester_and_are_never_replayed() {
-        let mut bb = spawn_bare_broker(Vec::new());
-        let human = |n: &str| ClientIdentity::human(n);
-        let mut a = bb
-            .handle
-            .attach_as(human("a"), ClientProfile::human())
-            .await
-            .unwrap();
-        let mut b = bb
-            .handle
-            .attach_as(human("b"), ClientProfile::human())
-            .await
-            .unwrap();
-        let mut watcher = bb
-            .handle
-            .attach_as(human("w"), ClientProfile::watch_only())
-            .await
-            .unwrap();
-        let gone = bb
-            .handle
-            .attach_as(human("g"), ClientProfile::human())
-            .await
-            .unwrap();
-
-        request_picker(&mut bb, &a).await;
-        request_picker(&mut bb, &gone).await;
-        request_picker(&mut bb, &b).await;
-        drop(gone);
-        for ev in [
-            picker_of("for-a"),
-            picker_of("for-gone"),
-            picker_of("for-b"),
-        ] {
-            bb.agent_tx.send(ev).await.unwrap();
-        }
-        bb.agent_tx
-            .send(AgentEvent::AssistantText {
-                text: "marker".into(),
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(picked(&events_until_marker(&mut a).await), ["for-a"]);
-        assert_eq!(picked(&events_until_marker(&mut b).await), ["for-b"]);
-        assert!(picked(&events_until_marker(&mut watcher).await).is_empty());
-
-        let mut later = bb
-            .handle
-            .attach_as(human("later"), ClientProfile::human())
-            .await
-            .unwrap();
-        assert!(picked(&events_until_marker(&mut later).await).is_empty());
-        bb.task.abort();
-    }
-
-    #[tokio::test]
-    async fn a_refused_command_queues_no_picker_request() {
-        let mut bb = spawn_bare_broker(Vec::new());
-        let mut watcher = bb
-            .handle
-            .attach_as(ClientIdentity::human("w"), ClientProfile::watch_only())
-            .await
-            .unwrap();
-        let mut a = bb
-            .handle
-            .attach_as(ClientIdentity::human("a"), ClientProfile::human())
-            .await
-            .unwrap();
-        watcher
-            .ui_tx
-            .send(UiEvent::Command {
-                line: "/connect-peer".into(),
-            })
-            .await
-            .unwrap();
-        match watcher.events.recv().await {
-            Some(ControllerEvent::Notice { text }) => assert!(text.contains("not permitted")),
-            other => panic!("expected the refusal, got {other:?}"),
-        }
-        request_picker(&mut bb, &a).await;
-        bb.agent_tx.send(picker_of("for-a")).await.unwrap();
-        bb.agent_tx
-            .send(AgentEvent::AssistantText {
-                text: "marker".into(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(picked(&events_until_marker(&mut a).await), ["for-a"]);
-        bb.task.abort();
-    }
 
     async fn try_attach(
         ctl_tx: &mpsc::UnboundedSender<HostCommand>,
@@ -1399,14 +1262,13 @@ mod tests {
         let BareBroker {
             handle,
             agent_tx: _agent_tx,
-            mut loop_ui_rx,
             task: broker_task,
             ..
         } = spawn_bare_broker(Vec::new());
         let ctl_tx = handle.ctl_tx;
 
         let (mut agent, a_ui) = try_attach_agent(&ctl_tx).await;
-        let (_human, h_ui) = try_attach(&ctl_tx).await;
+        let (mut human, h_ui) = try_attach(&ctl_tx).await;
 
         a_ui.send(UiEvent::Command {
             line: "/model x".into(),
@@ -1423,9 +1285,9 @@ mod tests {
         })
         .await
         .unwrap();
-        match loop_ui_rx.recv().await {
-            Some((_, UiEvent::Command { line })) => assert_eq!(line, "/peers"),
-            other => panic!("loop expected human Command, got {other:?}"),
+        match human.recv().await {
+            Some(ControllerEvent::Notice { text }) => assert_eq!(text, "no peers held"),
+            other => panic!("human expected the /peers answer, got {other:?}"),
         }
 
         ctl_tx.send(HostCommand::Quit).unwrap();
@@ -1438,7 +1300,6 @@ mod tests {
         let BareBroker {
             handle,
             agent_tx: _agent_tx,
-            mut loop_ui_rx,
             task: broker_task,
             ..
         } = spawn_bare_broker(Vec::new());
@@ -1456,14 +1317,15 @@ mod tests {
             Some(ControllerEvent::Notice { text }) => assert!(text.contains("not permitted")),
             other => panic!("peer expected refusal Notice, got {other:?}"),
         }
+        // Notices are withheld from agents, so the human observes the peer's accepted command.
         p_ui.send(UiEvent::Command {
             line: "/peers".into(),
         })
         .await
         .unwrap();
-        match loop_ui_rx.recv().await {
-            Some((_, UiEvent::Command { line })) => assert_eq!(line, "/peers"),
-            other => panic!("loop expected the peer's /peers, got {other:?}"),
+        match human.recv().await {
+            Some(ControllerEvent::Notice { text }) => assert_eq!(text, "no peers held"),
+            other => panic!("expected the peer's /peers answered, got {other:?}"),
         }
 
         // The control plane answers; a bare broker can't spawn, which still proves the

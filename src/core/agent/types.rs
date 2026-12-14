@@ -7,7 +7,7 @@ use crate::core::control::SessionMeta;
 use crate::core::events::{AgentEvent, UiEvent};
 use crate::core::host::BrokerHandle;
 use crate::core::identity::Author;
-use crate::core::peer::{PeerDialer, PeerFactory, PeerSet, SessionLister};
+use crate::core::peer::{PeerFactory, PeerSet};
 use crate::llm::SystemBlock;
 
 use super::supervision::CheckIn;
@@ -60,12 +60,7 @@ pub struct AgentIo {
     pub peers: PeerSet,
     // None = this agent may not spawn.
     pub peer_factory: Option<PeerFactory>,
-    // None = this session may not dial peers (e.g. a spawned child). The dial runs
-    // spawned so the loop never blocks; the edge returns via the broker's registrar.
-    pub peer_dialer: Option<PeerDialer>,
-    // None = no session picker; set alongside `peer_dialer`.
-    pub session_lister: Option<SessionLister>,
-    // This agent's own broker, so a spawned or dialed peer can attach back.
+    // This agent's own broker, so a spawned peer can attach back.
     pub self_handle: BrokerHandle,
     // Sticky: set once two distinct driving senders have connected.
     pub multi_driver: std::sync::Arc<std::sync::atomic::AtomicBool>,

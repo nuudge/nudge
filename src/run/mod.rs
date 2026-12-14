@@ -457,10 +457,12 @@ mod tests {
         bb.task.abort();
     }
 
+    // A bare broker can't dial, so its answer proves the command arrived; the command
+    // itself is never echoed to other controllers.
     #[tokio::test]
-    async fn startup_connect_reaches_the_loop_as_a_command_and_is_not_echoed() {
+    async fn startup_connect_arrives_as_a_command_and_is_not_echoed() {
         use std::time::Duration;
-        let mut bb = core::host::spawn_bare_broker(Vec::new());
+        let bb = core::host::spawn_bare_broker(Vec::new());
         let mut watcher = bb
             .handle
             .attach_as(
@@ -472,17 +474,17 @@ mod tests {
 
         request_connect(&bb.handle, ClientIdentity::human("me"), "nudge:secret").await;
 
-        match tokio::time::timeout(Duration::from_secs(5), bb.loop_ui_rx.recv()).await {
-            Ok(Some((_, core::UiEvent::Command { line }))) => {
-                assert_eq!(line, "/connect-peer nudge:secret")
+        match tokio::time::timeout(Duration::from_secs(5), watcher.events.recv()).await {
+            Ok(Some(core::ControllerEvent::Notice { text })) => {
+                assert_eq!(text, "peer connections are not available in this session")
             }
-            other => panic!("expected the /connect-peer command, got {other:?}"),
+            other => panic!("expected the /connect-peer answer, got {other:?}"),
         }
         assert!(
             tokio::time::timeout(Duration::from_millis(200), watcher.events.recv())
                 .await
                 .is_err(),
-            "the command must not reach other controllers"
+            "nothing else reaches other controllers"
         );
         bb.task.abort();
     }

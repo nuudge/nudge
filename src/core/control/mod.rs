@@ -5,8 +5,12 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch};
 
-use crate::core::events::{AgentEvent, ControllerEvent, McpServerInfo, ModelInfo};
-use crate::core::peer::PeerSet;
+use crate::core::events::{
+    AgentEvent, ControllerEvent, McpServerInfo, ModelInfo, PeerInfo, SessionChoice,
+};
+use crate::core::host::BrokerHandle;
+use crate::core::identity::ClientKind;
+use crate::core::peer::{PeerDialer, PeerSet, SessionLister};
 use crate::core::session::{SessionMode, tilde_path};
 use crate::core::store::SessionStore;
 use crate::llm::{ContentBlock, Message, Provider, Request, Response};
@@ -15,8 +19,8 @@ pub(crate) mod command;
 mod naming;
 
 pub use command::command_catalog;
+pub(crate) use command::pre_approves_permissions;
 use command::{Command, McpCommand};
-pub(crate) use command::{pre_approves_permissions, requests_session_picker};
 use naming::{fallback_name, short_id, title_from_response, title_prompt};
 
 // What a session is, apart from its conversation (its lifecycle is `store::SessionState`).
@@ -96,6 +100,30 @@ pub(crate) enum Outcome {
     // Raised by the work while it runs, e.g. an OAuth authorize URL.
     Event(AgentEvent),
     McpLoaded(String),
+    // A bare `/connect-peer`'s session list, for the controller that asked.
+    Picker {
+        requester: u64,
+        sessions: anyhow::Result<Vec<SessionChoice>>,
+    },
+}
+
+pub(crate) struct ControlParts {
+    pub state: watch::Sender<SessionMeta>,
+    pub store: SessionStore,
+    pub mcp: Arc<dyn McpControl>,
+    pub models: Vec<ModelInfo>,
+    pub peers: PeerSet,
+    // None = this session may not dial peers (e.g. a spawned child).
+    pub dialer: Option<PeerDialer>,
+    // None = no session picker; set alongside `dialer`.
+    pub lister: Option<SessionLister>,
+    // This session's own broker, so a dialed peer can attach back.
+    pub self_handle: BrokerHandle,
+    pub session_id: String,
+    pub cwd: PathBuf,
+    // Auto and yolo mode delegate through Spawn, so a session that can't spawn can't use either.
+    pub can_spawn: bool,
+    pub ask: Ask,
 }
 
 pub(crate) struct ControlPlane {
@@ -104,50 +132,45 @@ pub(crate) struct ControlPlane {
     mcp: Arc<dyn McpControl>,
     models: Vec<ModelInfo>,
     peers: PeerSet,
+    dialer: Option<PeerDialer>,
+    lister: Option<Arc<SessionLister>>,
+    self_handle: BrokerHandle,
     session_id: String,
     cwd: PathBuf,
-    // Auto and yolo mode delegate through Spawn, so a session that can't spawn can't use either.
     can_spawn: bool,
     ask: Ask,
     outcomes: mpsc::UnboundedSender<Outcome>,
 }
 
 impl ControlPlane {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        state: watch::Sender<SessionMeta>,
-        store: SessionStore,
-        mcp: Arc<dyn McpControl>,
-        models: Vec<ModelInfo>,
-        peers: PeerSet,
-        session_id: String,
-        cwd: PathBuf,
-        can_spawn: bool,
-        ask: Ask,
-    ) -> (Self, mpsc::UnboundedReceiver<Outcome>) {
+    pub(crate) fn new(parts: ControlParts) -> (Self, mpsc::UnboundedReceiver<Outcome>) {
         let (outcomes, outcomes_rx) = mpsc::unbounded_channel();
         let plane = Self {
-            state,
-            store,
-            mcp,
-            models,
-            peers,
-            session_id,
-            cwd,
-            can_spawn,
-            ask,
+            state: parts.state,
+            store: parts.store,
+            mcp: parts.mcp,
+            models: parts.models,
+            peers: parts.peers,
+            dialer: parts.dialer,
+            lister: parts.lister.map(Arc::new),
+            self_handle: parts.self_handle,
+            session_id: parts.session_id,
+            cwd: parts.cwd,
+            can_spawn: parts.can_spawn,
+            ask: parts.ask,
             outcomes,
         };
         (plane, outcomes_rx)
     }
 
-    // `None`: not a control-plane command, so it goes to the loop.
+    // Every command is answered here; `requester` gets a bare `/connect-peer`'s picker.
     pub(crate) fn command(
         &self,
         line: &str,
         history: &[ControllerEvent],
-    ) -> Option<Vec<AgentEvent>> {
-        Some(match command::parse(line) {
+        requester: u64,
+    ) -> Vec<AgentEvent> {
+        match command::parse(line) {
             Command::Auto => self.toggle(SessionMode::Auto, "auto"),
             Command::Yolo => self.toggle(SessionMode::Yolo, "yolo"),
             Command::SetModel(model) => self.update(|s| s.model = model).into_iter().collect(),
@@ -164,8 +187,78 @@ impl ControlPlane {
                 self.load_mcp(name);
                 Vec::new()
             }
-            _ => return None,
-        })
+            // Lists each peer's task, a message body, so it isn't logged.
+            Command::Peers => vec![AgentEvent::Notice {
+                log: false,
+                text: peer_listing(&self.peers.infos()),
+            }],
+            Command::ConnectPeer(target) if target.is_empty() => self.list_sessions(requester),
+            Command::ConnectPeer(target) => self.dial(target),
+            Command::Unknown(cmd) => vec![notice(format!("unknown command: {cmd}"))],
+        }
+    }
+
+    // The lister reads the store and probes each session's socket, so it runs off the broker.
+    fn list_sessions(&self, requester: u64) -> Vec<AgentEvent> {
+        let Some(lister) = self.lister.clone() else {
+            return vec![notice(
+                "peer connections are not available in this session".into(),
+            )];
+        };
+        let outcomes = self.outcomes.clone();
+        tokio::spawn(async move {
+            let sessions = lister().await;
+            let _ = outcomes.send(Outcome::Picker {
+                requester,
+                sessions,
+            });
+        });
+        Vec::new()
+    }
+
+    // The edge arrives through the broker's registrar once the dial completes.
+    fn dial(&self, target: String) -> Vec<AgentEvent> {
+        let Some(dialer) = &self.dialer else {
+            return vec![notice(
+                "peer connections are not available in this session".into(),
+            )];
+        };
+        let dialing = dialer(target, self.self_handle.clone());
+        let outcomes = self.outcomes.clone();
+        tokio::spawn(async move {
+            if let Err(e) = dialing.await {
+                let _ = outcomes.send(Outcome::Event(notice(format!(
+                    "could not connect to peer: {e:#}"
+                ))));
+            }
+        });
+        vec![notice("connecting to peer…".into())]
+    }
+
+    // The sessions to offer, other than this one, marked when already held. An empty list
+    // is reported by the notice instead.
+    pub(crate) fn picker(
+        &self,
+        sessions: anyhow::Result<Vec<SessionChoice>>,
+    ) -> (Option<AgentEvent>, Vec<SessionChoice>) {
+        let mut sessions = match sessions {
+            Ok(sessions) => sessions,
+            Err(e) => return (Some(notice(format!("{e:#}"))), Vec::new()),
+        };
+        let held: std::collections::HashSet<String> = self
+            .peers
+            .infos()
+            .into_iter()
+            .filter_map(|p| p.session_id)
+            .collect();
+        sessions.retain(|c| c.id != self.session_id);
+        for c in &mut sessions {
+            c.connected = held.contains(&c.id);
+        }
+        let notice = sessions
+            .is_empty()
+            .then(|| notice("no other sessions in this directory".into()));
+        (notice, sessions)
     }
 
     pub(crate) fn apply(&self, outcome: Outcome) -> Vec<AgentEvent> {
@@ -173,6 +266,7 @@ impl ControlPlane {
             Outcome::Named { name, branch } => self.finish_rename(name, branch),
             Outcome::Event(ev) => vec![ev],
             Outcome::McpLoaded(text) => vec![notice(text), self.capabilities()],
+            Outcome::Picker { .. } => unreachable!("the broker routes it to its requester"),
         }
     }
 
@@ -306,4 +400,33 @@ impl ControlPlane {
 
 fn notice(text: String) -> AgentEvent {
     AgentEvent::Notice { log: true, text }
+}
+
+fn peer_listing(infos: &[PeerInfo]) -> String {
+    if infos.is_empty() {
+        return "no peers held".to_string();
+    }
+    let mut lines = vec!["peers:".to_string()];
+    for p in infos {
+        let kind = match p.kind {
+            ClientKind::Agent => "agent",
+            ClientKind::Human => "human",
+        };
+        let role = if p.supervised {
+            "supervised"
+        } else {
+            "unsupervised"
+        };
+        let mut line = format!("- {} ({kind}, {role})", p.name);
+        if let Some(id) = &p.session_id {
+            line.push_str(&format!(" — session {id}"));
+        }
+        if let Some(task) = &p.task {
+            let t: String = task.chars().take(80).collect();
+            let ellipsis = if t.len() < task.len() { "…" } else { "" };
+            line.push_str(&format!(" — task: {t}{ellipsis}"));
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
 }

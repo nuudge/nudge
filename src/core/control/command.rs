@@ -57,12 +57,6 @@ pub(crate) fn pre_approves_permissions(line: &str) -> bool {
     matches!(parse(line), Command::Auto | Command::Yolo)
 }
 
-// A bare `/connect-peer` gets a picker sent only to the controller that typed it, so
-// the broker records who asked.
-pub(crate) fn requests_session_picker(line: &str) -> bool {
-    matches!(parse(line), Command::ConnectPeer(target) if target.is_empty())
-}
-
 pub fn command_catalog() -> Vec<CommandInfo> {
     vec![
         CommandInfo {
@@ -129,12 +123,5 @@ mod tests {
         assert!(!pre_approves_permissions("/yolomode"));
         assert!(command_catalog().iter().any(|c| c.name == "/auto"));
         assert!(command_catalog().iter().any(|c| c.name == "/yolo"));
-    }
-
-    #[test]
-    fn only_a_bare_connect_peer_requests_the_picker() {
-        assert!(requests_session_picker(" /connect-peer  "));
-        assert!(!requests_session_picker("/connect-peer worker"));
-        assert!(!requests_session_picker("/peers"));
     }
 }

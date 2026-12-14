@@ -334,8 +334,6 @@ fn mk_io(
         agent_tx,
         peers,
         peer_factory: None,
-        peer_dialer: None,
-        session_lister: None,
         self_handle: crate::core::host::spawn_bare_broker(Vec::new()).handle,
         multi_driver: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         state: fixed_state(SessionMode::Normal),
@@ -2356,31 +2354,14 @@ async fn tool_call_cut_off_by_max_tokens_gets_an_error_result_and_the_turn_conti
 
 #[tokio::test]
 async fn peers_command_reports_the_roster() {
-    let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let peers = PeerSet::default();
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
-    let task = tokio::spawn(run_agent(
-        mk_cfg(),
-        FakeProvider,
-        FakeBackend,
-        session,
-        Vec::new(),
-        mk_io(ui_rx, agent_tx, peers, None),
-    ));
+    let (host, mut ctrl, dir) = live_peers(FakeProvider, peers, |_| None).await;
 
-    ui_tx
-        .send((
-            None,
-            UiEvent::Command {
-                line: "/peers".into(),
-            },
-        ))
-        .unwrap();
-    match agent_rx.recv().await {
-        Some(AgentEvent::Notice { text, .. }) => {
+    command(&ctrl, "/peers").await;
+    match next_event(&mut ctrl, |ev| matches!(ev, ControllerEvent::Notice { .. })).await {
+        ControllerEvent::Notice { text } => {
             assert!(text.contains("child-1"), "roster names the peer: {text}");
             assert!(text.contains("agent"), "roster shows the kind: {text}");
             assert!(
@@ -2388,43 +2369,22 @@ async fn peers_command_reports_the_roster() {
                 "roster shows supervision: {text}"
             );
         }
-        other => panic!("expected roster Notice, got {other:?}"),
+        _ => unreachable!(),
     }
 
-    ui_tx.send((None, UiEvent::Quit)).unwrap();
-    task.await.unwrap().unwrap();
+    host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[tokio::test]
 async fn peers_command_with_no_peers_says_so() {
-    let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
-    let task = tokio::spawn(run_agent(
-        mk_cfg(),
-        FakeProvider,
-        FakeBackend,
-        session,
-        Vec::new(),
-        mk_io(ui_rx, agent_tx, PeerSet::default(), None),
-    ));
-
-    ui_tx
-        .send((
-            None,
-            UiEvent::Command {
-                line: "/peers".into(),
-            },
-        ))
-        .unwrap();
-    match agent_rx.recv().await {
-        Some(AgentEvent::Notice { text, .. }) => assert_eq!(text, "no peers held"),
-        other => panic!("expected empty-roster Notice, got {other:?}"),
+    let (host, mut ctrl, dir) = live_peers(FakeProvider, PeerSet::default(), |_| None).await;
+    command(&ctrl, "/peers").await;
+    match next_event(&mut ctrl, |ev| matches!(ev, ControllerEvent::Notice { .. })).await {
+        ControllerEvent::Notice { text } => assert_eq!(text, "no peers held"),
+        _ => unreachable!(),
     }
-
-    ui_tx.send((None, UiEvent::Quit)).unwrap();
-    task.await.unwrap().unwrap();
+    host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -3044,12 +3004,6 @@ async fn a_human_started_turn_does_not_wake_the_spawner() {
         peer_ui.try_recv().is_err(),
         "a human's turn is not reported"
     );
-}
-
-fn send_command(ui_tx: &mpsc::UnboundedSender<LoopInput>, line: &str) {
-    ui_tx
-        .send((None, UiEvent::Command { line: line.into() }))
-        .unwrap();
 }
 
 async fn expect_notice(agent_rx: &mut mpsc::Receiver<AgentEvent>, needle: &str) {
@@ -4371,40 +4325,52 @@ fn stub_lister(ids: Vec<String>) -> crate::core::peer::SessionLister {
     })
 }
 
-// Runs one bare /connect-peer through the loop; returns the Notices and the picker it sent.
+// A whole session holding `peers`, whose bare `/connect-peer` lists via `lister`.
+async fn live_peers<P: Provider + Send + Sync + 'static>(
+    provider: P,
+    peers: PeerSet,
+    lister: impl FnOnce(&str) -> Option<crate::core::peer::SessionLister>,
+) -> (SessionHost, Controller, PathBuf) {
+    let (session, dir) = mk_session();
+    let lister = lister(&session.id);
+    let host = SessionHost::spawn(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
+        crate::core::PeerWiring {
+            initial_peers: peers,
+            lister,
+            ..Default::default()
+        },
+    );
+    let ctrl = host.attach(ClientIdentity::human("h")).await.unwrap();
+    (host, ctrl, dir)
+}
+
+// Runs one bare /connect-peer; returns its Notice or the picker it sent.
 async fn bare_connect_peer(
     peers: PeerSet,
     lister: impl FnOnce(&str) -> Option<crate::core::peer::SessionLister>,
 ) -> (Vec<String>, Vec<crate::core::SessionChoice>) {
-    let (session, dir) = mk_session();
-    let session_lister = lister(&session.id);
-    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
-    let task = tokio::spawn(run_agent(
-        mk_cfg(),
-        FakeProvider,
-        FakeBackend,
-        session,
-        Vec::new(),
-        AgentIo {
-            session_lister,
-            ..mk_io(ui_rx, agent_tx, peers, None)
-        },
-    ));
-    send_command(&ui_tx, "/connect-peer");
-    let mut notices = Vec::new();
-    let sessions = loop {
-        match agent_rx.recv().await {
-            Some(AgentEvent::Notice { text, .. }) => notices.push(text),
-            Some(AgentEvent::SessionPicker { sessions }) => break sessions,
-            Some(_) => {}
-            None => panic!("loop ended without a picker reply"),
-        }
-    };
-    ui_tx.send((None, UiEvent::Quit)).unwrap();
-    task.await.unwrap().unwrap();
+    let (host, mut ctrl, dir) = live_peers(FakeProvider, peers, lister).await;
+    command(&ctrl, "/connect-peer").await;
+    let reply = next_event(&mut ctrl, |ev| {
+        matches!(
+            ev,
+            ControllerEvent::Notice { .. } | ControllerEvent::SessionPicker { .. }
+        )
+    })
+    .await;
+    host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
-    (notices, sessions)
+    match reply {
+        ControllerEvent::Notice { text } => (vec![text], Vec::new()),
+        ControllerEvent::SessionPicker { sessions } => (Vec::new(), sessions),
+        _ => unreachable!(),
+    }
 }
 
 #[tokio::test]
@@ -4436,9 +4402,9 @@ async fn bare_connect_peer_lists_other_sessions_and_marks_connected_ones() {
     assert_eq!(rows, [("held", true), ("free", false)]);
 }
 
-// The broker pairs replies with requesters in order, so even these paths send one picker.
+// An empty list is reported by a Notice instead of a picker.
 #[tokio::test]
-async fn bare_connect_peer_with_nothing_to_list_sends_a_notice_and_an_empty_picker() {
+async fn bare_connect_peer_with_nothing_to_list_sends_a_notice() {
     let (notices, sessions) = bare_connect_peer(PeerSet::default(), |self_id| {
         Some(stub_lister(vec![self_id.into()]))
     })
@@ -4454,47 +4420,68 @@ async fn bare_connect_peer_with_nothing_to_list_sends_a_notice_and_an_empty_pick
     assert!(sessions.is_empty());
 }
 
-// A bare /connect-peer queued behind a message is stashed by the coalescer and answered
-// once the turn ends.
+// The counterpart of the old rule that a picker waited for the turn: /peers, a bare
+// /connect-peer and an unknown command all answer while the turn runs. The picker goes
+// only to the controller that asked, and is never replayed.
 #[tokio::test]
-async fn a_picker_request_queued_mid_turn_is_answered_after_the_turn() {
-    let (session, dir) = mk_session();
-    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
-    let (agent_tx, mut agent_rx) = mpsc::channel(16);
-    ui_tx
-        .send((None, UiEvent::UserMessage { text: "go".into() }))
+async fn peer_commands_answer_while_a_turn_runs() {
+    let (provider, mut gate) = parked(FakeProvider);
+    let (host, mut ctrl, dir) = live_peers(provider, PeerSet::default(), |_| {
+        Some(stub_lister(vec!["other".into()]))
+    })
+    .await;
+    let mut bystander = host.attach(ClientIdentity::human("b")).await.unwrap();
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
         .unwrap();
-    send_command(&ui_tx, "/connect-peer");
-    let task = tokio::spawn(run_agent(
-        mk_cfg(),
-        FakeProvider,
-        FakeBackend,
-        session,
-        Vec::new(),
-        AgentIo {
-            session_lister: Some(stub_lister(vec!["other".into()])),
-            ..mk_io(ui_rx, agent_tx, PeerSet::default(), None)
-        },
-    ));
+    gate.parked().await;
 
-    let mut turn_done = false;
-    let mut pickers = 0;
-    while let Some(ev) = agent_rx.recv().await {
-        match ev {
-            AgentEvent::TurnComplete => turn_done = true,
-            AgentEvent::SessionPicker { sessions } => {
-                assert!(turn_done, "the picker arrived mid-turn");
-                assert_eq!(sessions.len(), 1);
-                pickers += 1;
-                break;
-            }
-            _ => {}
+    command(&ctrl, "/peers").await;
+    next_event(&mut ctrl, notice_with("no peers held")).await;
+    command(&ctrl, "/connect-peer").await;
+    match next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::SessionPicker { .. })
+    })
+    .await
+    {
+        ControllerEvent::SessionPicker { sessions } => assert_eq!(sessions[0].id, "other"),
+        _ => unreachable!(),
+    }
+    command(&ctrl, "/frobnicate").await;
+    next_event(&mut ctrl, notice_with("unknown command: /frobnicate")).await;
+
+    // The bystander saw the same broadcast notices but not the picker.
+    let mut seen = Vec::new();
+    loop {
+        let ev = next_event(&mut bystander, |_| true).await;
+        let done =
+            matches!(&ev, ControllerEvent::Notice { text } if text.contains("unknown command"));
+        seen.push(ev);
+        if done {
+            break;
         }
     }
-    assert_eq!(pickers, 1);
+    assert!(
+        !seen
+            .iter()
+            .any(|ev| matches!(ev, ControllerEvent::SessionPicker { .. })),
+        "{seen:?}"
+    );
+    let mut later = host.attach(ClientIdentity::human("l")).await.unwrap();
+    let mut replayed = Vec::new();
+    while let Ok(ev) = later.events.try_recv() {
+        replayed.push(ev);
+    }
+    assert!(
+        !replayed
+            .iter()
+            .any(|ev| matches!(ev, ControllerEvent::SessionPicker { .. })),
+        "{replayed:?}"
+    );
 
-    ui_tx.send((None, UiEvent::Quit)).unwrap();
-    task.await.unwrap().unwrap();
+    gate.release(1);
+    host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 

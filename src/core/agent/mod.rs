@@ -1,9 +1,8 @@
 use anyhow::Result;
 
 use super::events::{AgentEvent, UiEvent};
-use crate::core::host::BrokerHandle;
 use crate::core::identity::Author;
-use crate::core::peer::{PeerDialer, PeerFactory, PeerSet, SessionLister};
+use crate::core::peer::{PeerFactory, PeerSet};
 use crate::core::session::{LoggedMessage, Session, SessionMode};
 use crate::llm::{
     CODE_EXECUTION_NOTICE, ContentBlock, Message, Provider, Request, WEB_FETCH_TOOL,
@@ -21,7 +20,6 @@ mod types;
 
 pub use types::{AgentConfig, AgentIo, Backend, LoopInput};
 
-use crate::core::control::command::{self, Command};
 use dispatch::dispatch_tools;
 use supervision::attribute_message;
 
@@ -54,8 +52,6 @@ async fn run_loop<P: Provider, B: Backend>(
         agent_tx,
         peers,
         peer_factory,
-        peer_dialer,
-        session_lister,
         self_handle,
         multi_driver,
         state,
@@ -150,21 +146,9 @@ async fn run_loop<P: Provider, B: Backend>(
             };
             match input {
                 (who, UiEvent::UserMessage { text }) => break (who, text),
-                (_, UiEvent::Command { line }) => {
-                    dispatch_command(
-                        &line,
-                        &session.id,
-                        &peers,
-                        &agent_tx,
-                        &self_handle,
-                        &peer_dialer,
-                        &session_lister,
-                    )
-                    .await;
-                }
                 (_, UiEvent::Quit) => return Ok(()),
                 // Terminated at the broker; never forwarded to the loop.
-                (_, UiEvent::PermissionResponse { .. }) => {}
+                (_, UiEvent::PermissionResponse { .. } | UiEvent::Command { .. }) => {}
             }
         };
 
@@ -439,22 +423,10 @@ async fn run_loop<P: Provider, B: Backend>(
                             tool_results.push(ContentBlock::Text { text });
                             break;
                         }
-                        (_, UiEvent::Command { line }) => {
-                            dispatch_command(
-                                &line,
-                                &session.id,
-                                &peers,
-                                &agent_tx,
-                                &self_handle,
-                                &peer_dialer,
-                                &session_lister,
-                            )
-                            .await;
-                        }
                         // Dropping this turn's uncommitted staged entries is fine: the
                         // store still ends at the last committed turn.
                         (_, UiEvent::Quit) => return Ok(()),
-                        (_, UiEvent::PermissionResponse { .. }) => {}
+                        (_, UiEvent::PermissionResponse { .. } | UiEvent::Command { .. }) => {}
                     }
                 }
             }
@@ -578,127 +550,6 @@ fn turn_request<'a, B: Backend>(
         web_search: backend.web_search(),
         container,
         messages,
-    }
-}
-
-async fn dispatch_command(
-    line: &str,
-    session_id: &str,
-    peers: &PeerSet,
-    agent_tx: &tokio::sync::mpsc::Sender<AgentEvent>,
-    self_handle: &BrokerHandle,
-    peer_dialer: &Option<PeerDialer>,
-    session_lister: &Option<SessionLister>,
-) {
-    match command::parse(line) {
-        // The broker answers these and never forwards them.
-        Command::Auto
-        | Command::Yolo
-        | Command::SetModel(_)
-        | Command::ModelUsage
-        | Command::Rename(_)
-        | Command::Mcp(_) => {}
-        Command::Peers => {
-            let infos = peers.infos();
-            let text = if infos.is_empty() {
-                "no peers held".to_string()
-            } else {
-                let mut lines = vec!["peers:".to_string()];
-                for p in infos {
-                    let kind = match p.kind {
-                        crate::core::identity::ClientKind::Agent => "agent",
-                        crate::core::identity::ClientKind::Human => "human",
-                    };
-                    let role = if p.supervised {
-                        "supervised"
-                    } else {
-                        "unsupervised"
-                    };
-                    let mut line = format!("- {} ({kind}, {role})", p.name);
-                    if let Some(id) = &p.session_id {
-                        line.push_str(&format!(" — session {id}"));
-                    }
-                    if let Some(task) = &p.task {
-                        let t: String = task.chars().take(80).collect();
-                        let ellipsis = if t.len() < task.len() { "…" } else { "" };
-                        line.push_str(&format!(" — task: {t}{ellipsis}"));
-                    }
-                    lines.push(line);
-                }
-                lines.join("\n")
-            };
-            // Lists each peer's task, a message body.
-            let _ = agent_tx.send(AgentEvent::Notice { log: false, text }).await;
-        }
-        // Every path replies exactly once: the broker pairs replies with requesters in order.
-        Command::ConnectPeer(target) if target.is_empty() => {
-            let sessions = match session_lister {
-                Some(list) => list().await,
-                None => Err(anyhow::anyhow!(
-                    "peer connections are not available in this session"
-                )),
-            };
-            let (sessions, notice) = match sessions {
-                Ok(mut sessions) => {
-                    let held: std::collections::HashSet<String> = peers
-                        .infos()
-                        .into_iter()
-                        .filter_map(|p| p.session_id)
-                        .collect();
-                    sessions.retain(|c| c.id != session_id);
-                    for c in &mut sessions {
-                        c.connected = held.contains(&c.id);
-                    }
-                    let notice = sessions
-                        .is_empty()
-                        .then(|| "no other sessions in this directory".to_string());
-                    (sessions, notice)
-                }
-                Err(e) => (Vec::new(), Some(format!("{e:#}"))),
-            };
-            if let Some(text) = notice {
-                let _ = agent_tx.send(AgentEvent::Notice { log: true, text }).await;
-            }
-            let _ = agent_tx.send(AgentEvent::SessionPicker { sessions }).await;
-        }
-        // Spawned so the dial never blocks the loop; the edge arrives via `peer_register_rx`.
-        Command::ConnectPeer(target) => {
-            if let Some(dialer) = peer_dialer {
-                let _ = agent_tx
-                    .send(AgentEvent::Notice {
-                        log: true,
-                        text: "connecting to peer…".into(),
-                    })
-                    .await;
-                let fut = dialer(target, self_handle.clone());
-                let agent_tx = agent_tx.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = fut.await {
-                        let _ = agent_tx
-                            .send(AgentEvent::Notice {
-                                log: true,
-                                text: format!("could not connect to peer: {e:#}"),
-                            })
-                            .await;
-                    }
-                });
-            } else {
-                let _ = agent_tx
-                    .send(AgentEvent::Notice {
-                        log: true,
-                        text: "peer connections are not available in this session".into(),
-                    })
-                    .await;
-            }
-        }
-        Command::Unknown(cmd) => {
-            let _ = agent_tx
-                .send(AgentEvent::Notice {
-                    log: true,
-                    text: format!("unknown command: {cmd}"),
-                })
-                .await;
-        }
     }
 }
 

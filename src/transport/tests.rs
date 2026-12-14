@@ -1061,9 +1061,24 @@ async fn a_session_picker_reply_reuses_the_previous_seq() {
     use super::wire::{FrameReader, LineReader, write_frame};
     use tokio::io::BufReader;
 
-    let mut bb = spawn_bare_broker(vec![ControllerEvent::AssistantText {
-        text: "seed".into(),
-    }]);
+    let choice = crate::core::SessionChoice {
+        id: "other".into(),
+        name: None,
+        live: true,
+        turns: 1,
+        last_activity: 0,
+        connected: false,
+    };
+    let lister: crate::core::peer::SessionLister = Box::new(move || {
+        let choice = choice.clone();
+        Box::pin(async move { Ok(vec![choice]) })
+    });
+    let bb = crate::core::host::spawn_listing_broker(
+        vec![ControllerEvent::AssistantText {
+            text: "seed".into(),
+        }],
+        Some(lister),
+    );
     let (path, serve, _reg_rx) = spawn_socket_host(bb.handle.clone(), agent_id("host"));
     let stream = tokio::net::UnixStream::connect(&path).await.unwrap();
     let (read_half, mut write_half) = stream.into_split();
@@ -1097,31 +1112,6 @@ async fn a_session_picker_reply_reuses_the_previous_seq() {
     )
     .await
     .unwrap();
-    timeout(Duration::from_secs(5), bb.loop_ui_rx.recv())
-        .await
-        .expect("command never reached the loop")
-        .unwrap();
-    let choice = crate::core::SessionChoice {
-        id: "other".into(),
-        name: None,
-        live: true,
-        turns: 1,
-        last_activity: 0,
-        connected: false,
-    };
-    bb.agent_tx
-        .send(AgentEvent::SessionPicker {
-            sessions: vec![choice],
-        })
-        .await
-        .unwrap();
-    bb.agent_tx
-        .send(AgentEvent::AssistantText {
-            text: "after".into(),
-        })
-        .await
-        .unwrap();
-
     match next().await {
         ServerFrame::Event {
             seq: 0,
@@ -1129,6 +1119,12 @@ async fn a_session_picker_reply_reuses_the_previous_seq() {
         } => assert_eq!(sessions[0].id, "other"),
         other => panic!("expected the picker at seq 0, got {other:?}"),
     }
+    bb.agent_tx
+        .send(AgentEvent::AssistantText {
+            text: "after".into(),
+        })
+        .await
+        .unwrap();
     assert!(matches!(next().await, ServerFrame::Event { seq: 1, .. }));
 
     serve.abort();

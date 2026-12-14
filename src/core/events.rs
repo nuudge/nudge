@@ -131,11 +131,6 @@ pub enum AgentEvent {
     Error {
         message: String,
     },
-    // Exactly one per bare `/connect-peer`: the broker pairs each with the controller
-    // that typed it, in order.
-    SessionPicker {
-        sessions: Vec<SessionChoice>,
-    },
 }
 
 // Clone and oneshot-free so the broker can buffer it for replay; the broker

@@ -80,17 +80,19 @@ graph LR
 - **`UiEvent`** - front-end → loop: `UserMessage`, `Command { line }` (a raw
   `/…` slash-command line parsed server-side by `core/control/command.rs`),
   `PermissionResponse`, `Quit`. One command surface for every client — the grammar
-  lives in one place, not re-implemented per front-end. The broker answers the
-  commands that only touch session state (`/auto`, `/yolo`, `/model`,
-  `/session-rename`, `/mcp`, in `core/control/`) without waiting for the loop, so
-  they work mid-turn; the rest are forwarded to the loop. Slow work (a derived
-  name, an MCP connect) runs in spawned tasks whose results re-enter the broker.
+  lives in one place, not re-implemented per front-end. The broker answers every
+  command itself (in `core/control/`) without waiting for the loop, so commands work
+  mid-turn; the loop receives only conversation. Slow work (a derived name, an MCP
+  connect, the session list for the picker, a peer dial) runs in spawned tasks whose
+  results re-enter the broker.
 - **`AgentEvent`** - loop → broker: assistant text/thinking, tool start/result,
   usage, `PermissionRequest` (carries a `oneshot` reply slot), `Notice`, `Error`,
-  `GitBranch` (read at each turn end) and `PeerRoster` (after each peer change).
-  The broker folds the last two into its session state: it emits `SessionInfo`
-  when that state changes, and `Capabilities` (the command/model/MCP catalog plus
-  the roster) after a roster change or an MCP load or unload. Deliberately **not**
+  and `GitBranch` (read at each turn end). The broker folds the branch into its
+  session state and emits `SessionInfo` when that state changes. It also reads every
+  peer edge itself (narration, disconnects, registrations), hands supervised peers'
+  check-ins to the loop between turns, and emits `Capabilities` (the
+  command/model/MCP catalog plus the roster) after a roster change or an MCP load or
+  unload. Deliberately **not**
   serializable.
 - **`ControllerEvent`** - broker → front-end: a `Clone + Serialize` mirror of
   `AgentEvent` with the `oneshot` terminated and `UserMessage` echoes +
@@ -218,7 +220,7 @@ sessions that aren't running.
 | `nudge --daemon --local`                     | Headless host on its session socket only, with no relay legs even if `$NUDGE_RELAY` is set.       |
 | `nudge --attach <id\|name>`                  | Front-end only (`SocketClient`) on a live local session's socket; an ended session is not started. |
 | `nudge --attach <pairing-code>`              | Front-end only (`RelayClient`) over the relay; the code carries relay + room + key.               |
-| `nudge [--resume <a>] --connect <target>`    | Modifier on a TUI or `--daemon` run: once the host starts, it issues `/connect-peer <target>` to its own loop, so the dial runs in the background and a failure is a Notice. |
+| `nudge [--resume <a>] --connect <target>`    | Modifier on a TUI or `--daemon` run: once the host starts, it issues `/connect-peer <target>` to its own broker, so the dial runs in the background and a failure is a Notice. |
 | `nudge --print-prompt`                       | Standalone one-shot action, then exit.                                                            |
 
 Each pairing scope is a distinct room + key mapped daemon-side to a `ClientProfile`
@@ -226,7 +228,7 @@ Each pairing scope is a distinct room + key mapped daemon-side to a `ClientProfi
 `/connect-peer` dials: both directed edges of the resulting peer relationship ride the one
 socket (the duplex `ReverseAttach`/`ReverseEvent`/`ReverseCommand` frames, offered at
 attach and invisible to non-offering clients like the phone), and the finished edge is
-handed to the running loop through the runtime peer registrar.
+handed to the running session through its broker's peer registrar.
 
 ## The coding agent (`coding/`)
 
