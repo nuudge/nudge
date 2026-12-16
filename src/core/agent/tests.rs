@@ -3245,6 +3245,51 @@ async fn an_api_error_wakes_the_spawner() {
     assert!(text.contains("simulated provider failure"), "{text}");
 }
 
+fn progress_report() -> Response {
+    tool_use_response(
+        "MessagePeer",
+        serde_json::json!({"peer": "x", "message": "on it"}),
+    )
+}
+
+// An early progress message doesn't report the failure that follows it.
+#[tokio::test]
+async fn an_api_error_after_a_progress_message_still_wakes_the_spawner() {
+    let (peers, _peer_ev, mut peer_ui) = child_of_spawner();
+    let provider = FlakyProvider {
+        responses: std::sync::Mutex::new(vec![Some(progress_report()), None]),
+        seen_messages: Default::default(),
+    };
+    run_child_turn(mk_cfg(), provider, peers, from_spawner(), |e| {
+        matches!(e, AgentEvent::Error { .. })
+    })
+    .await;
+
+    assert_eq!(woken_with(&mut peer_ui), "on it");
+    let text = woken_with(&mut peer_ui);
+    assert!(text.starts_with("My turn stopped early"), "{text}");
+    assert!(text.contains("simulated provider failure"), "{text}");
+}
+
+#[tokio::test]
+async fn the_iteration_limit_after_a_progress_message_still_wakes_the_spawner() {
+    let mut cfg = mk_cfg();
+    cfg.max_iterations = 2;
+    let (peers, _peer_ev, mut peer_ui) = child_of_spawner();
+    let provider = scripted(vec![
+        progress_report(),
+        tool_use_response("FakeTool", serde_json::json!({})),
+    ]);
+    run_child_turn(cfg, provider, peers, from_spawner(), |e| {
+        matches!(e, AgentEvent::MaxIterations)
+    })
+    .await;
+
+    assert_eq!(woken_with(&mut peer_ui), "on it");
+    let text = woken_with(&mut peer_ui);
+    assert!(text.contains("iteration limit (2)"), "{text}");
+}
+
 #[tokio::test]
 async fn a_human_started_turn_does_not_wake_the_spawner() {
     let (peers, _peer_ev, mut peer_ui) = child_of_spawner();

@@ -248,6 +248,7 @@ async fn run_loop<P: Provider, B: Backend>(
                         who.as_ref(),
                         &messages[turn_start..],
                         &format!("the API call failed ({e:#}) and the turn was rolled back"),
+                        true,
                     )
                     .await;
                     last_good_snapshot.restore(&mut messages);
@@ -387,6 +388,7 @@ async fn run_loop<P: Provider, B: Backend>(
                     who.as_ref(),
                     &messages[turn_start..],
                     "I ended the turn",
+                    false,
                 )
                 .await;
                 report_branch(&branch, &backend);
@@ -478,6 +480,7 @@ async fn run_loop<P: Provider, B: Backend>(
                         "I hit the iteration limit ({}) and my work is partial; reply 'continue' via MessagePeer to let me resume, or ask for a status report",
                         cfg.max_iterations
                     ),
+                    true,
                 )
                 .await;
                 report_branch(&branch, &backend);
