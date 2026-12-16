@@ -568,10 +568,11 @@ mod tests {
 
         b_ev.send(ControllerEvent::Notice {
             text: "from-b".into(),
+            peer: None,
         })
         .unwrap();
         match streams.next_event().await {
-            (id, Some(ControllerEvent::Notice { text })) => {
+            (id, Some(ControllerEvent::Notice { text, .. })) => {
                 assert_eq!(id, b);
                 assert_eq!(text, "from-b");
             }
@@ -580,10 +581,11 @@ mod tests {
 
         a_ev.send(ControllerEvent::Notice {
             text: "from-a".into(),
+            peer: None,
         })
         .unwrap();
         match streams.next_event().await {
-            (id, Some(ControllerEvent::Notice { text })) => {
+            (id, Some(ControllerEvent::Notice { text, .. })) => {
                 assert_eq!(id, a);
                 assert_eq!(text, "from-a");
             }
@@ -640,10 +642,11 @@ mod tests {
 
         b_ev.send(ControllerEvent::Notice {
             text: "still-here".into(),
+            peer: None,
         })
         .unwrap();
         match streams.next_event().await {
-            (id, Some(ControllerEvent::Notice { text })) => {
+            (id, Some(ControllerEvent::Notice { text, .. })) => {
                 assert_eq!(id, b);
                 assert_eq!(text, "still-here");
             }

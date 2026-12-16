@@ -50,6 +50,14 @@ pub(super) struct PendingPermission {
     pub(super) scroll: u16,
 }
 
+// A peer's narrated activity, kept out of the main log.
+pub(super) struct PeerPanel {
+    pub(super) name: String,
+    pub(super) log: Vec<LogEntry>,
+    // Rows scrolled up from the bottom; 0 follows new activity.
+    pub(super) scroll_back: u16,
+}
+
 // Background = detached: the loop runs headless and buffers; the view freezes.
 #[derive(PartialEq, Clone, Copy)]
 pub(super) enum Mode {
@@ -104,6 +112,11 @@ pub(super) struct App {
     pub(super) card_area: Rect,
     pub(super) mcp: Vec<McpServerInfo>,
     pub(super) peers: Vec<PeerInfo>,
+    pub(super) peer_panels: Vec<PeerPanel>,
+    pub(super) panels_open: bool,
+    pub(super) panel_focus: usize,
+    // Where each panel was last drawn, so the wheel over one scrolls it.
+    pub(super) panel_areas: Vec<(usize, Rect)>,
     // (rows, selected); opened by the daemon's reply to a bare /connect-peer.
     pub(super) session_picker: Option<(Vec<SessionChoice>, usize)>,
     pub(super) mode: Mode,
@@ -209,6 +222,10 @@ impl App {
             card_area: Rect::default(),
             mcp: Vec::new(),
             peers: Vec::new(),
+            peer_panels: Vec::new(),
+            panels_open: false,
+            panel_focus: 0,
+            panel_areas: Vec::new(),
             session_picker: None,
             mode: Mode::Foreground,
             pending_transition: None,
@@ -247,6 +264,7 @@ impl App {
             .filter(|e| matches!(e, LogEntry::User { sender, .. } if *sender == self.self_name))
             .count();
         self.log.clear();
+        self.peer_panels.clear();
         self.scroll = 0;
         self.auto_scroll = true;
     }

@@ -17,6 +17,8 @@ use super::text::{
 use super::theme::TRUECOLOR;
 use super::{MAX_INPUT_LINES, SPINNER_FRAMES};
 
+const PANEL_SPLIT_MIN_WIDTH: u16 = 100;
+
 impl App {
     // `width` is the log viewport's inner width — collapsed lines truncate to it.
     fn render_log(&self, width: usize) -> Vec<Line<'static>> {
@@ -25,7 +27,13 @@ impl App {
         } else {
             Vec::new()
         };
-        for entry in &self.log {
+        out.extend(self.render_entries(&self.log, width));
+        out
+    }
+
+    fn render_entries(&self, entries: &[LogEntry], width: usize) -> Vec<Line<'static>> {
+        let mut out = Vec::new();
+        for entry in entries {
             match entry {
                 LogEntry::Blank => out.push(Line::from("")),
                 LogEntry::User { text, sender, role } => {
@@ -560,6 +568,41 @@ impl App {
             .title(title)
     }
 
+    // One row per connected subagent: its latest activity.
+    fn peer_status_lines(&self, width: usize) -> Vec<Line<'static>> {
+        self.peer_panels
+            .iter()
+            .filter(|p| self.peers.iter().any(|i| i.supervised && i.name == p.name))
+            .filter_map(|p| {
+                let Some(LogEntry::Info(last)) = p.log.last() else {
+                    return None;
+                };
+                let row = format!("▸ {}: {}", p.name, sanitize_span_text(last));
+                Some(Line::styled(truncate_chars(&row, width), self.theme.muted))
+            })
+            .collect()
+    }
+
+    fn render_peer_panel(&mut self, f: &mut ratatui::Frame, i: usize, area: Rect) {
+        let mut block = self.panel(format!(" {} ", self.peer_panels[i].name));
+        if i == self.panel_focus {
+            block = block.border_style(self.theme.accent).title_bottom(
+                Line::styled("Tab next · Alt-↑/↓ scroll · Esc close", self.theme.muted)
+                    .right_aligned(),
+            );
+        }
+        let inner = block.inner(area);
+        let lines = self.render_entries(&self.peer_panels[i].log, inner.width as usize);
+        let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let max_scroll = (para.line_count(inner.width) as u16).saturating_sub(inner.height);
+        let panel = &mut self.peer_panels[i];
+        panel.scroll_back = panel.scroll_back.min(max_scroll);
+        let top = max_scroll - panel.scroll_back;
+        self.panel_areas.push((i, area));
+        f.render_widget(Clear, area);
+        f.render_widget(para.scroll((top, 0)).block(block), area);
+    }
+
     fn header(&self) -> Line<'static> {
         // Leading badge so the role survives title clipping on narrow terminals.
         let (badge, badge_style) = if self.is_owner {
@@ -649,18 +692,31 @@ impl App {
             (Constraint::Min(3), input_height)
         };
 
+        let peer_status = self.peer_status_lines(f.area().width as usize);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 log_constraint,
+                Constraint::Length(peer_status.len() as u16),
                 Constraint::Length(1),
                 Constraint::Length(bottom_height),
             ])
             .split(f.area());
 
-        let log_area = chunks[0];
-        let status_area = chunks[1];
-        let input_area = chunks[2];
+        let mut log_area = chunks[0];
+        let status_area = chunks[2];
+        let input_area = chunks[3];
+        f.render_widget(Paragraph::new(peer_status), chunks[1]);
+
+        // Wide frames split off a column of panels; narrow ones overlay the focused panel.
+        let show_panels = self.panels_open && !self.peer_panels.is_empty();
+        let split_panels = show_panels && f.area().width >= PANEL_SPLIT_MIN_WIDTH;
+        let mut panels_area = Rect::default();
+        if split_panels {
+            let width = (log_area.width * 2 / 5).max(40);
+            [log_area, panels_area] =
+                Layout::horizontal([Constraint::Min(0), Constraint::Length(width)]).areas(log_area);
+        }
 
         // The log has only a top border, so terminal selection doesn't pick up `│`.
         let inner_width = log_area.width;
@@ -688,6 +744,18 @@ impl App {
             )
             .scroll((self.scroll, 0));
         f.render_widget(log, log_area);
+
+        self.panel_areas.clear();
+        if split_panels {
+            let n = self.peer_panels.len() as u32;
+            let areas =
+                Layout::vertical((0..n).map(|_| Constraint::Ratio(1, n))).split(panels_area);
+            for (i, area) in areas.iter().enumerate() {
+                self.render_peer_panel(f, i, *area);
+            }
+        } else if show_panels && self.panel_focus < self.peer_panels.len() {
+            self.render_peer_panel(f, self.panel_focus, log_area);
+        }
 
         if self.card_open {
             let width = (f.area().width * 35 / 100).max(44).min(f.area().width);
@@ -1032,11 +1100,16 @@ const LOCAL_COMMANDS: [(&str, &str); 6] = [
     ("exit", "quit"),
 ];
 
-const KEYS: [(&str, &str); 7] = [
+const KEYS: [(&str, &str); 9] = [
     ("Ctrl-O", "expand or collapse tool output and thinking"),
     ("Ctrl-G", "open the conversation in your editor"),
     ("Ctrl-S", "show or hide the session card"),
-    ("Alt-↑ / Alt-↓", "scroll the session card"),
+    (
+        "Alt-↑ / Alt-↓",
+        "scroll the session card, else the focused panel",
+    ),
+    ("Ctrl-P", "show or hide the subagent activity panels"),
+    ("Tab", "focus the next subagent panel"),
     ("PgUp / PgDn", "scroll the log (the mouse wheel too)"),
     ("Ctrl-C", "quit"),
     ("Ctrl-D", "quit, when the message box is empty"),

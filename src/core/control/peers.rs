@@ -164,7 +164,11 @@ pub(crate) fn supervise_peer_event(
                 tool = tool.map(tracing::field::display),
                 "peer activity"
             );
-            (vec![AgentEvent::Notice { log: false, text }], None)
+            let notice = match other {
+                ControllerEvent::Error { .. } => AgentEvent::Notice { log: false, text },
+                _ => AgentEvent::PeerActivity { peer: name, text },
+            };
+            (vec![notice], None)
         }
     }
 }

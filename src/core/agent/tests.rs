@@ -397,7 +397,7 @@ fn fake_peer() -> (
 }
 
 #[tokio::test]
-async fn peer_activity_surfaces_as_a_notice() {
+async fn peer_activity_surfaces_as_peer_activity() {
     let (session, dir) = mk_session();
     let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::channel(16);
@@ -423,15 +423,13 @@ async fn peer_activity_surfaces_as_a_notice() {
 
     let mut saw = None;
     while let Some(ev) = agent_rx.recv().await {
-        if let AgentEvent::Notice { text, .. } = ev {
-            if text.contains("connected to peer") {
-                continue;
-            }
-            saw = Some(text);
+        if let AgentEvent::PeerActivity { peer, text } = ev {
+            saw = Some((peer, text));
             break;
         }
     }
-    let text = saw.expect("expected a peer activity Notice");
+    let (peer, text) = saw.expect("expected PeerActivity");
+    assert_eq!(peer, "child-1");
     assert!(
         text.contains("child-1"),
         "notice should name the peer: {text}"
@@ -483,7 +481,7 @@ async fn runtime_registration_through_spawn_wiring_lands_in_the_loop() {
         let mut saw_notice = false;
         loop {
             match ctrl.events.recv().await {
-                Some(ControllerEvent::Notice { text })
+                Some(ControllerEvent::Notice { text, .. })
                     if text.contains("connected to peer remote-1") =>
                 {
                     saw_notice = true;
@@ -614,7 +612,7 @@ async fn notice_containing(ctrl: &mut Controller, want: &str) {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             match ctrl.events.recv().await {
-                Some(ControllerEvent::Notice { text }) if text.contains(want) => break,
+                Some(ControllerEvent::Notice { text, .. }) if text.contains(want) => break,
                 Some(_) => continue,
                 None => panic!("the session ended"),
             }
@@ -1124,6 +1122,40 @@ async fn unsupervised_check_in_is_not_answered() {
 }
 
 #[tokio::test]
+async fn only_a_childs_activity_is_tagged_for_its_panel() {
+    let peers = PeerSet::default();
+    let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
+    peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
+    let pid = peers.find("child-1").unwrap().unwrap();
+
+    let (notices, _) = supervise_peer_event(
+        &peers,
+        pid,
+        Some(ControllerEvent::AssistantText {
+            text: "working".into(),
+        }),
+    );
+    assert!(
+        matches!(notices.as_slice(), [AgentEvent::PeerActivity { peer, .. }] if peer == "child-1")
+    );
+    for ev in [
+        ControllerEvent::Error {
+            message: "boom".into(),
+        },
+        ControllerEvent::PermissionRequest {
+            tool_use_id: "t1".into(),
+            tool_name: "Bash".into(),
+            summary: "ls".into(),
+        },
+    ] {
+        let (notices, _) = supervise_peer_event(&peers, pid, Some(ev));
+        assert!(matches!(notices.as_slice(), [AgentEvent::Notice { .. }]));
+    }
+    let (notices, _) = supervise_peer_event(&peers, pid, None);
+    assert!(matches!(notices.as_slice(), [AgentEvent::Notice { .. }]));
+}
+
+#[tokio::test]
 async fn relayed_peer_content_is_kept_out_of_the_log() {
     let peers = PeerSet::default();
     let (peer_ctrl, _peer_ev, _peer_ui) = fake_peer();
@@ -1152,7 +1184,8 @@ async fn relayed_peer_content_is_kept_out_of_the_log() {
         let (notices, _) = supervise_peer_event(&peers, pid, Some(ev));
         match notices.as_slice() {
             [AgentEvent::Notice { log, .. }] => assert!(!log),
-            other => panic!("expected a Notice, got {other:?}"),
+            [AgentEvent::PeerActivity { .. }] => {}
+            other => panic!("expected a Notice or PeerActivity, got {other:?}"),
         }
     }
 }
@@ -1210,7 +1243,10 @@ async fn dismiss_peer_drops_the_supervised_edge() {
 
     assert!(
         peer_ev
-            .send(ControllerEvent::Notice { text: "?".into() })
+            .send(ControllerEvent::Notice {
+                text: "?".into(),
+                peer: None
+            })
             .is_err(),
         "the dismissed peer's channel must be closed"
     );
@@ -1328,7 +1364,10 @@ async fn dismiss_refuses_an_unsupervised_peer() {
     );
     assert!(
         parent_ev
-            .send(ControllerEvent::Notice { text: "?".into() })
+            .send(ControllerEvent::Notice {
+                text: "?".into(),
+                peer: None
+            })
             .is_ok(),
         "the unsupervised peer must remain held"
     );
@@ -1422,7 +1461,8 @@ fn peer_notice_does_not_renarrate_a_peer_notice() {
         peer_notice(
             "child-1",
             &ControllerEvent::Notice {
-                text: "[peer parent] anything".into()
+                text: "[peer parent] anything".into(),
+                peer: None
             }
         ),
         None,
@@ -1892,7 +1932,7 @@ async fn spawn_tool_gates_then_registers_the_child() {
         .unwrap();
     loop {
         match agent_rx.recv().await {
-            Some(AgentEvent::Notice { text, .. }) if text.contains("child-test") => break,
+            Some(AgentEvent::PeerActivity { peer, .. }) if peer == "child-test" => break,
             Some(_) => {}
             None => panic!("expected the registered child's Notice"),
         }
@@ -2347,7 +2387,7 @@ async fn peers_command_reports_the_roster() {
 
     command(&ctrl, "/peers").await;
     match next_event(&mut ctrl, |ev| matches!(ev, ControllerEvent::Notice { .. })).await {
-        ControllerEvent::Notice { text } => {
+        ControllerEvent::Notice { text, .. } => {
             assert!(text.contains("child-1"), "roster names the peer: {text}");
             assert!(text.contains("agent"), "roster shows the kind: {text}");
             assert!(
@@ -2367,7 +2407,7 @@ async fn peers_command_with_no_peers_says_so() {
     let (host, mut ctrl, dir) = live_peers(FakeProvider, PeerSet::default(), |_| None).await;
     command(&ctrl, "/peers").await;
     match next_event(&mut ctrl, |ev| matches!(ev, ControllerEvent::Notice { .. })).await {
-        ControllerEvent::Notice { text } => assert_eq!(text, "no peers held"),
+        ControllerEvent::Notice { text, .. } => assert_eq!(text, "no peers held"),
         _ => unreachable!(),
     }
     host.shutdown().await.unwrap();
@@ -3152,7 +3192,7 @@ async fn next_event(
 }
 
 fn notice_with(needle: &str) -> impl Fn(&ControllerEvent) -> bool + '_ {
-    move |ev| matches!(ev, ControllerEvent::Notice { text } if text.contains(needle))
+    move |ev| matches!(ev, ControllerEvent::Notice { text, .. } if text.contains(needle))
 }
 
 #[tokio::test]
@@ -4353,7 +4393,7 @@ async fn bare_connect_peer(
     host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
     match reply {
-        ControllerEvent::Notice { text } => (vec![text], Vec::new()),
+        ControllerEvent::Notice { text, .. } => (vec![text], Vec::new()),
         ControllerEvent::SessionPicker { sessions } => (Vec::new(), sessions),
         _ => unreachable!(),
     }
@@ -4441,7 +4481,7 @@ async fn peer_commands_answer_while_a_turn_runs() {
     loop {
         let ev = next_event(&mut bystander, |_| true).await;
         let done =
-            matches!(&ev, ControllerEvent::Notice { text } if text.contains("unknown command"));
+            matches!(&ev, ControllerEvent::Notice { text, .. } if text.contains("unknown command"));
         seen.push(ev);
         if done {
             break;
@@ -5438,9 +5478,9 @@ async fn a_late_derived_name_never_overwrites_a_later_rename() {
         late.push(ev);
     }
     assert!(
-        !late
-            .iter()
-            .any(|ev| matches!(ev, ControllerEvent::Notice { text } if text.contains("renamed"))),
+        !late.iter().any(
+            |ev| matches!(ev, ControllerEvent::Notice { text, .. } if text.contains("renamed"))
+        ),
         "{late:?}"
     );
     let row = SessionStore::open(&dir.join("nudge.db"))
@@ -5595,7 +5635,7 @@ async fn a_picker_for_a_detached_requester_is_dropped() {
     let mut seen = Vec::new();
     loop {
         let ev = next_event(&mut stays, |_| true).await;
-        let done = matches!(&ev, ControllerEvent::Notice { text } if text == "no peers held");
+        let done = matches!(&ev, ControllerEvent::Notice { text, .. } if text == "no peers held");
         seen.push(ev);
         if done {
             break;

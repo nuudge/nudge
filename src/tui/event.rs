@@ -1,6 +1,6 @@
 use crate::core::ControllerEvent;
 
-use super::app::{App, LogEntry, PendingPermission, ToolOutcome};
+use super::app::{App, LogEntry, PeerPanel, PendingPermission, ToolOutcome};
 
 impl App {
     pub(super) fn handle_agent_event(&mut self, event: ControllerEvent) {
@@ -109,7 +109,28 @@ impl App {
                 self.push(LogEntry::Warn("hit MAX_ITERATIONS".into()));
                 self.status.clear();
             }
-            ControllerEvent::Notice { text } => {
+            ControllerEvent::Notice {
+                text,
+                peer: Some(peer),
+            } => {
+                let prefix = format!("[peer {peer}] ");
+                let text = text.strip_prefix(&prefix).unwrap_or(&text).to_string();
+                let panel = match self.peer_panels.iter().position(|p| p.name == peer) {
+                    Some(i) => &mut self.peer_panels[i],
+                    None => {
+                        self.peer_panels.push(PeerPanel {
+                            name: peer,
+                            log: Vec::new(),
+                            scroll_back: 0,
+                        });
+                        self.peer_panels.last_mut().unwrap()
+                    }
+                };
+                panel
+                    .log
+                    .extend(text.lines().map(|l| LogEntry::Info(l.to_string())));
+            }
+            ControllerEvent::Notice { text, peer: None } => {
                 // One Info row per line — Info flattens newlines, so split to stay readable.
                 for line in text.lines() {
                     self.push(LogEntry::Info(line.to_string()));

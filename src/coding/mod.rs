@@ -148,6 +148,7 @@ pub fn replay_events(entries: &[LoggedMessage], dropped: usize) -> Vec<Controlle
                 if ran_code_execution(&msg.content) {
                     out.push(ControllerEvent::Notice {
                         text: CODE_EXECUTION_NOTICE.into(),
+                        peer: None,
                     });
                 }
             }
