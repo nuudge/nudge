@@ -719,6 +719,112 @@ fn only_a_lost_supervised_edge_alerts_the_model() {
     );
 }
 
+// A supervised child and the broker's peer half watching it, on paused time.
+fn watched_child() -> (
+    crate::core::control::peers::BrokerPeers,
+    mpsc::UnboundedSender<ControllerEvent>,
+    mpsc::Receiver<UiEvent>,
+) {
+    let peers = PeerSet::default();
+    let (ctrl, ev, ui) = fake_peer();
+    peers.register(supervised_reg(ctrl, agent_who("child-1")));
+    let half =
+        crate::core::control::peers::BrokerPeers::new(peers, None, mpsc::unbounded_channel().0);
+    (half, ev, ui)
+}
+
+// `None` if no alert comes within `within`.
+async fn next_alert(
+    half: &mut crate::core::control::peers::BrokerPeers,
+    within: std::time::Duration,
+) -> Option<String> {
+    use super::supervision::PeerInput;
+    use crate::core::control::peers::PeerUpdate;
+
+    tokio::time::timeout(within, async {
+        loop {
+            if let PeerUpdate::Observed {
+                input: Some(PeerInput::Alert(text)),
+                ..
+            } = half.next().await
+            {
+                return text;
+            }
+        }
+    })
+    .await
+    .ok()
+}
+
+fn busy_event() -> ControllerEvent {
+    ControllerEvent::UserMessage {
+        text: "task".into(),
+        sender: "parent".into(),
+        role: SenderRole::Supervised,
+    }
+}
+
+const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_child_gone_silent_alerts_once_per_silent_stretch() {
+    let (mut half, ev, _ui) = watched_child();
+    let started = tokio::time::Instant::now();
+    ev.send(busy_event()).unwrap();
+
+    let text = next_alert(&mut half, 20 * MINUTE)
+        .await
+        .expect("a silent busy child must alert");
+    assert!(started.elapsed() >= 15 * MINUTE, "{:?}", started.elapsed());
+    assert!(
+        text.starts_with("[peer child-1] has been mid-turn with no activity for 15 min"),
+        "{text}"
+    );
+    assert!(
+        next_alert(&mut half, 60 * MINUTE).await.is_none(),
+        "one alert per silent stretch"
+    );
+
+    ev.send(ControllerEvent::AssistantText {
+        text: "still here".into(),
+    })
+    .unwrap();
+    assert!(
+        next_alert(&mut half, 20 * MINUTE).await.is_some(),
+        "activity re-arms the watchdog"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_child_or_one_awaiting_a_verdict_is_not_silent() {
+    let (mut half, ev, _ui) = watched_child();
+    ev.send(busy_event()).unwrap();
+    ev.send(ControllerEvent::TurnComplete).unwrap();
+    assert!(next_alert(&mut half, 60 * MINUTE).await.is_none(), "idle");
+
+    ev.send(busy_event()).unwrap();
+    ev.send(ControllerEvent::PermissionRequest {
+        tool_use_id: "t1".into(),
+        tool_name: "Bash".into(),
+        summary: "ls".into(),
+    })
+    .unwrap();
+    assert!(
+        next_alert(&mut half, 60 * MINUTE).await.is_none(),
+        "waiting on our verdict"
+    );
+
+    ev.send(ControllerEvent::PermissionResolved {
+        tool_name: "Bash".into(),
+        allow: true,
+    })
+    .unwrap();
+    assert!(
+        next_alert(&mut half, 20 * MINUTE).await.is_some(),
+        "silent again once the verdict is in"
+    );
+}
+
 // The alert waits out the running turn, then becomes a turn of its own.
 #[tokio::test]
 async fn a_lost_child_wakes_the_parent_after_the_turn() {

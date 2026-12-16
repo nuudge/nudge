@@ -55,8 +55,8 @@ A `SessionHost` owns two long-lived tokio tasks, plus the channels between them:
 - the **agent loop** (`run_agent`) — the **turn executor**. It owns the
   conversation (`messages`): model requests, tool execution, steering turns. Its
   input is conversation only: user and peer messages (coalesced, capped per turn)
-  and supervised peers' check-ins and alerts (a lost child), which it reads only between
-  turns.
+  and supervised peers' check-ins and alerts (a child lost or gone silent mid-turn), which it
+  reads only between turns.
 
 The rule for where work goes: anything that reads or writes the conversation runs
 in the loop; everything else runs in the control plane. So nothing waits for a

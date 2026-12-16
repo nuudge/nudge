@@ -1,8 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 
 use super::events::{ControllerEvent, SenderRole, UiEvent};
 use super::host::{BrokerHandle, Controller};
@@ -70,6 +72,12 @@ struct Peer {
     recent: VecDeque<String>,
     // From the peer's latest SessionInfo.
     summary: Option<String>,
+    // For the silence watchdog. A peer waiting on our verdict isn't silent.
+    busy: bool,
+    awaiting_verdict: bool,
+    last_event: Instant,
+    // Already reported for the current silent stretch.
+    flagged: bool,
 }
 
 const RECENT_LINES_CAP: usize = 10;
@@ -274,6 +282,53 @@ impl PeerSet {
             .unwrap_or_default()
     }
 
+    // Any event proves the peer alive; only turn boundaries change whether it's busy. A
+    // turn that ends on an API error emits `Error` and no `TurnComplete`.
+    pub fn observe(&self, id: PeerId, ev: &ControllerEvent) {
+        let mut table = self.lock();
+        let Some(p) = table.peers.get_mut(&id) else {
+            return;
+        };
+        p.last_event = Instant::now();
+        p.flagged = false;
+        match ev {
+            ControllerEvent::UserMessage { .. }
+            | ControllerEvent::AssistantText { .. }
+            | ControllerEvent::AssistantThinking { .. }
+            | ControllerEvent::ToolUseStart { .. }
+            | ControllerEvent::ToolResult { .. } => p.busy = true,
+            ControllerEvent::TurnComplete
+            | ControllerEvent::MaxIterations
+            | ControllerEvent::Error { .. } => p.busy = false,
+            ControllerEvent::PermissionRequest { .. } => p.awaiting_verdict = true,
+            ControllerEvent::PermissionResolved { .. } => p.awaiting_verdict = false,
+            _ => {}
+        }
+    }
+
+    // Supervised peers busy but silent for at least `limit`, as (name, session id, silence),
+    // each reported once per silent stretch.
+    pub fn take_silent(&self, limit: Duration) -> Vec<(String, Option<String>, Duration)> {
+        let now = Instant::now();
+        let mut table = self.lock();
+        let mut silent: Vec<_> = table
+            .peers
+            .values_mut()
+            .filter(|p| p.supervised && p.busy && !p.awaiting_verdict && !p.flagged)
+            .filter(|p| now - p.last_event >= limit)
+            .map(|p| {
+                p.flagged = true;
+                (
+                    p.who.name.clone(),
+                    p.who.session_id.clone(),
+                    now - p.last_event,
+                )
+            })
+            .collect();
+        silent.sort();
+        silent
+    }
+
     // A change counts as a roster change, so Capabilities carries it to clients.
     pub fn set_summary(&self, id: PeerId, summary: Option<String>) {
         let changed = self
@@ -424,6 +479,10 @@ impl PeerTable {
                 spawner: reg.spawner,
                 recent: VecDeque::new(),
                 summary: None,
+                busy: false,
+                awaiting_verdict: false,
+                last_event: Instant::now(),
+                flagged: false,
             },
         );
         self.unclaimed.push((
