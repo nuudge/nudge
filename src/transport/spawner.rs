@@ -1,23 +1,39 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::io::BufReader;
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use super::wire::{FrameReader, FrameWriter, LineReader, LineWriter};
 
-// One request per connection, after a Hello each way that carries the versions.
+// One request per connection, after a Hello each way that carries the versions. New
+// requests are added as variants, so an older client still speaks to a newer spawner.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum SpawnerRequest {
     Hello { version: String },
+    Start(StartRequest),
     Stop,
+}
+
+// `env` is the caller's whole environment: the session gets exactly it, nothing of the
+// spawner's own. `socket` is how the spawner knows the host is up.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StartRequest {
+    pub exe: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: Vec<(String, String)>,
+    pub socket: PathBuf,
+    pub log: PathBuf,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum SpawnerReply {
     Hello { version: String },
+    Started,
+    Failed { error: String },
     Stopping,
 }
 

@@ -2,20 +2,13 @@ use anyhow::{Context, Result};
 use std::future::Future;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
 
 use crate::coding;
 use crate::core::store::SessionRow;
 use crate::core::{
     BrokerHandle, ClientIdentity, PeerRegistration, SpawnRequest, UiEvent, is_listening,
 };
-use crate::logging;
 use crate::transport::SocketClient;
-
-// Covers the MCP bootstrap, which runs before the host binds its socket.
-const START_TIMEOUT: Duration = Duration::from_secs(30);
-const LOG_TAIL_LINES: usize = 10;
 
 // Makes a session on this machine a peer of this one over its socket, starting it
 // headless first if it has ended.
@@ -164,48 +157,20 @@ async fn lock(path: PathBuf) -> Result<RunLock> {
 async fn start_host(target: &SessionRow, socket: &Path) -> Result<()> {
     let label = label(target);
     tracing::info!(session = %target.id, cwd = %target.cwd, "starting a background host");
-    let log_path = socket.with_extension("log");
-    let log = logging::open_run_log(&log_path, chrono::Local::now())?;
-    let mut child =
-        tokio::process::Command::new(std::env::current_exe().context("locating the nudge binary")?)
-            .args([
-                "--daemon",
-                "--local",
-                "--needs-answerer",
-                "--resume",
-                &target.id,
-            ])
-            .current_dir(&target.cwd)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log)
-            // Its own process group, so terminal signals (a Ctrl-C here) don't reach it.
-            .process_group(0)
-            .spawn()
-            .with_context(|| format!("starting session {label} in {}", target.cwd))?;
-
-    let deadline = tokio::time::Instant::now() + START_TIMEOUT;
-    loop {
-        if is_listening(socket) {
-            return Ok(());
-        }
-        if let Some(status) = child.try_wait()? {
-            anyhow::bail!(
-                "session {label} exited ({status}) before it started listening:\n{}",
-                logging::log_tail(&log_path, LOG_TAIL_LINES)
-            );
-        }
-        if tokio::time::Instant::now() >= deadline {
-            // Unbound means unsupervised, so nothing else would ever stop it.
-            let _ = child.kill().await;
-            anyhow::bail!(
-                "session {label} didn't start within {}s:\n{}",
-                START_TIMEOUT.as_secs(),
-                logging::log_tail(&log_path, LOG_TAIL_LINES)
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let args = [
+        "--daemon",
+        "--local",
+        "--needs-answerer",
+        "--resume",
+        &target.id,
+    ];
+    super::spawner::start_session(
+        args.map(String::from).to_vec(),
+        Path::new(&target.cwd),
+        socket,
+    )
+    .await
+    .with_context(|| format!("starting session {label} in {}", target.cwd))
 }
 
 // The full id, not a prefix, so the label also works as a `--resume` argument.
@@ -222,6 +187,7 @@ mod tests {
     use crate::transport::{PeerAccept, bind_listener, serve_socket};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
     use tokio::sync::mpsc;
     use tokio::time::timeout;
 

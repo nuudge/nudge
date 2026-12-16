@@ -13,7 +13,9 @@ use crate::coding;
 use crate::core::is_listening;
 use crate::logging;
 use crate::transport;
-use crate::transport::spawner::{SpawnerConn, SpawnerReply, SpawnerRequest, serve_spawner_conn};
+use crate::transport::spawner::{
+    SpawnerConn, SpawnerReply, SpawnerRequest, StartRequest, serve_spawner_conn,
+};
 use crate::transport::wire::{LineReader, LineWriter};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -21,6 +23,8 @@ const SOCKET: &str = "spawner.sock";
 const LOCK: &str = "spawner.lock";
 const LOG: &str = "spawner.log";
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
+// Covers the MCP bootstrap, which runs before a host binds its socket.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
 // Covers an old spawner still exiting after a version-mismatch Stop.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOG_TAIL_LINES: usize = 10;
@@ -99,6 +103,12 @@ async fn handle_conn(stream: UnixStream, stop: mpsc::Sender<()>) {
         VERSION,
         |request| async move {
             match request {
+                SpawnerRequest::Start(request) => match start(request).await {
+                    Ok(()) => SpawnerReply::Started,
+                    Err(e) => SpawnerReply::Failed {
+                        error: format!("{e:#}"),
+                    },
+                },
                 SpawnerRequest::Stop => {
                     let _ = stop.try_send(());
                     SpawnerReply::Stopping
@@ -113,6 +123,102 @@ async fn handle_conn(stream: UnixStream, stop: mpsc::Sender<()>) {
     if let Err(e) = served {
         tracing::warn!(error = %format!("{e:#}"), "spawner request failed");
     }
+}
+
+// Ok once the host listens on `socket`. The env is the caller's alone, never the
+// spawner's own. The host then runs unwatched; a task only reaps it.
+async fn start(request: StartRequest) -> Result<()> {
+    info!(cwd = %request.cwd.display(), args = ?request.args, "starting a session host");
+    let log = logging::open_run_log(&request.log, chrono::Local::now())?;
+    let mut child = tokio::process::Command::new(&request.exe)
+        .args(&request.args)
+        .env_clear()
+        .envs(request.env)
+        .current_dir(&request.cwd)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        // Its own process group, so a signal sent to the spawner's group spares it.
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("running {}", request.exe.display()))?;
+
+    let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+    loop {
+        if is_listening(&request.socket) {
+            break;
+        }
+        if let Some(status) = child.try_wait()? {
+            anyhow::bail!(
+                "exited ({status}) before it started listening:\n{}",
+                logging::log_tail(&request.log, LOG_TAIL_LINES)
+            );
+        }
+        if tokio::time::Instant::now() >= deadline {
+            // Unbound means unsupervised, so nothing else would ever stop it.
+            let _ = child.kill().await;
+            anyhow::bail!(
+                "didn't start within {}s:\n{}",
+                START_TIMEOUT.as_secs(),
+                logging::log_tail(&request.log, LOG_TAIL_LINES)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let pid = child.id();
+    tokio::spawn(async move {
+        match child.wait().await {
+            Ok(status) => info!(pid, %status, "session host exited"),
+            Err(e) => tracing::warn!(pid, error = %e, "waiting on a session host"),
+        }
+    });
+    Ok(())
+}
+
+// Starts a session host through the spawner with this process's environment and the
+// given cwd, which is what running nudge there would give it.
+pub async fn start_session(args: Vec<String>, cwd: &Path, socket: &Path) -> Result<()> {
+    let request = StartRequest {
+        exe: stable_exe()?,
+        args,
+        cwd: cwd.to_path_buf(),
+        env: caller_env(),
+        socket: socket.to_path_buf(),
+        log: socket.with_extension("log"),
+    };
+    let conn = connect().await?;
+    let reply = tokio::time::timeout(
+        START_TIMEOUT + LAUNCH_TIMEOUT,
+        conn.request(SpawnerRequest::Start(request)),
+    )
+    .await
+    .context("the spawner never answered the start request")??;
+    match reply {
+        SpawnerReply::Started => Ok(()),
+        SpawnerReply::Failed { error } => anyhow::bail!("{error}"),
+        other => anyhow::bail!("unexpected spawner reply: {other:?}"),
+    }
+}
+
+// Frames are JSON, so a variable that isn't UTF-8 can't travel.
+fn caller_env() -> Vec<(String, String)> {
+    let mut dropped = 0;
+    let env = std::env::vars_os()
+        .filter_map(|(k, v)| match (k.into_string(), v.into_string()) {
+            (Ok(k), Ok(v)) => Some((k, v)),
+            _ => {
+                dropped += 1;
+                None
+            }
+        })
+        .collect();
+    if dropped > 0 {
+        tracing::warn!(
+            dropped,
+            "left non-UTF-8 variables out of a session's environment"
+        );
+    }
+    env
 }
 
 // Starts the spawner if none answers, and replaces one older than this binary. A newer
@@ -314,6 +420,77 @@ mod tests {
         drop(held);
         assert!(take_lock(&path, Duration::ZERO).await.unwrap().is_some());
         std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn a_host_gets_exactly_the_callers_env_and_cwd_and_a_failure_quotes_its_log() {
+        let socket = temp_path("sock");
+        let listener = transport::bind_listener(&socket).unwrap();
+        let serving = tokio::spawn(accept_loop(listener));
+        let cwd = std::env::temp_dir().join(format!("sp-cwd-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let host_socket = temp_path("sock");
+        let request = StartRequest {
+            exe: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "pwd -P > where; env > env; echo boom; exit 3".into(),
+            ],
+            cwd: cwd.clone(),
+            env: vec![("ONLY_THIS".into(), "from the caller".into())],
+            socket: host_socket.clone(),
+            log: host_socket.with_extension("log"),
+        };
+
+        let conn = SpawnerConn::open(&socket, VERSION).await.unwrap();
+        let reply = conn.request(SpawnerRequest::Start(request)).await.unwrap();
+        let SpawnerReply::Failed { error } = reply else {
+            panic!("expected Failed, got {reply:?}");
+        };
+        assert!(
+            error.contains("exited") && error.contains("boom"),
+            "{error}"
+        );
+        let env = std::fs::read_to_string(cwd.join("env")).unwrap();
+        assert!(env.contains("ONLY_THIS=from the caller"), "{env}");
+        for inherited in ["HOME=", "PATH=/usr", "NUDGE_LOG="] {
+            assert!(
+                !env.lines().any(|l| l.starts_with(inherited)),
+                "{inherited} leaked: {env}"
+            );
+        }
+        let pwd = std::fs::read_to_string(cwd.join("where")).unwrap();
+        assert_eq!(pwd.trim(), cwd.canonicalize().unwrap().to_str().unwrap());
+
+        serving.abort();
+        std::fs::remove_dir_all(&cwd).ok();
+        for f in [socket, host_socket.with_extension("log")] {
+            std::fs::remove_file(f).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_counts_as_started_once_its_socket_listens() {
+        let host_socket = temp_path("sock");
+        let binding = host_socket.clone();
+        let binder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            std::os::unix::net::UnixListener::bind(&binding).unwrap()
+        });
+        let started = start(StartRequest {
+            exe: "/bin/sleep".into(),
+            args: vec!["2".into()],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            socket: host_socket.clone(),
+            log: host_socket.with_extension("log"),
+        })
+        .await;
+        assert!(started.is_ok(), "{started:?}");
+        drop(binder.await.unwrap());
+        for f in [host_socket.clone(), host_socket.with_extension("log")] {
+            std::fs::remove_file(f).ok();
+        }
     }
 
     #[tokio::test]
