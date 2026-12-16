@@ -194,6 +194,17 @@ pub fn open_new() -> Result<Session> {
     Session::create(cwd, store)
 }
 
+// A new session's row in the cwd, for a host started with `--resume` on it.
+pub fn create_session() -> Result<SessionRow> {
+    let cwd = std::env::current_dir().context("could not determine cwd")?;
+    let store = open_store()?;
+    let id = uuid::Uuid::new_v4().to_string();
+    store.insert_session(&id, &cwd.display().to_string(), None, None)?;
+    store
+        .session(&id)?
+        .with_context(|| format!("no session {id} in the store"))
+}
+
 pub fn new_child(parent: &str, task: &str) -> Result<SessionRow> {
     let cwd = std::env::current_dir().context("could not determine cwd")?;
     new_child_in(&open_store()?, &cwd.display().to_string(), parent, task)
@@ -264,10 +275,17 @@ pub fn parent_of(session_id: &str) -> Result<Option<SessionRow>> {
 
 pub fn open_resume(reference: &str) -> Result<Resumed> {
     let cwd = std::env::current_dir().context("could not determine cwd")?;
+    let row = resume_target(reference)?;
+    Session::open(&row.id, cwd, open_store()?)
+}
+
+// The session `--resume <reference>` means from the cwd, refused if it belongs elsewhere.
+pub fn resume_target(reference: &str) -> Result<SessionRow> {
+    let cwd = std::env::current_dir().context("could not determine cwd")?;
     let store = open_store()?;
     let row = resolve_session(&store, &cwd.display().to_string(), reference, |_| false)?;
     check_resume_dir(&row, &cwd.display().to_string())?;
-    Session::open(&row.id, cwd, store)
+    Ok(row)
 }
 
 // The tools are rooted at the cwd, so resuming elsewhere would point a session's history

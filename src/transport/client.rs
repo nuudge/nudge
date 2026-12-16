@@ -11,13 +11,14 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use super::encryption::Cipher;
+use super::pairing::PairingCodes;
 use super::wire::{
     ClientFrame, FrameReader, FrameWriter, LineReader, LineWriter, ServerFrame, WsReader, WsWriter,
     keepalive_timer, spawn_writer,
 };
 use crate::core::{
-    BrokerHandle, ClientIdentity, Controller, ControllerEvent, PeerRegistration, SessionHandle,
-    UiEvent,
+    BrokerHandle, ClientIdentity, Controller, ControllerEvent, HandoffStatus, PeerRegistration,
+    SessionHandle, UiEvent,
 };
 
 // Matches the in-process host's CHANNEL_CAPACITY so backpressure behaves the same
@@ -35,6 +36,7 @@ const RESTART_HINT_AFTER: Duration = Duration::from_secs(120);
 // Bridges a daemon's Unix socket to the in-memory `Controller` channels, so the TUI
 // runs unchanged against a remote daemon. Dropping the `Controller` tears the
 // connection down.
+#[derive(Clone)]
 pub struct SocketClient {
     socket_path: PathBuf,
 }
@@ -42,6 +44,33 @@ pub struct SocketClient {
 impl SocketClient {
     pub fn new(socket_path: PathBuf) -> Self {
         Self { socket_path }
+    }
+
+    // Takes an `--owned` host's lease. `None` = someone else holds it.
+    pub async fn own(&self) -> Result<Option<Lease>> {
+        let stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| format!("connecting to session at {}", self.socket_path.display()))?;
+        let (read_half, write_half) = stream.into_split();
+        let mut reader = LineReader::new(BufReader::new(read_half));
+        let mut writer = LineWriter(write_half);
+        writer.send(&ClientFrame::Own).await?;
+        let codes = match reader.recv().await? {
+            Some(ServerFrame::Owned { codes }) => codes,
+            Some(ServerFrame::Busy) => return Ok(None),
+            other => anyhow::bail!("unexpected lease response: {other:?}"),
+        };
+        let (handoff_tx, handoff_rx) = mpsc::unbounded_channel();
+        let (status_tx, status) = mpsc::channel(CHANNEL_CAPACITY);
+        tokio::spawn(hold_lease(reader, writer, handoff_rx, status_tx));
+        Ok(Some(Lease {
+            codes,
+            status,
+            handle: OwnerHandle {
+                client: self.clone(),
+                handoff: handoff_tx,
+            },
+        }))
     }
 
     pub(crate) async fn connect(
@@ -110,6 +139,58 @@ impl SessionHandle for SocketClient {
 
     // The connection lives in the bridge tasks; dropping the `Controller` ends it.
     fn detach(&self) {}
+}
+
+pub struct Lease {
+    pub codes: Option<PairingCodes>,
+    pub status: mpsc::Receiver<HandoffStatus>,
+    pub handle: OwnerHandle,
+}
+
+// The owner's `SessionHandle`. Dropping it closes the lease, which ends the session.
+pub struct OwnerHandle {
+    client: SocketClient,
+    handoff: mpsc::UnboundedSender<()>,
+}
+
+impl SessionHandle for OwnerHandle {
+    async fn attach(&self, who: ClientIdentity) -> Option<Controller> {
+        self.client.attach(who).await
+    }
+
+    fn detach(&self) {
+        let _ = self.handoff.send(());
+    }
+}
+
+async fn hold_lease<R, W>(
+    mut reader: R,
+    mut writer: W,
+    mut handoff: mpsc::UnboundedReceiver<()>,
+    status: mpsc::Sender<HandoffStatus>,
+) where
+    R: FrameReader<ServerFrame>,
+    W: FrameWriter<ClientFrame>,
+{
+    loop {
+        tokio::select! {
+            request = handoff.recv() => match request {
+                Some(()) => {
+                    if writer.send(&ClientFrame::Handoff).await.is_err() {
+                        return;
+                    }
+                }
+                None => return,
+            },
+            frame = reader.recv() => match frame {
+                Ok(Some(ServerFrame::Handoff(s))) => {
+                    let _ = status.send(s).await;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return,
+            },
+        }
+    }
 }
 
 // Unlike a Unix socket, a relayed connection can die under a live TUI (a laptop

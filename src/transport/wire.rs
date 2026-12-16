@@ -11,7 +11,8 @@ use tokio::time::{Instant, Interval, interval_at, timeout_at};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::encryption::Cipher;
-use crate::core::{ClientIdentity, ControllerEvent, UiEvent};
+use super::pairing::PairingCodes;
+use crate::core::{ClientIdentity, ControllerEvent, HandoffStatus, UiEvent};
 
 // Newline-delimited JSON over byte streams: compact `serde_json` output escapes every
 // newline, so a bare `\n` is an unambiguous frame terminator.
@@ -36,6 +37,11 @@ pub enum ClientFrame {
         seq: u64,
         event: ControllerEvent,
     },
+    // Opens the owner lease, a connection of its own: an `--owned` host ends when it
+    // closes. Never sent by the phone.
+    Own,
+    // On the lease: `/background`, so the host dials its relay legs.
+    Handoff,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -63,6 +69,12 @@ pub enum ServerFrame {
     },
     // Never sent to a non-offering client.
     ReverseCommand(UiEvent),
+    // Lease granted; `codes` is set when the host has a relay.
+    Owned {
+        codes: Option<PairingCodes>,
+    },
+    // On the lease: relay progress for the owner's pair screen.
+    Handoff(HandoffStatus),
 }
 
 // Flushes per frame to keep the interactive control channel low-latency.

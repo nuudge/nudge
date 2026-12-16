@@ -35,6 +35,12 @@ const SPAWNER_ENV: &[&str] = &["HOME", "NUDGE_LOG"];
 pub async fn serve() -> Result<()> {
     let dir = coding::run_dir()?;
     let Some(_lock) = take_lock(&dir.join(LOCK), LOCK_WAIT).await? else {
+        // Stderr is spawner.log, which a failing client quotes.
+        eprintln!(
+            "another spawner holds {} past {}s; exiting",
+            dir.join(LOCK).display(),
+            LOCK_WAIT.as_secs()
+        );
         return Ok(());
     };
     logging::init(&dir.join(LOG), logging::Mode::Headless)?;
@@ -176,8 +182,13 @@ async fn start(request: StartRequest) -> Result<()> {
 }
 
 // Starts a session host through the spawner with this process's environment and the
-// given cwd, which is what running nudge there would give it.
-pub async fn start_session(args: Vec<String>, cwd: &Path, socket: &Path) -> Result<()> {
+// given cwd, which is what running nudge there would give it. `conn` is from `connect`.
+pub async fn start_session(
+    conn: SpawnerConn,
+    args: Vec<String>,
+    cwd: &Path,
+    socket: &Path,
+) -> Result<()> {
     let request = StartRequest {
         exe: stable_exe()?,
         args,
@@ -186,7 +197,6 @@ pub async fn start_session(args: Vec<String>, cwd: &Path, socket: &Path) -> Resu
         socket: socket.to_path_buf(),
         log: socket.with_extension("log"),
     };
-    let conn = connect().await?;
     let reply = tokio::time::timeout(
         START_TIMEOUT + LAUNCH_TIMEOUT,
         conn.request(SpawnerRequest::Start(request)),
@@ -283,11 +293,17 @@ async fn launch(dir: &Path) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    // Its own session, so closing this terminal never signals it.
+    let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(3, 65536) as libc::c_int;
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
+            // Its own session, so closing this terminal never signals it.
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
+            }
+            // Fds this process inherited without CLOEXEC (a shell's, a pipe a caller
+            // waits on) would otherwise stay open for the spawner's whole life.
+            for fd in 3..max_fd {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
             }
             Ok(())
         });

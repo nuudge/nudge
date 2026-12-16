@@ -64,6 +64,18 @@ pub struct Pairing {
     pub scope: PairingScope,
 }
 
+// What the owner's pair screen shows for each scope. It carries the E2E keys, so it
+// goes only to the owner over the 0600 session socket.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PairingCodes {
+    pub qr: String,
+    pub code: String,
+    pub qr_watch: String,
+    pub code_watch: String,
+    pub qr_agent: String,
+    pub code_agent: String,
+}
+
 impl Pairing {
     // `relay_base` is scheme + host[:port], no path.
     pub fn generate(relay_base: String) -> Self {

@@ -164,13 +164,19 @@ async fn start_host(target: &SessionRow, socket: &Path) -> Result<()> {
         "--resume",
         &target.id,
     ];
-    super::spawner::start_session(
-        args.map(String::from).to_vec(),
-        Path::new(&target.cwd),
-        socket,
-    )
-    .await
-    .with_context(|| format!("starting session {label} in {}", target.cwd))
+    let start = async {
+        let conn = super::spawner::connect().await?;
+        super::spawner::start_session(
+            conn,
+            args.map(String::from).to_vec(),
+            Path::new(&target.cwd),
+            socket,
+        )
+        .await
+    };
+    start
+        .await
+        .with_context(|| format!("starting session {label} in {}", target.cwd))
 }
 
 // The full id, not a prefix, so the label also works as a `--resume` argument.
@@ -326,6 +332,7 @@ mod tests {
                 identity: agent("child-x"),
                 registrar,
             },
+            None,
         ));
         (serve, back)
     }
@@ -455,6 +462,7 @@ mod tests {
                 identity: agent("target"),
                 registrar: target_reg_tx,
             },
+            None,
         ));
 
         let bb_self = spawn_bare_broker(Vec::new());

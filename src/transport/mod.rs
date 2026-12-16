@@ -9,9 +9,10 @@ pub mod wire;
 
 pub use client::{RelayClient, SocketClient};
 pub use daemon::{
-    PeerAccept, RelayLeg, bind_listener, run_relay_daemon, serve_relay_handoff, serve_socket,
+    OwnerSeat, PeerAccept, RelayLeg, bind_listener, run_relay_daemon, serve_relay_handoff,
+    serve_socket,
 };
-pub use pairing::{Pairing, PairingScope};
+pub use pairing::{Pairing, PairingCodes, PairingScope};
 
 #[cfg(test)]
 mod tests;

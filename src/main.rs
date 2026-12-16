@@ -48,9 +48,9 @@ async fn main() -> Result<()> {
         return run::attach::run(target, &cli).await;
     }
 
-    // Every interactive run makes sure the spawner is up, starting it on first use.
-    if !cli.daemon && !cli.print_prompt {
-        run::spawner::connect().await?;
+    // The interactive TUI is a client: the spawner starts its host, started on first use.
+    if !cli.daemon && !cli.owned && !cli.print_prompt {
+        return run::client::run(cli).await;
     }
 
     // A no-op if the host failed before it installed the logger.

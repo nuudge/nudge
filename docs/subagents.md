@@ -72,8 +72,9 @@ revived; for any other session, use `/connect-peer`.
 
 - **Within the 60 seconds** the child is still running, so the parent simply becomes its
   supervisor again. Nothing is lost, not even a turn that was in flight.
-- **Later**, the child has ended; reviving starts it again in the background from its
-  session log, up to its last completed turn, and the parent supervises it.
+- **Later**, the child has ended; reviving has the spawner start it again in the background
+  from its session log, up to its last completed turn, with the parent's environment, and
+  the parent supervises it.
 - **If someone else answers its prompts** (you `--attach`ed to it, `--resume`d it, or
   another agent supervises it), revive fails with an "already taken" error that points at
   `/connect-peer`.

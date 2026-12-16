@@ -63,8 +63,16 @@ OPTIONS:
     --connect <target>   At startup, make another session a peer of this one (an id,
                          name, or pairing code, as with /connect-peer)
     --watch, --peer      (--daemon) Also mint a watch-only / agent-peer pairing code
+    --spawner-stop       Stop the background spawner; running sessions keep running
     -h, --help           Show help
 ```
+
+Every session runs in a process of its own, started by the spawner, a background process
+that the first `nudge` starts and that stays up until reboot or `nudge --spawner-stop`. A
+session gets the cwd and environment of the `nudge` that asked for it, so it behaves as if
+it ran in your shell. Quitting the TUI or closing its terminal still ends the session. If
+the spawner can't be reached, `nudge` exits with an error naming
+`~/.nudge/run/spawner.log`.
 
 The `--daemon` / `--attach` flags are about detaching and remote control — see
 [Remote control & relay](remote-and-relay.md). `--connect` is covered in

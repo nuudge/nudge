@@ -74,8 +74,9 @@ and each drop is logged.
 1. Connect and send Hello. If the spawner answers and isn't older, use it.
 2. If it is older: send `Stop`, then wait for its socket to stop answering.
 3. Launch `stable_exe --spawner`: `setsid`, stdin null, stdout and stderr to
-   `spawner.log`, cwd `$HOME`, and a minimal environment (`HOME PATH USER LOGNAME
-   TMPDIR LANG NUDGE_LOG`), so no API key sits in a process that never needs one.
+   `spawner.log`, cwd `$HOME`, only `HOME` and `NUDGE_LOG` in its environment so no API
+   key sits in a process that never needs one, and every inherited fd above 2 marked
+   close-on-exec, so it never pins a pipe or tty fd of whatever launched it.
    Then wait up to 5 s for the socket and Hello again.
 
 Racing clients both launch, the loser fails the flock and exits, and both connect to the
@@ -104,9 +105,10 @@ clients working.
 ## Thin-client `nudge` with owner parity
 
 Plain `nudge [--resume r] [--connect t] [--thinking m]`:
-1. Resolves the session in the client: a new row in the cwd (what `Session::create` does
-   now), or `--resume` resolved with the same cwd check as today. It refuses a session
-   that is already running.
+1. Checks the config the host will read (`Config::from_env` over the same environment),
+   resolves `--resume` with the same cwd check as today, and connects to the spawner.
+   Only then does it create a new session's row, so a failed start leaves none. It
+   refuses a session that is already running.
 2. Asks the spawner to start `--owned --resume <id>`, with `--connect` and `--thinking`
    passed through.
 3. Takes the **owner lease**: a second connection to `<id>.sock` sending `ClientFrame::Own`.
