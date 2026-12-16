@@ -101,6 +101,14 @@ pub struct Cli {
     /// (this directory), then exit.
     #[arg(long, value_name = "id|name")]
     pub log: Option<String>,
+
+    /// Internal: run the spawner, the background process that starts session hosts.
+    #[arg(long, hide = true, group = "run_mode")]
+    pub spawner: bool,
+
+    /// Stop the background spawner, then exit. Running sessions keep running.
+    #[arg(long, group = "run_mode")]
+    pub spawner_stop: bool,
 }
 
 fn parse_age(s: &str) -> Result<Duration, String> {
@@ -189,6 +197,14 @@ mod tests {
             );
         }
         assert!(parse(&["--older-than", "7d"]).is_err());
+    }
+
+    #[test]
+    fn spawner_flags_stand_alone() {
+        assert!(parse(&["--spawner"]).unwrap().spawner);
+        assert!(parse(&["--spawner-stop"]).unwrap().spawner_stop);
+        assert!(parse(&["--spawner", "--daemon"]).is_err());
+        assert!(parse(&["--spawner-stop", "--attach", "x"]).is_err());
     }
 
     #[test]

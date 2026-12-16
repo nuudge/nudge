@@ -4,6 +4,7 @@ pub mod client;
 pub mod daemon;
 pub mod encryption;
 pub mod pairing;
+pub mod spawner;
 pub mod wire;
 
 pub use client::{RelayClient, SocketClient};

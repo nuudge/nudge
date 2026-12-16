@@ -17,9 +17,19 @@ use crate::cli::Cli;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    // Before dotenv: the spawner starts sessions with their callers' environments, so it
+    // loads none of its own, keys included.
+    if cli.spawner {
+        return run::spawner::serve().await;
+    }
+
     config::load_dotenv();
 
-    let cli = Cli::parse();
+    if cli.spawner_stop {
+        return run::spawner::stop().await;
+    }
 
     // These run before `run::host`: they need no API key or session.
     if cli.list {
@@ -36,6 +46,11 @@ async fn main() -> Result<()> {
 
     if let Some(target) = &cli.attach {
         return run::attach::run(target, &cli).await;
+    }
+
+    // Every interactive run makes sure the spawner is up, starting it on first use.
+    if !cli.daemon && !cli.print_prompt {
+        run::spawner::connect().await?;
     }
 
     // A no-op if the host failed before it installed the logger.

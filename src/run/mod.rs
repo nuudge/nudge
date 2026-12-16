@@ -2,6 +2,7 @@ pub mod attach;
 mod daemon;
 mod local;
 mod local_peer;
+pub mod spawner;
 
 use anyhow::Result;
 use tracing::{info, warn};
