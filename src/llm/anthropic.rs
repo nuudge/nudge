@@ -3,6 +3,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use super::{ContentBlock, Message, Provider, Request, Response, Usage, WEB_FETCH_TOOL};
 
@@ -10,6 +11,10 @@ const API_URL: &str = "https://api.anthropic.com/v1/messages";
 const COUNT_TOKENS_URL: &str = "https://api.anthropic.com/v1/messages/count_tokens";
 const MODELS_URL: &str = "https://api.anthropic.com/v1/models";
 const CONTEXT_MANAGEMENT_BETA: &str = "context-management-2025-06-27";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+// Responses aren't streamed, so nothing arrives until the whole reply is generated; this
+// sits well above a full `MAX_TOKENS` reply and still ends a stalled connection.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModelCaps {
@@ -48,7 +53,7 @@ pub struct AnthropicProvider {
 impl AnthropicProvider {
     pub fn new(api_key: String) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: http_client(REQUEST_TIMEOUT),
             api_key,
             caps: Mutex::new(HashMap::new()),
         }
@@ -160,6 +165,14 @@ impl AnthropicProvider {
             warning,
         }
     }
+}
+
+fn http_client(request_timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(request_timeout)
+        .build()
+        .expect("the HTTP client config is static")
 }
 
 // Server tools go first so the caller's stable prefix keeps its order; the
@@ -571,6 +584,26 @@ fn messages_with_floating_breakpoint(messages: &[Message]) -> Vec<serde_json::Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stalled_connection_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accepts and reads nothing back, like a server that never answers.
+        let server = tokio::spawn(async move {
+            let (_conn, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let started = std::time::Instant::now();
+        let err = http_client(Duration::from_millis(300))
+            .post(format!("http://{addr}/v1/messages"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.is_timeout(), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        server.abort();
+    }
 
     #[test]
     fn models_response_maps_to_label_id_window_in_order() {
