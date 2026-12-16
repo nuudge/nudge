@@ -55,7 +55,8 @@ A `SessionHost` owns two long-lived tokio tasks, plus the channels between them:
 - the **agent loop** (`run_agent`) — the **turn executor**. It owns the
   conversation (`messages`): model requests, tool execution, steering turns. Its
   input is conversation only: user and peer messages (coalesced, capped per turn)
-  and supervised peers' check-ins, which it reads only between turns.
+  and supervised peers' check-ins and alerts (a lost child), which it reads only between
+  turns.
 
 The rule for where work goes: anything that reads or writes the conversation runs
 in the loop; everything else runs in the control plane. So nothing waits for a
@@ -82,7 +83,7 @@ graph LR
   loop -->|"log(message)"| session
   loop -->|"AgentEvent (+ oneshot for permission)"| broker
   loop -->|"git branch (watch)"| broker
-  broker -->|"user messages, Quit, check-ins"| loop
+  broker -->|"user messages, Quit, check-ins, alerts"| loop
   broker -->|"SessionMeta: model, mode (watch)"| loop
 
   subgraph fe [front-end · same or remote process]
@@ -110,8 +111,8 @@ graph LR
   The loop also publishes its git branch at each turn end on a `watch`; the broker
   folds it into its session state and emits `SessionInfo` when that state changes.
   The broker reads every peer edge itself (narration, disconnects, registrations, in
-  `core/control/peers.rs`), hands supervised peers' check-ins to the loop between
-  turns, and emits `Capabilities` (the command/model/MCP catalog plus the roster)
+  `core/control/peers.rs`), hands supervised peers' check-ins and alerts to the loop
+  between turns, and emits `Capabilities` (the command/model/MCP catalog plus the roster)
   after a roster change or an MCP load or unload. Deliberately **not** serializable.
 - **`ControllerEvent`** - broker → front-end: a `Clone + Serialize` mirror of
   `AgentEvent` with the `oneshot` terminated and `UserMessage` echoes +

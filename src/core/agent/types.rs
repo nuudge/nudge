@@ -10,7 +10,7 @@ use crate::core::identity::Author;
 use crate::core::peer::{PeerFactory, PeerSet};
 use crate::llm::SystemBlock;
 
-use super::supervision::CheckIn;
+use super::supervision::PeerInput;
 
 pub struct AgentConfig {
     pub max_tokens: u32,
@@ -54,8 +54,8 @@ pub type LoopInput = (Option<Author>, UiEvent);
 // edges added at runtime (e.g. a dialed peer).
 pub struct AgentIo {
     pub ui_rx: mpsc::UnboundedReceiver<LoopInput>,
-    // Supervised peers' permission requests, forwarded by the broker.
-    pub checkin_rx: mpsc::UnboundedReceiver<CheckIn>,
+    // Supervised peers' check-ins and alerts, forwarded by the broker.
+    pub peer_rx: mpsc::UnboundedReceiver<PeerInput>,
     pub agent_tx: mpsc::Sender<AgentEvent>,
     pub peers: PeerSet,
     // None = this agent may not spawn.

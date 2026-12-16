@@ -21,7 +21,7 @@ mod types;
 pub use types::{AgentConfig, AgentIo, Backend, LoopInput};
 
 use dispatch::dispatch_tools;
-use supervision::attribute_message;
+use supervision::{PeerInput, attribute_message};
 
 // About 8k tokens: a long paste plus follow-ups still merges, but a flood queued behind
 // a long turn can't become one request near the context limit.
@@ -52,7 +52,7 @@ async fn run_loop<P: Provider, B: Backend>(
 ) -> Result<()> {
     let AgentIo {
         mut ui_rx,
-        mut checkin_rx,
+        mut peer_rx,
         agent_tx,
         peers,
         peer_factory,
@@ -126,9 +126,15 @@ async fn run_loop<P: Provider, B: Backend>(
                         Some(input) => input,
                         None => return Ok(()),
                     },
-                    // Read only here, between turns: steering adds to `messages`, which
-                    // mid-turn would split a tool_use from its tool_result.
-                    Some(checkin) = checkin_rx.recv() => {
+                    // Read only here, between turns (see `PeerInput`).
+                    Some(input) = peer_rx.recv() => {
+                        let checkin = match input {
+                            PeerInput::CheckIn(checkin) => checkin,
+                            PeerInput::Alert(text) => {
+                                tracing::info!("peer alert delivered to the model");
+                                break (None, text);
+                            }
+                        };
                         // It waited out the turn, during which its edge may have been
                         // dismissed, replaced or lost; ids are never reused.
                         if !peers.is_supervised(checkin.pid) {
