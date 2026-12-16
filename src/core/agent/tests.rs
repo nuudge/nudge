@@ -1135,6 +1135,53 @@ async fn steering_escalates_to_the_human() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[tokio::test]
+async fn a_human_deny_after_escalation_tells_the_child_to_skip_and_report() {
+    let (session, dir) = mk_session();
+    let provider = ScriptedProvider {
+        responses: std::sync::Mutex::new(vec![tool_use_response(
+            "RespondToPeer",
+            serde_json::json!({"verdict": "escalate"}),
+        )]),
+        seen_messages: Default::default(),
+        seen_tools: Default::default(),
+    };
+    let peers = PeerSet::default();
+    let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
+    peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+    let (agent_tx, mut agent_rx) = mpsc::channel(16);
+    let task = tokio::spawn(run_agent(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        mk_io(ui_rx, agent_tx, peers, None),
+    ));
+
+    peer_ev
+        .send(ControllerEvent::PermissionRequest {
+            tool_use_id: "t1".into(),
+            tool_name: "Bash".into(),
+            summary: "push to main".into(),
+        })
+        .unwrap();
+    answer_escalation(&mut agent_rx, false).await;
+    match peer_ui.recv().await {
+        Some(UiEvent::PermissionResponse { allow, .. }) => assert!(!allow),
+        other => panic!("expected the human's deny routed to the peer, got {other:?}"),
+    }
+    match peer_ui.recv().await {
+        Some(UiEvent::UserMessage { text }) => assert!(text.contains("Needs you"), "{text}"),
+        other => panic!("expected the skip-and-report message, got {other:?}"),
+    }
+
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
+    task.await.unwrap().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // Returns the escalation's summary and the Notices emitted before it.
 async fn answer_escalation(
     agent_rx: &mut mpsc::Receiver<AgentEvent>,
@@ -1210,6 +1257,12 @@ async fn steering_without_verdict_retries_then_escalates() {
             assert!(!allow);
         }
         other => panic!("expected the human's deny routed to the peer, got {other:?}"),
+    }
+    match peer_ui.recv().await {
+        Some(UiEvent::UserMessage { text }) => {
+            assert!(text.contains("could not judge"), "{text}")
+        }
+        other => panic!("expected the skip-and-report message, got {other:?}"),
     }
 
     ui_tx
@@ -3494,7 +3547,13 @@ async fn auto_mode_never_prompts_the_human() {
 
 // A denied child otherwise waits for guidance forever.
 #[tokio::test]
-async fn auto_mode_deny_without_message_tells_the_child_to_skip_and_report() {
+async fn a_deny_without_message_tells_the_child_to_skip_and_report() {
+    for mode in [SessionMode::Normal, SessionMode::Auto] {
+        deny_without_message_in(mode).await;
+    }
+}
+
+async fn deny_without_message_in(mode: SessionMode) {
     let (session, dir) = mk_session();
     let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_tools = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3519,7 +3578,7 @@ async fn auto_mode_deny_without_message_tells_the_child_to_skip_and_report() {
         FakeBackend,
         session,
         Vec::new(),
-        auto_io(ui_rx, agent_tx, peers, SessionMode::Auto),
+        auto_io(ui_rx, agent_tx, peers, mode),
     ));
 
     peer_ev
@@ -3531,12 +3590,14 @@ async fn auto_mode_deny_without_message_tells_the_child_to_skip_and_report() {
         .unwrap();
 
     match peer_ui.recv().await {
-        Some(UiEvent::PermissionResponse { allow, .. }) => assert!(!allow),
+        Some(UiEvent::PermissionResponse { allow, .. }) => assert!(!allow, "{mode:?}"),
         other => panic!("expected the deny routed to the child, got {other:?}"),
     }
     match peer_ui.recv().await {
-        Some(UiEvent::UserMessage { text }) => assert!(text.contains("Needs you"), "{text}"),
-        other => panic!("expected the skip-and-report message, got {other:?}"),
+        Some(UiEvent::UserMessage { text }) => {
+            assert!(text.contains("Needs you"), "{mode:?}: {text}")
+        }
+        other => panic!("{mode:?}: expected the skip-and-report message, got {other:?}"),
     }
 
     ui_tx.send((None, UiEvent::Quit)).unwrap();

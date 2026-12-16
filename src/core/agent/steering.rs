@@ -26,7 +26,8 @@ const UNJUDGED_SKIP_AND_REPORT: &str = "Your supervisor could not judge that cal
 // prompt cache) and recorded there. The verdict tool is asked for in the prompt, not
 // forced via `tool_choice`: newer models reject forced tool choice.
 // No verdict escalates to the human; in auto mode nothing may wait on the absent human,
-// so escalate isn't offered and a deny always carries a message.
+// so escalate isn't offered. A denied peer waits for its next instruction, so every deny
+// is followed by a message: the redirect, or else a skip-and-report.
 #[allow(clippy::too_many_arguments)] // internal seam; mirrors the loop's own state
 pub(super) async fn run_steering_turn<P: Provider, B: Backend>(
     cfg: &AgentConfig,
@@ -139,15 +140,12 @@ pub(super) async fn run_steering_turn<P: Provider, B: Backend>(
         Verdict::Deny(message) => {
             let message = message
                 .filter(|m| !m.is_empty())
-                .or_else(|| auto.then(|| SKIP_AND_REPORT.to_string()));
-            let closing = match &message {
-                Some(m) => format!(
-                    "Denied {name}'s {} call and redirected it: {m}",
-                    checkin.tool_name
-                ),
-                None => format!("Denied {name}'s {} call.", checkin.tool_name),
-            };
-            (false, message, closing)
+                .unwrap_or_else(|| SKIP_AND_REPORT.to_string());
+            let closing = format!(
+                "Denied {name}'s {} call and redirected it: {message}",
+                checkin.tool_name
+            );
+            (false, Some(message), closing)
         }
         Verdict::Escalate => {
             let _ = agent_tx
@@ -159,7 +157,7 @@ pub(super) async fn run_steering_turn<P: Provider, B: Backend>(
             let allow = ask_human(agent_tx, &checkin, &name).await;
             (
                 allow,
-                None,
+                (!allow).then(|| SKIP_AND_REPORT.to_string()),
                 format!(
                     "Escalated {name}'s {} call to the user; they {} it.",
                     checkin.tool_name,
@@ -190,7 +188,7 @@ pub(super) async fn run_steering_turn<P: Provider, B: Backend>(
             },
         )
         .await;
-    if !allow && let Some(m) = message.filter(|m| !m.is_empty()) {
+    if let Some(m) = message {
         tracing::info!(peer = %name, session = peer_session.as_deref().map(tracing::field::display), tool = %checkin.tool_name, "redirect sent");
         let _ = peers
             .drive(checkin.pid, UiEvent::UserMessage { text: m })
@@ -314,7 +312,7 @@ async fn settle_unjudged(
     last_good_snapshot.restore(messages);
     session.rollback();
     tracing::error!(peer = %name, tool_use_id = %checkin.tool_use_id, reason, "check-in turn rolled back");
-    if auto {
+    let allow = if auto {
         let _ = agent_tx
             .send(AgentEvent::Notice {
                 log: true,
@@ -324,35 +322,19 @@ async fn settle_unjudged(
                 ),
             })
             .await;
-        let _ = peers
-            .drive(
-                checkin.pid,
-                UiEvent::PermissionResponse {
-                    tool_use_id: checkin.tool_use_id.clone(),
-                    allow: false,
-                },
-            )
+        false
+    } else {
+        let _ = agent_tx
+            .send(AgentEvent::Notice {
+                log: true,
+                text: format!(
+                    "couldn't decide peer {name}'s {} call ({reason}) — escalating to you",
+                    checkin.tool_name
+                ),
+            })
             .await;
-        let _ = peers
-            .drive(
-                checkin.pid,
-                UiEvent::UserMessage {
-                    text: UNJUDGED_SKIP_AND_REPORT.into(),
-                },
-            )
-            .await;
-        return Ok(());
-    }
-    let _ = agent_tx
-        .send(AgentEvent::Notice {
-            log: true,
-            text: format!(
-                "couldn't decide peer {name}'s {} call ({reason}) — escalating to you",
-                checkin.tool_name
-            ),
-        })
-        .await;
-    let allow = ask_human(agent_tx, checkin, name).await;
+        ask_human(agent_tx, checkin, name).await
+    };
     let _ = peers
         .drive(
             checkin.pid,
@@ -362,5 +344,15 @@ async fn settle_unjudged(
             },
         )
         .await;
+    if !allow {
+        let _ = peers
+            .drive(
+                checkin.pid,
+                UiEvent::UserMessage {
+                    text: UNJUDGED_SKIP_AND_REPORT.into(),
+                },
+            )
+            .await;
+    }
     Ok(())
 }
