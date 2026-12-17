@@ -730,7 +730,7 @@ async fn relay_two_clients_attach_concurrently() {
 
 async fn expect_notice(ctrl: &mut Controller, want: &str) {
     match next_event(ctrl).await {
-        Some(ControllerEvent::Notice { text }) if text.contains(want) => {}
+        Some(ControllerEvent::Notice { text, .. }) if text.contains(want) => {}
         other => panic!("expected a Notice containing {want:?}, got {other:?}"),
     }
 }

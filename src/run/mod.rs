@@ -201,7 +201,7 @@ pub async fn host(cli: Cli) -> Result<()> {
     // Agents never receive Notices, so a subagent's model isn't told.
     if !cli.daemon {
         let notices = startup_errors.into_iter().chain(size_warning);
-        seed.extend(notices.map(|text| core::ControllerEvent::Notice { text }));
+        seed.extend(notices.map(|text| core::ControllerEvent::Notice { text, peer: None }));
     }
     let peer_identity = core::ClientIdentity {
         kind: core::ClientKind::Agent,
@@ -480,7 +480,7 @@ mod tests {
         request_connect(&bb.handle, ClientIdentity::human("me"), "nudge:secret").await;
 
         match tokio::time::timeout(Duration::from_secs(5), watcher.events.recv()).await {
-            Ok(Some(core::ControllerEvent::Notice { text })) => {
+            Ok(Some(core::ControllerEvent::Notice { text, .. })) => {
                 assert_eq!(text, "peer connections are not available in this session")
             }
             other => panic!("expected the /connect-peer answer, got {other:?}"),

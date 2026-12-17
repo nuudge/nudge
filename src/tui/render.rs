@@ -17,15 +17,122 @@ use super::text::{
 use super::theme::TRUECOLOR;
 use super::{MAX_INPUT_LINES, SPINNER_FRAMES};
 
+const PANEL_SPLIT_MIN_WIDTH: u16 = 100;
+const MAX_PEER_STATUS_ROWS: usize = 3;
+
+// Follows the tail until the reader scrolls up, and resumes once they scroll back down.
+fn settle_scroll(scroll: &mut usize, follow: &mut bool, max: usize) {
+    if *follow || *scroll >= max {
+        *scroll = max;
+        *follow = true;
+    }
+}
+
+// Each log entry's rendered lines and wrapped row count at one width, so a frame wraps
+// only what changed rather than the whole log.
+#[derive(Default)]
+pub(super) struct RowCache {
+    width: u16,
+    expanded: bool,
+    entries: Vec<CachedEntry>,
+}
+
+struct CachedEntry {
+    lines: Vec<Line<'static>>,
+    rows: usize,
+    // A pending tool call's spinner moves every frame, so it is re-rendered until its
+    // result lands.
+    animated: bool,
+}
+
+impl RowCache {
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(super) fn drain_front(&mut self, n: usize) {
+        self.entries.drain(..n.min(self.entries.len()));
+    }
+
+    fn rows(&self) -> usize {
+        self.entries.iter().map(|e| e.rows).sum()
+    }
+}
+
+fn wrapped_rows(lines: &[Line<'static>], width: u16) -> usize {
+    Paragraph::new(lines.to_vec())
+        .wrap(Wrap { trim: false })
+        .line_count(width)
+}
+
+// The lines of the entries overlapping rows `top..top + height`, and where `top` falls
+// within the first of them. Wrapping is per line, so this renders exactly as the full log
+// would scrolled to `top`.
+fn visible_slice<'a>(
+    entries: impl Iterator<Item = (&'a [Line<'static>], usize)>,
+    top: usize,
+    height: usize,
+) -> (Vec<Line<'static>>, u16) {
+    let mut out = Vec::new();
+    let mut offset = None;
+    let mut start = 0;
+    for (lines, rows) in entries {
+        if start >= top + height {
+            break;
+        }
+        let end = start + rows;
+        if end > top {
+            offset.get_or_insert(top.saturating_sub(start));
+            out.extend_from_slice(lines);
+        }
+        start = end;
+    }
+    let offset = u16::try_from(offset.unwrap_or(0)).unwrap_or(u16::MAX);
+    (out, offset)
+}
+
 impl App {
     // `width` is the log viewport's inner width — collapsed lines truncate to it.
+    #[cfg(test)]
     fn render_log(&self, width: usize) -> Vec<Line<'static>> {
         let mut out = if self.splash {
             self.splash_lines(width)
         } else {
             Vec::new()
         };
-        for entry in &self.log {
+        out.extend(self.render_entries(&self.log, width));
+        out
+    }
+
+    // Brings `cache` in line with `entries`; the caller has cleared it if entries were
+    // replaced rather than appended to.
+    fn refresh_cache(&self, cache: &mut RowCache, entries: &[LogEntry], width: u16) {
+        if cache.width != width || cache.expanded != self.expanded {
+            cache.clear();
+            cache.width = width;
+            cache.expanded = self.expanded;
+        }
+        cache.entries.truncate(entries.len());
+        let render = |entry: &LogEntry| {
+            let lines = self.render_entries(std::slice::from_ref(entry), width as usize);
+            CachedEntry {
+                rows: wrapped_rows(&lines, width),
+                lines,
+                animated: matches!(entry, LogEntry::ToolCall { result: None, .. }),
+            }
+        };
+        for (entry, cached) in entries.iter().zip(cache.entries.iter_mut()) {
+            if cached.animated {
+                *cached = render(entry);
+            }
+        }
+        let have = cache.entries.len();
+        cache.entries.extend(entries[have..].iter().map(render));
+    }
+
+    fn render_entries(&self, entries: &[LogEntry], width: usize) -> Vec<Line<'static>> {
+        let mut out = Vec::new();
+        for entry in entries {
             match entry {
                 LogEntry::Blank => out.push(Line::from("")),
                 LogEntry::User { text, sender, role } => {
@@ -560,6 +667,82 @@ impl App {
             .title(title)
     }
 
+    // One row per connected subagent: its latest activity.
+    fn peer_status_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let mut rows: Vec<Line<'static>> = self
+            .peer_panels
+            .iter()
+            .filter(|p| self.peers.iter().any(|i| i.supervised && i.name == p.name))
+            .filter_map(|p| {
+                let (last, style) = match p.log.last()? {
+                    LogEntry::Info(t) => (t, self.theme.muted),
+                    LogEntry::Warn(t) => (t, self.theme.warn),
+                    _ => return None,
+                };
+                let row = format!("▸ {}: {}", p.name, sanitize_span_text(last));
+                Some(Line::styled(truncate_chars(&row, width), style))
+            })
+            .collect();
+        if rows.len() > MAX_PEER_STATUS_ROWS {
+            let more = rows.len() - MAX_PEER_STATUS_ROWS;
+            rows.truncate(MAX_PEER_STATUS_ROWS);
+            rows.push(Line::styled(format!("  +{more} more"), self.theme.muted));
+        }
+        rows
+    }
+
+    fn render_peer_panel(&mut self, f: &mut ratatui::Frame, i: usize, area: Rect) {
+        let mut block = self
+            .panel(format!(" {} ", self.peer_panels[i].name))
+            .border_style(self.theme.accent)
+            .title_bottom(
+                Line::styled("Tab next · PgUp/PgDn scroll · Esc close", self.theme.muted)
+                    .right_aligned(),
+            );
+        if self.peer_panels.len() > 1 {
+            block = block.title(
+                Line::styled(
+                    format!(" {}/{} ", i + 1, self.peer_panels.len()),
+                    self.theme.muted,
+                )
+                .right_aligned(),
+            );
+        }
+        let inner = block.inner(area);
+        let mut cache = std::mem::take(&mut self.peer_panels[i].cache);
+        self.refresh_cache(&mut cache, &self.peer_panels[i].log, inner.width);
+        let height = inner.height as usize;
+        let panel = &mut self.peer_panels[i];
+        settle_scroll(
+            &mut panel.scroll,
+            &mut panel.follow,
+            cache.rows().saturating_sub(height),
+        );
+        let entries = cache.entries.iter().map(|e| (e.lines.as_slice(), e.rows));
+        let (lines, offset) = visible_slice(entries, panel.scroll, height);
+        panel.cache = cache;
+        self.panel_area = area;
+        let para = Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((offset, 0));
+        f.render_widget(Clear, area);
+        f.render_widget(para.block(block), area);
+    }
+
+    // Leaves the panel's scroll alone, so refocusing restores the reader's place.
+    fn render_collapsed_panel(&self, f: &mut ratatui::Frame, i: usize, area: Rect) {
+        let panel = &self.peer_panels[i];
+        let block = self.panel(format!(" {} ", panel.name));
+        let last = panel
+            .log
+            .last()
+            .map(std::slice::from_ref)
+            .unwrap_or_default();
+        let lines = self.render_entries(last, block.inner(area).width as usize);
+        f.render_widget(Clear, area);
+        f.render_widget(Paragraph::new(lines).block(block), area);
+    }
+
     fn header(&self) -> Line<'static> {
         // Leading badge so the role survives title clipping on narrow terminals.
         let (badge, badge_style) = if self.is_owner {
@@ -649,45 +832,85 @@ impl App {
             (Constraint::Min(3), input_height)
         };
 
+        let peer_status = self.peer_status_lines(f.area().width as usize);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 log_constraint,
+                Constraint::Length(peer_status.len() as u16),
                 Constraint::Length(1),
                 Constraint::Length(bottom_height),
             ])
             .split(f.area());
 
-        let log_area = chunks[0];
-        let status_area = chunks[1];
-        let input_area = chunks[2];
+        let mut log_area = chunks[0];
+        let status_area = chunks[2];
+        let input_area = chunks[3];
+        f.render_widget(Paragraph::new(peer_status), chunks[1]);
+
+        // Wide frames split off a column of panels; narrow ones overlay the focused panel.
+        let show_panels = self.panels_shown();
+        let split_panels = show_panels && f.area().width >= PANEL_SPLIT_MIN_WIDTH;
+        let mut panels_area = Rect::default();
+        if split_panels {
+            let width = (log_area.width * 2 / 5).max(40);
+            [log_area, panels_area] =
+                Layout::horizontal([Constraint::Min(0), Constraint::Length(width)]).areas(log_area);
+        }
 
         // The log has only a top border, so terminal selection doesn't pick up `│`.
         let inner_width = log_area.width;
-        let visible = log_area.height.saturating_sub(1);
-        let lines = self.render_log(inner_width as usize);
+        let visible = log_area.height.saturating_sub(1) as usize;
+        let splash = if self.splash {
+            self.splash_lines(inner_width as usize)
+        } else {
+            Vec::new()
+        };
+        let splash_rows = wrapped_rows(&splash, inner_width);
+        let mut cache = std::mem::take(&mut self.log_cache);
+        self.refresh_cache(&mut cache, &self.log, inner_width);
 
         // Count post-wrap rows, not source lines: with Wrap a long line spans several
         // rows, and using lines.len() would strand auto-scroll above the true bottom.
-        let log_paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-        let total = log_paragraph.line_count(inner_width) as u16;
-        let max_scroll = total.saturating_sub(visible);
-        if self.auto_scroll {
-            self.scroll = max_scroll;
-        } else if self.scroll >= max_scroll {
-            self.scroll = max_scroll;
-            self.auto_scroll = true;
-        }
+        let max_scroll = (splash_rows + cache.rows()).saturating_sub(visible);
+        settle_scroll(&mut self.scroll, &mut self.auto_scroll, max_scroll);
+        let entries = std::iter::once((splash.as_slice(), splash_rows))
+            .chain(cache.entries.iter().map(|e| (e.lines.as_slice(), e.rows)));
+        let (lines, offset) = visible_slice(entries, self.scroll, visible);
+        self.log_cache = cache;
 
-        let log = log_paragraph
+        let log = Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
             .block(
                 Block::default()
                     .borders(Borders::TOP)
                     .border_style(self.theme.border)
                     .title(self.header()),
             )
-            .scroll((self.scroll, 0));
+            .scroll((offset, 0));
         f.render_widget(log, log_area);
+
+        self.panel_area = Rect::default();
+        if split_panels {
+            // The focused panel takes what the collapsed ones leave.
+            let constraints = (0..self.peer_panels.len()).map(|i| {
+                if i == self.panel_focus {
+                    Constraint::Min(5)
+                } else {
+                    Constraint::Length(3)
+                }
+            });
+            let areas = Layout::vertical(constraints).split(panels_area);
+            for (i, area) in areas.iter().enumerate() {
+                if i == self.panel_focus {
+                    self.render_peer_panel(f, i, *area);
+                } else {
+                    self.render_collapsed_panel(f, i, *area);
+                }
+            }
+        } else if show_panels {
+            self.render_peer_panel(f, self.panel_focus, log_area);
+        }
 
         if self.card_open {
             let width = (f.area().width * 35 / 100).max(44).min(f.area().width);
@@ -1032,12 +1255,20 @@ const LOCAL_COMMANDS: [(&str, &str); 6] = [
     ("exit", "quit"),
 ];
 
-const KEYS: [(&str, &str); 7] = [
+const KEYS: [(&str, &str); 9] = [
     ("Ctrl-O", "expand or collapse tool output and thinking"),
     ("Ctrl-G", "open the conversation in your editor"),
     ("Ctrl-S", "show or hide the session card"),
-    ("Alt-↑ / Alt-↓", "scroll the session card"),
-    ("PgUp / PgDn", "scroll the log (the mouse wheel too)"),
+    (
+        "PgUp / PgDn",
+        "scroll the session card, else the focused panel, else the log (the mouse wheel too)",
+    ),
+    (
+        "Alt-↑ / Alt-↓",
+        "the same, a row at a time (the card or panel only)",
+    ),
+    ("Ctrl-P", "show or hide the subagent activity panels"),
+    ("Tab", "focus the next subagent panel"),
     ("Ctrl-C", "quit"),
     ("Ctrl-D", "quit, when the message box is empty"),
 ];
@@ -1823,6 +2054,205 @@ mod tests {
                 .wrap(Wrap { trim: false })
                 .line_count(width as u16);
             assert_eq!(rows, lines.len(), "{width}");
+        }
+    }
+
+    // Renders a frame, then checks the log area against the whole log wrapped as one
+    // paragraph and scrolled to the same row, which is how it rendered before the cache.
+    fn assert_log_matches_full_render(app: &mut App, width: u16) {
+        let height = 30;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let log_area = Rect::new(0, 0, width, height - 4);
+        let mut want = ratatui::buffer::Buffer::empty(log_area);
+        ratatui::widgets::Widget::render(
+            Paragraph::new(app.render_log(width as usize))
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .borders(Borders::TOP)
+                        .border_style(app.theme.border)
+                        .title(app.header()),
+                )
+                .scroll((app.scroll as u16, 0)),
+            log_area,
+            &mut want,
+        );
+        let got = terminal.backend().buffer();
+        for y in 0..log_area.height {
+            for x in 0..width {
+                assert_eq!(
+                    got[(x, y)].symbol(),
+                    want[(x, y)].symbol(),
+                    "width {width}, scroll {}, cell ({x}, {y})",
+                    app.scroll
+                );
+            }
+        }
+    }
+
+    fn scroll_to(app: &mut App, row: usize) {
+        app.auto_scroll = false;
+        app.scroll = row;
+    }
+
+    #[test]
+    fn the_visible_slice_renders_like_the_whole_log_at_every_width_and_scroll() {
+        for splash in [false, true] {
+            let mut app = long_session(30);
+            app.splash = splash;
+            for width in [120, 47, 80] {
+                assert_log_matches_full_render(&mut app, width);
+                let bottom = app.scroll;
+                for row in [0, 1, 7, bottom / 2, bottom.saturating_sub(3)] {
+                    scroll_to(&mut app, row);
+                    assert_log_matches_full_render(&mut app, width);
+                }
+                app.auto_scroll = true;
+            }
+            app.expanded = true;
+            assert_log_matches_full_render(&mut app, 80);
+            scroll_to(&mut app, 40);
+            assert_log_matches_full_render(&mut app, 80);
+        }
+    }
+
+    #[test]
+    fn the_cache_follows_appends_a_tool_result_landing_and_a_reattach() {
+        let mut app = long_session(10);
+        assert_log_matches_full_render(&mut app, 90);
+
+        app.handle_agent_event(crate::core::ControllerEvent::ToolUseStart {
+            id: "late".into(),
+            name: "Bash".into(),
+            summary: "sleep 1".into(),
+        });
+        assert_log_matches_full_render(&mut app, 90);
+        app.handle_agent_event(crate::core::ControllerEvent::ToolResult {
+            id: "late".into(),
+            content: "done\n".repeat(4),
+            is_error: false,
+        });
+        assert_log_matches_full_render(&mut app, 90);
+        let rows: Vec<String> = log_rows(&mut app, 90);
+        assert!(!rows.iter().any(|r| r.contains("running…")), "{rows:#?}");
+
+        app.handle_agent_event(crate::core::ControllerEvent::AssistantText {
+            text: "a new reply ".repeat(30),
+        });
+        assert_log_matches_full_render(&mut app, 90);
+
+        app.enter_foreground();
+        app.push(LogEntry::Info("replayed".into()));
+        assert_log_matches_full_render(&mut app, 90);
+        assert_eq!(app.log_cache.entries.len(), 1);
+    }
+
+    #[test]
+    fn a_panel_cache_drops_its_front_with_the_capped_log() {
+        let mut app = app(false);
+        for i in 0..2005 {
+            app.handle_agent_event(crate::core::ControllerEvent::Notice {
+                text: format!("[peer c1] line {i}"),
+                peer: Some("c1".into()),
+            });
+            if i == 1000 {
+                app.panels_open = true;
+                log_rows(&mut app, 80);
+            }
+        }
+        log_rows(&mut app, 80);
+        let panel = &app.peer_panels[0];
+        assert_eq!(panel.cache.entries.len(), panel.log.len());
+        for (cached, entry) in panel.cache.entries.iter().zip(&panel.log) {
+            let fresh = app.render_entries(std::slice::from_ref(entry), panel.cache.width as usize);
+            assert_eq!(cached.lines, fresh);
+        }
+    }
+
+    fn long_session(turns: usize) -> App {
+        use super::super::app::ToolOutcome;
+        let mut app = app(false);
+        let para = "The quick brown fox jumps over the lazy dog while the build runs, ".repeat(6);
+        for i in 0..turns {
+            app.push(LogEntry::User {
+                text: format!("turn {i}: please look at the failing test"),
+                sender: "u".into(),
+                role: SenderRole::Supervisor,
+            });
+            app.push(LogEntry::Assistant(format!(
+                "## Step {i}\n\n{para}\n\n- {para}\n- `code` and **bold** {para}"
+            )));
+            app.push(LogEntry::ToolCall {
+                id: format!("t{i}"),
+                name: "Bash".into(),
+                summary: format!("cargo test --workspace -- module_{i} {para}"),
+                result: Some(ToolOutcome {
+                    content: format!("{para}\n").repeat(5),
+                    is_error: false,
+                }),
+            });
+            app.push(LogEntry::Blank);
+        }
+        app
+    }
+
+    fn time_frames(
+        app: &mut App,
+        width: u16,
+        frames: usize,
+        step: impl Fn(&mut App, usize),
+    ) -> f64 {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 40)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let start = std::time::Instant::now();
+        for i in 0..frames {
+            step(app, i);
+            terminal.draw(|f| app.render(f)).unwrap();
+        }
+        start.elapsed().as_secs_f64() * 1000.0 / frames as f64
+    }
+
+    // `cargo test --release bench_render -- --ignored --nocapture` (or without --release).
+    #[test]
+    #[ignore]
+    fn bench_render() {
+        for turns in [100, 500, 2000] {
+            let mut app = long_session(turns);
+            app.status = "running Bash".into();
+            let start = std::time::Instant::now();
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+            terminal.draw(|f| app.render(f)).unwrap();
+            let cold = start.elapsed().as_secs_f64() * 1000.0;
+            let spinner = time_frames(&mut app, 120, 10, |app, _| {
+                app.spinner_frame = app.spinner_frame.wrapping_add(1)
+            });
+            let scroll = time_frames(&mut app, 120, 20, |app, i| {
+                if i < 10 {
+                    app.auto_scroll = false;
+                    app.scroll = app.scroll.saturating_sub(10);
+                } else {
+                    app.scroll = app.scroll.saturating_add(10);
+                }
+            });
+            for i in 0..turns * 2 {
+                app.handle_agent_event(crate::core::ControllerEvent::Notice {
+                    text: format!("[peer c1] uses Bash: cargo test {i} {}", "x ".repeat(80)),
+                    peer: Some("c1".into()),
+                });
+            }
+            app.panels_open = true;
+            let panels = time_frames(&mut app, 160, 10, |app, _| {
+                app.spinner_frame = app.spinner_frame.wrapping_add(1)
+            });
+            let entries = app.log.len();
+            println!(
+                "{entries} entries: first frame {cold:.1} ms, spinner {spinner:.2} ms/frame, \
+                 scroll {scroll:.2} ms/frame, with panels {panels:.2} ms/frame"
+            );
         }
     }
 }

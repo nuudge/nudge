@@ -1,7 +1,9 @@
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
-use super::super::events::UiEvent;
+use super::super::control::peers::register_edge;
+use super::super::events::{AgentEvent, UiEvent};
 use super::super::host::BrokerHandle;
 use super::super::peer::{PeerFactory, PeerSet, SpawnRequest};
 use crate::core::identity::Author;
@@ -336,6 +338,7 @@ pub(super) async fn execute(
     peers: &PeerSet,
     factory: &Option<PeerFactory>,
     self_handle: &BrokerHandle,
+    agent_tx: &mpsc::Sender<AgentEvent>,
 ) -> Result<String> {
     match name {
         SPAWN => {
@@ -373,7 +376,10 @@ pub(super) async fn execute(
             let reg = factory(request, self_handle.clone()).await?;
             let peer_name = reg.who.name.clone();
             let session_id = reg.who.session_id.clone().unwrap_or_default();
-            peers.register(reg);
+            let (_, backfill) = register_edge(reg, peers);
+            for ev in backfill {
+                let _ = agent_tx.send(ev).await;
+            }
             let verb = if revived { "revived" } else { "spawned" };
             Ok(match task {
                 Some(task) => format!(

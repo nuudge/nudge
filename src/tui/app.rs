@@ -4,6 +4,7 @@ use crate::core::events::{CommandInfo, McpServerInfo, ModelInfo, PeerInfo};
 use crate::core::store::InputMode;
 use crate::core::{HandoffStatus, SenderRole, SessionChoice};
 
+use super::render::RowCache;
 use super::theme::Theme;
 use super::vim::Vim;
 
@@ -50,6 +51,17 @@ pub(super) struct PendingPermission {
     pub(super) scroll: u16,
 }
 
+// A peer's narrated activity, kept out of the main log.
+pub(super) struct PeerPanel {
+    pub(super) name: String,
+    pub(super) log: Vec<LogEntry>,
+    // Drained with the front of `log`.
+    pub(super) cache: RowCache,
+    // Top row shown, as for the main log; `follow` pins it to the tail.
+    pub(super) scroll: usize,
+    pub(super) follow: bool,
+}
+
 // Background = detached: the loop runs headless and buffers; the view freezes.
 #[derive(PartialEq, Clone, Copy)]
 pub(super) enum Mode {
@@ -59,6 +71,8 @@ pub(super) enum Mode {
 
 pub(super) struct App {
     pub(super) log: Vec<LogEntry>,
+    // Must be cleared whenever `log` is, since it matches entries by position.
+    pub(super) log_cache: RowCache,
     pub(super) input: String,
     // Char index (not byte); all edits go through the cursor helpers to stay in sync.
     pub(super) cursor: usize,
@@ -86,7 +100,7 @@ pub(super) struct App {
     // Refreshed on TurnComplete — the agent may have run `git checkout`.
     pub(super) git_branch: Option<String>,
     pub(super) platform: String,
-    pub(super) scroll: u16,
+    pub(super) scroll: usize,
     pub(super) auto_scroll: bool,
     pub(super) expanded: bool,
     pub(super) spinner_frame: usize,
@@ -104,6 +118,12 @@ pub(super) struct App {
     pub(super) card_area: Rect,
     pub(super) mcp: Vec<McpServerInfo>,
     pub(super) peers: Vec<PeerInfo>,
+    pub(super) peer_panels: Vec<PeerPanel>,
+    pub(super) panels_open: bool,
+    // Always a valid index while `peer_panels` is non-empty.
+    pub(super) panel_focus: usize,
+    // Where the focused panel was last drawn, so the wheel over it scrolls it.
+    pub(super) panel_area: Rect,
     // (rows, selected); opened by the daemon's reply to a bare /connect-peer.
     pub(super) session_picker: Option<(Vec<SessionChoice>, usize)>,
     pub(super) mode: Mode,
@@ -174,6 +194,7 @@ impl App {
     pub(super) fn new(cfg: UiConfig) -> Self {
         Self {
             log: Vec::new(),
+            log_cache: RowCache::default(),
             input: String::new(),
             cursor: 0,
             input_view_width: 0,
@@ -209,6 +230,10 @@ impl App {
             card_area: Rect::default(),
             mcp: Vec::new(),
             peers: Vec::new(),
+            peer_panels: Vec::new(),
+            panels_open: false,
+            panel_focus: 0,
+            panel_area: Rect::default(),
             session_picker: None,
             mode: Mode::Foreground,
             pending_transition: None,
@@ -247,8 +272,17 @@ impl App {
             .filter(|e| matches!(e, LogEntry::User { sender, .. } if *sender == self.self_name))
             .count();
         self.log.clear();
+        self.log_cache.clear();
+        self.peer_panels.clear();
+        self.panel_focus = 0;
+        self.panel_area = Rect::default();
         self.scroll = 0;
         self.auto_scroll = true;
+    }
+
+    // `panels_open` survives a reattach, which empties the panels until replay refills them.
+    pub(super) fn panels_shown(&self) -> bool {
+        self.panels_open && !self.peer_panels.is_empty()
     }
 
     // Doesn't touch auto_scroll — an event shouldn't yank a reading user to the bottom.

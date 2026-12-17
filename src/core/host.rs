@@ -453,8 +453,12 @@ fn translate(ev: AgentEvent, pending: &mut HashMap<String, PendingPrompt>) -> Co
             if log {
                 info!(text = %text, "notice");
             }
-            ControllerEvent::Notice { text }
+            ControllerEvent::Notice { text, peer: None }
         }
+        AgentEvent::PeerActivity { peer, text } => ControllerEvent::Notice {
+            text,
+            peer: Some(peer),
+        },
         AgentEvent::Error { message } => {
             warn!(message = %message, "error sent to controllers");
             ControllerEvent::Error { message }
@@ -788,9 +792,10 @@ async fn broker(
 
 fn refuse(c: &ControllerChannels, text: &str) {
     info!(client = %c.who.name, session = c.who.session_id.as_deref().map(tracing::field::display), text, "refused");
-    let _ = c
-        .event_tx
-        .send(ControllerEvent::Notice { text: text.into() });
+    let _ = c.event_tx.send(ControllerEvent::Notice {
+        text: text.into(),
+        peer: None,
+    });
 }
 
 // A dropped front-end lingers until reaped; it answers nothing.
@@ -1041,7 +1046,7 @@ mod tests {
             .unwrap();
 
         match human.recv().await {
-            Some(ControllerEvent::Notice { text }) => assert_eq!(text, "peer did a thing"),
+            Some(ControllerEvent::Notice { text, .. }) => assert_eq!(text, "peer did a thing"),
             other => panic!("human expected Notice, got {other:?}"),
         }
         expect_text(&mut human, "next").await;
@@ -1067,7 +1072,7 @@ mod tests {
 
         a_ui.send(UiEvent::Quit).await.unwrap();
         match agent.recv().await {
-            Some(ControllerEvent::Notice { text }) => assert!(text.contains("not permitted")),
+            Some(ControllerEvent::Notice { text, .. }) => assert!(text.contains("not permitted")),
             other => panic!("agent expected refusal Notice, got {other:?}"),
         }
 
@@ -1120,7 +1125,7 @@ mod tests {
         .await
         .unwrap();
         match agent.recv().await {
-            Some(ControllerEvent::Notice { text }) => assert!(text.contains("not permitted")),
+            Some(ControllerEvent::Notice { text, .. }) => assert!(text.contains("not permitted")),
             other => panic!("agent expected refusal Notice, got {other:?}"),
         }
 
@@ -1252,7 +1257,7 @@ mod tests {
         .await
         .unwrap();
         match agent.recv().await {
-            Some(ControllerEvent::Notice { text }) => assert!(text.contains("not permitted")),
+            Some(ControllerEvent::Notice { text, .. }) => assert!(text.contains("not permitted")),
             other => panic!("agent expected refusal Notice, got {other:?}"),
         }
 
@@ -1262,7 +1267,7 @@ mod tests {
         .await
         .unwrap();
         match human.recv().await {
-            Some(ControllerEvent::Notice { text }) => assert_eq!(text, "no peers held"),
+            Some(ControllerEvent::Notice { text, .. }) => assert_eq!(text, "no peers held"),
             other => panic!("human expected the /peers answer, got {other:?}"),
         }
 
@@ -1290,7 +1295,7 @@ mod tests {
         .await
         .unwrap();
         match peer.recv().await {
-            Some(ControllerEvent::Notice { text }) => assert!(text.contains("not permitted")),
+            Some(ControllerEvent::Notice { text, .. }) => assert!(text.contains("not permitted")),
             other => panic!("peer expected refusal Notice, got {other:?}"),
         }
         // Notices are withheld from agents, so the human observes the peer's accepted command.
@@ -1300,7 +1305,7 @@ mod tests {
         .await
         .unwrap();
         match human.recv().await {
-            Some(ControllerEvent::Notice { text }) => assert_eq!(text, "no peers held"),
+            Some(ControllerEvent::Notice { text, .. }) => assert_eq!(text, "no peers held"),
             other => panic!("expected the peer's /peers answered, got {other:?}"),
         }
 
@@ -1312,7 +1317,7 @@ mod tests {
         .await
         .unwrap();
         match human.recv().await {
-            Some(ControllerEvent::Notice { text }) => {
+            Some(ControllerEvent::Notice { text, .. }) => {
                 assert!(text.contains("auto mode is not available"), "{text}")
             }
             other => panic!("human expected the control plane's answer, got {other:?}"),
@@ -1342,7 +1347,9 @@ mod tests {
             .await
             .unwrap();
             match client.recv().await {
-                Some(ControllerEvent::Notice { text }) => assert!(text.contains("not permitted")),
+                Some(ControllerEvent::Notice { text, .. }) => {
+                    assert!(text.contains("not permitted"))
+                }
                 other => panic!("expected a refusal Notice, got {other:?}"),
             }
         }
@@ -1354,7 +1361,7 @@ mod tests {
         .await
         .unwrap();
         match human.recv().await {
-            Some(ControllerEvent::Notice { text }) => {
+            Some(ControllerEvent::Notice { text, .. }) => {
                 assert!(text.contains("yolo mode is not available"), "{text}")
             }
             other => panic!("human expected the control plane's answer, got {other:?}"),
@@ -1384,7 +1391,7 @@ mod tests {
         .await
         .unwrap();
         match watcher.recv().await {
-            Some(ControllerEvent::Notice { text }) => assert!(text.contains("watch-only")),
+            Some(ControllerEvent::Notice { text, .. }) => assert!(text.contains("watch-only")),
             other => panic!("watcher expected refusal Notice, got {other:?}"),
         }
 
@@ -1663,7 +1670,7 @@ mod tests {
             .await
             .unwrap();
         match b.recv().await {
-            Some(ControllerEvent::Notice { text }) => assert_eq!(text, "still here"),
+            Some(ControllerEvent::Notice { text, .. }) => assert_eq!(text, "still here"),
             other => panic!("B expected live Notice after A dropped, got {other:?}"),
         }
 
@@ -1747,7 +1754,7 @@ mod tests {
             .unwrap();
         for (who, ev) in [("A", a.recv().await), ("B", b.recv().await)] {
             match ev {
-                Some(ControllerEvent::Notice { text }) => assert_eq!(text, "live"),
+                Some(ControllerEvent::Notice { text, .. }) => assert_eq!(text, "live"),
                 other => panic!("{who} expected live Notice, got {other:?}"),
             }
         }
