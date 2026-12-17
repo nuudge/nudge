@@ -554,7 +554,7 @@ impl App {
         }
     }
 
-    fn scroll_panel(&mut self, up: bool, rows: u16) {
+    fn scroll_panel(&mut self, up: bool, rows: usize) {
         let panel = &mut self.peer_panels[self.panel_focus];
         if up {
             panel.follow = false;

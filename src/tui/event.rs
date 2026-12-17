@@ -123,6 +123,7 @@ impl App {
                         self.peer_panels.push(PeerPanel {
                             name: peer,
                             log: Vec::new(),
+                            cache: Default::default(),
                             scroll: 0,
                             follow: true,
                         });
@@ -143,6 +144,7 @@ impl App {
                     .extend(lines.map(|l| LogEntry::Info(l.to_string())));
                 let excess = panel.log.len().saturating_sub(PANEL_LOG_CAP);
                 panel.log.drain(..excess);
+                panel.cache.drain_front(excess);
             }
             ControllerEvent::Notice { text, peer: None } => {
                 // One Info row per line — Info flattens newlines, so split to stay readable.
