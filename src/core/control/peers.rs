@@ -122,9 +122,9 @@ pub(crate) fn supervise_peer_event(
                 tool_use_id = %tool_use_id,
                 "check-in requested"
             );
-            let notice = AgentEvent::Notice {
-                log: false,
+            let notice = AgentEvent::PeerActivity {
                 text: format!("[peer {name}] checks in — {tool_name}: {summary}"),
+                peer: name,
             };
             let checkin = CheckIn {
                 pid,

@@ -1128,19 +1128,9 @@ async fn only_a_childs_activity_is_tagged_for_its_panel() {
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
     let pid = peers.find("child-1").unwrap().unwrap();
 
-    let (notices, _) = supervise_peer_event(
-        &peers,
-        pid,
-        Some(ControllerEvent::AssistantText {
-            text: "working".into(),
-        }),
-    );
-    assert!(
-        matches!(notices.as_slice(), [AgentEvent::PeerActivity { peer, .. }] if peer == "child-1")
-    );
     for ev in [
-        ControllerEvent::Error {
-            message: "boom".into(),
+        ControllerEvent::AssistantText {
+            text: "working".into(),
         },
         ControllerEvent::PermissionRequest {
             tool_use_id: "t1".into(),
@@ -1149,8 +1139,15 @@ async fn only_a_childs_activity_is_tagged_for_its_panel() {
         },
     ] {
         let (notices, _) = supervise_peer_event(&peers, pid, Some(ev));
-        assert!(matches!(notices.as_slice(), [AgentEvent::Notice { .. }]));
+        assert!(
+            matches!(notices.as_slice(), [AgentEvent::PeerActivity { peer, .. }] if peer == "child-1")
+        );
     }
+    let error = ControllerEvent::Error {
+        message: "boom".into(),
+    };
+    let (notices, _) = supervise_peer_event(&peers, pid, Some(error));
+    assert!(matches!(notices.as_slice(), [AgentEvent::Notice { .. }]));
     let (notices, _) = supervise_peer_event(&peers, pid, None);
     assert!(matches!(notices.as_slice(), [AgentEvent::Notice { .. }]));
 }

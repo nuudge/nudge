@@ -342,32 +342,28 @@ impl App {
                 self.card_scroll = self.card_scroll.saturating_add(1);
             }
             KeyCode::Char('p') if ctrl => {
-                self.panels_open = !self.panels_open && !self.peer_panels.is_empty();
+                self.panels_open = !self.panels_shown() && !self.peer_panels.is_empty();
             }
-            KeyCode::Tab if self.panels_open && !self.peer_panels.is_empty() => {
+            KeyCode::Up if alt && self.panels_shown() => self.scroll_panel(true, 1),
+            KeyCode::Down if alt && self.panels_shown() => self.scroll_panel(false, 1),
+            // Vim keeps Esc and Tab until it is in normal mode, so insert mode still has them.
+            KeyCode::Tab if self.panels_shown() && self.vim_normal_or_off() => {
                 self.panel_focus = (self.panel_focus + 1) % self.peer_panels.len();
             }
-            KeyCode::Up if alt && self.panels_open => self.scroll_panel(self.panel_focus, 1),
-            KeyCode::Down if alt && self.panels_open => self.scroll_panel(self.panel_focus, -1),
-            // Vim keeps Esc until it is in normal mode, so leaving insert mode still works.
-            KeyCode::Esc
-                if self.card_open
-                    && self
-                        .vim
-                        .as_ref()
-                        .is_none_or(|v| v.state.mode == EditorMode::Normal) =>
-            {
+            KeyCode::Esc if self.card_open && self.vim_normal_or_off() => {
                 self.card_open = false;
             }
-            KeyCode::Esc
-                if self.panels_open
-                    && self
-                        .vim
-                        .as_ref()
-                        .is_none_or(|v| v.state.mode == EditorMode::Normal) =>
-            {
+            KeyCode::Esc if self.panels_shown() && self.vim_normal_or_off() => {
                 self.panels_open = false;
             }
+            KeyCode::PageUp if self.card_open => {
+                self.card_scroll = self.card_scroll.saturating_sub(10);
+            }
+            KeyCode::PageDown if self.card_open => {
+                self.card_scroll = self.card_scroll.saturating_add(10);
+            }
+            KeyCode::PageUp if self.panels_shown() => self.scroll_panel(true, 10),
+            KeyCode::PageDown if self.panels_shown() => self.scroll_panel(false, 10),
             KeyCode::PageUp => {
                 self.auto_scroll = false;
                 self.scroll = self.scroll.saturating_sub(10);
@@ -378,6 +374,12 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    fn vim_normal_or_off(&self) -> bool {
+        self.vim
+            .as_ref()
+            .is_none_or(|v| v.state.mode == EditorMode::Normal)
     }
 
     fn input_is_empty(&self) -> bool {
@@ -530,15 +532,10 @@ impl App {
                 _ => return false,
             }
         }
-        let over_panel = self
-            .panel_areas
-            .iter()
-            .find(|(_, area)| area.contains(Position::new(ev.column, ev.row)))
-            .map(|(i, _)| *i);
-        if let Some(i) = over_panel {
+        if self.panels_shown() && self.panel_area.contains(Position::new(ev.column, ev.row)) {
             match ev.kind {
-                MouseEventKind::ScrollUp => self.scroll_panel(i, 3),
-                MouseEventKind::ScrollDown => self.scroll_panel(i, -3),
+                MouseEventKind::ScrollUp => self.scroll_panel(true, 3),
+                MouseEventKind::ScrollDown => self.scroll_panel(false, 3),
                 _ => return false,
             }
             return true;
@@ -557,9 +554,13 @@ impl App {
         }
     }
 
-    fn scroll_panel(&mut self, i: usize, rows_up: i16) {
-        if let Some(panel) = self.peer_panels.get_mut(i) {
-            panel.scroll_back = panel.scroll_back.saturating_add_signed(rows_up);
+    fn scroll_panel(&mut self, up: bool, rows: u16) {
+        let panel = &mut self.peer_panels[self.panel_focus];
+        if up {
+            panel.follow = false;
+            panel.scroll = panel.scroll.saturating_sub(rows);
+        } else {
+            panel.scroll = panel.scroll.saturating_add(rows);
         }
     }
 
@@ -1601,48 +1602,101 @@ mod tests {
         let mut app = test_app();
         peer_notice(&mut app, Some("c1"), "[peer c1] uses Bash: ls");
         peer_notice(&mut app, Some("c2"), "[peer c2] planning\nstep two");
-        peer_notice(&mut app, None, "[peer c1] checks in — Bash: rm x");
+        peer_notice(&mut app, Some("c1"), "[peer c1] checks in — Bash: rm x");
+        peer_notice(&mut app, None, "[peer c1] error: boom");
+        roster(&mut app, &["c1", "c2"]);
         app
     }
 
-    fn panel_text(app: &App, i: usize) -> Vec<&str> {
+    fn roster(app: &mut App, names: &[&str]) {
+        let peers = names
+            .iter()
+            .map(|name| crate::core::events::PeerInfo {
+                name: name.to_string(),
+                kind: crate::core::ClientKind::Agent,
+                supervised: true,
+                session_id: None,
+                task: None,
+                summary: None,
+            })
+            .collect();
+        app.handle_agent_event(crate::core::ControllerEvent::Capabilities {
+            commands: Vec::new(),
+            models: Vec::new(),
+            mcp: Vec::new(),
+            peers,
+        });
+    }
+
+    fn panel_text(app: &App, i: usize) -> Vec<String> {
         app.peer_panels[i]
             .log
             .iter()
             .map(|e| match e {
-                LogEntry::Info(t) => t.as_str(),
-                _ => panic!("panels hold Info rows"),
+                LogEntry::Info(t) => format!("info: {t}"),
+                LogEntry::Warn(t) => format!("warn: {t}"),
+                _ => panic!("panels hold Info and Warn rows"),
             })
             .collect()
     }
 
     #[tokio::test]
-    async fn peer_activity_lands_in_its_panel_and_the_rest_stays_in_the_log() {
+    async fn peer_activity_and_check_ins_land_in_the_panel_and_errors_stay_in_the_log() {
         let app = app_with_children();
         let names: Vec<_> = app.peer_panels.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["c1", "c2"]);
-        assert_eq!(panel_text(&app, 0), ["uses Bash: ls"]);
-        assert_eq!(panel_text(&app, 1), ["planning", "step two"]);
-        assert_eq!(logged(&app), ["info: [peer c1] checks in — Bash: rm x"]);
+        assert_eq!(
+            panel_text(&app, 0),
+            ["info: uses Bash: ls", "warn: checks in — Bash: rm x"]
+        );
+        assert_eq!(panel_text(&app, 1), ["info: planning", "info: step two"]);
+        assert_eq!(logged(&app), ["info: [peer c1] error: boom"]);
     }
 
     #[tokio::test]
     async fn each_connected_child_gets_a_status_row() {
         let mut app = app_with_children();
-        app.peers = vec![crate::core::events::PeerInfo {
-            name: "c1".into(),
-            kind: crate::core::ClientKind::Agent,
-            supervised: true,
-            session_id: None,
-            task: None,
-            summary: None,
-        }];
+        app.peers.retain(|p| p.name == "c1");
         let rows = render_rows(&mut app, 20).join("\n");
-        assert!(rows.contains("▸ c1: uses Bash: ls"), "{rows}");
+        assert!(rows.contains("▸ c1: checks in — Bash: rm x"), "{rows}");
         assert!(
             !rows.contains("▸ c2"),
             "a disconnected child has no row: {rows}"
         );
+    }
+
+    #[tokio::test]
+    async fn status_rows_stop_at_three_and_count_the_rest() {
+        let mut app = test_app();
+        let names = ["c1", "c2", "c3", "c4", "c5"];
+        for name in names {
+            peer_notice(&mut app, Some(name), "working");
+        }
+        roster(&mut app, &names);
+        let rows = render_rows(&mut app, 30);
+        let status: Vec<_> = rows
+            .iter()
+            .filter(|r| r.contains('▸') || r.contains("more"))
+            .collect();
+        assert_eq!(status.len(), 4, "{rows:#?}");
+        assert!(status[3].contains("+2 more"), "{rows:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_dismissed_or_disconnected_child_loses_its_panel() {
+        let (tx, _rx) = mpsc::channel(4);
+        let mut app = app_with_children();
+        app.handle_key(ctrl('p'), &tx);
+        app.handle_key(press(KeyCode::Tab), &tx);
+        roster(&mut app, &["c2"]);
+        let names: Vec<_> = app.peer_panels.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["c2"]);
+        assert_eq!(app.panel_focus, 0, "focus follows c2");
+        app.handle_key(press(KeyCode::Tab), &tx);
+        assert_eq!(app.panel_focus, 0, "Tab skips the dead panel");
+
+        roster(&mut app, &[]);
+        assert!(app.peer_panels.is_empty() && !app.panels_shown());
     }
 
     #[tokio::test]
@@ -1659,7 +1713,7 @@ mod tests {
         app.handle_key(press(KeyCode::Tab), &tx);
         assert_eq!(app.panel_focus, 1);
         app.handle_key(alt(KeyCode::Up), &tx);
-        assert_eq!(app.peer_panels[1].scroll_back, 1);
+        assert!(!app.peer_panels[1].follow);
         app.handle_key(press(KeyCode::Tab), &tx);
         assert_eq!(app.panel_focus, 0);
         app.handle_key(press(KeyCode::Esc), &tx);
@@ -1668,9 +1722,106 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wide_frames_stack_every_panel_and_narrow_ones_overlay_the_focused() {
+    async fn vim_insert_mode_keeps_tab() {
+        let (tx, _rx) = mpsc::channel(4);
+        let mut app = vim_app();
+        for name in ["c1", "c2"] {
+            peer_notice(&mut app, Some(name), "working");
+        }
+        app.handle_key(ctrl('p'), &tx);
+        app.handle_key(press(KeyCode::Tab), &tx);
+        assert_eq!(app.panel_focus, 0);
+        app.handle_key(press(KeyCode::Esc), &tx);
+        assert!(app.panels_open, "Esc first leaves insert mode");
+        app.handle_key(press(KeyCode::Tab), &tx);
+        assert_eq!(app.panel_focus, 1);
+    }
+
+    #[tokio::test]
+    async fn page_keys_scroll_the_card_then_the_focused_panel_then_the_log() {
+        let (tx, _rx) = mpsc::channel(4);
+        let mut app = app_with_children();
+        app.handle_key(ctrl('p'), &tx);
+        app.handle_key(ctrl('s'), &tx);
+        app.handle_key(press(KeyCode::PageDown), &tx);
+        assert_eq!(app.card_scroll, 10);
+        app.handle_key(ctrl('s'), &tx);
+        app.handle_key(press(KeyCode::PageUp), &tx);
+        assert!(!app.peer_panels[0].follow);
+        assert!(app.auto_scroll, "the log stays put");
+        app.handle_key(ctrl('p'), &tx);
+        app.handle_key(press(KeyCode::PageUp), &tx);
+        assert!(!app.auto_scroll);
+    }
+
+    #[tokio::test]
+    async fn a_reattach_empties_the_panels_without_swallowing_their_keys() {
+        let alt = |code| KeyEvent::new(code, KeyModifiers::ALT);
+        let (tx, _rx) = mpsc::channel(4);
+        let mut app = app_with_children();
+        app.handle_key(ctrl('p'), &tx);
+        app.handle_key(press(KeyCode::Tab), &tx);
+        app.history = vec!["older".into()];
+        app.enter_foreground();
+        assert_eq!(app.panel_focus, 0);
+        app.handle_key(alt(KeyCode::Up), &tx);
+        assert_eq!(app.input, "older");
+    }
+
+    fn panel_scroll_app(lines: usize) -> App {
+        let mut app = test_app();
+        for i in 0..lines {
+            peer_notice(&mut app, Some("c1"), &format!("line {i}"));
+        }
+        app.panels_open = true;
+        app
+    }
+
+    #[tokio::test]
+    async fn a_scrolled_up_panel_holds_still_as_lines_arrive_and_follows_again_at_the_bottom() {
+        let (tx, _rx) = mpsc::channel(4);
+        let mut app = panel_scroll_app(40);
+        render_rows(&mut app, 24);
+        app.handle_key(press(KeyCode::PageUp), &tx);
+        let before = render_rows(&mut app, 24);
+        for i in 40..45 {
+            peer_notice(&mut app, Some("c1"), &format!("line {i}"));
+        }
+        assert_eq!(render_rows(&mut app, 24), before);
+
+        for _ in 0..3 {
+            app.handle_key(press(KeyCode::PageDown), &tx);
+        }
+        render_rows(&mut app, 24);
+        assert!(app.peer_panels[0].follow);
+    }
+
+    #[tokio::test]
+    async fn a_collapsed_panel_keeps_its_place_for_when_it_is_refocused() {
+        let (tx, _rx) = mpsc::channel(4);
+        let mut app = panel_scroll_app(40);
+        peer_notice(&mut app, Some("c2"), "working");
+        let draw = |app: &mut App| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
+            terminal.draw(|f| app.render(f)).unwrap();
+        };
+        draw(&mut app);
+        app.handle_key(press(KeyCode::PageUp), &tx);
+        draw(&mut app);
+        let saved = app.peer_panels[0].scroll;
+        app.handle_key(press(KeyCode::Tab), &tx);
+        draw(&mut app);
+        app.handle_key(press(KeyCode::Tab), &tx);
+        assert_eq!(app.peer_panels[0].scroll, saved);
+        assert!(!app.peer_panels[0].follow);
+    }
+
+    #[tokio::test]
+    async fn the_focused_panel_is_large_and_the_others_show_their_latest_line() {
         let mut app = app_with_children();
         app.panels_open = true;
+        app.peers.clear();
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
         terminal.draw(|f| app.render(f)).unwrap();
@@ -1683,15 +1834,17 @@ mod tests {
                     + "\n"
             })
             .collect();
-        assert!(wide.contains(" c1 ") && wide.contains(" c2 "), "{wide}");
+        assert!(wide.contains("uses Bash: ls"), "{wide}");
+        assert!(wide.contains(" c2 ") && wide.contains("step two"), "{wide}");
+        assert!(!wide.contains("planning"), "{wide}");
         assert!(
-            wide.contains("checks in"),
+            wide.contains("error: boom"),
             "the log stays beside the panels: {wide}"
         );
 
         let narrow = render_rows(&mut app, 24).join("\n");
         assert!(narrow.contains("uses Bash: ls"), "{narrow}");
-        assert!(!narrow.contains("planning"), "{narrow}");
+        assert!(!narrow.contains("step two"), "{narrow}");
     }
 
     #[tokio::test]

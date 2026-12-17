@@ -89,11 +89,11 @@ uses vim's, and the rows below note the other differences.
 | `Ctrl-A` / `Ctrl-E` | — | jump to start / end of line (vim normal mode: `Ctrl-E` edits the draft in your editor — see [Vim input mode](#vim-input-mode)) |
 | `Ctrl-U` / `Ctrl-K` | — | delete to start / end of line |
 | `Ctrl-W` | — | delete the previous word |
-| mouse wheel / `PgUp` `PgDn` | — | scroll the log |
+| mouse wheel / `PgUp` `PgDn` | — | `PgUp` `PgDn` scroll the session card if open, else the focused subagent panel if open, else the log; the wheel scrolls whichever is under the pointer |
 | `Home` / `End` | — | jump to the top / resume following the tail (vim: start / end of line; `PgUp` / `PgDn` still scroll the log) |
 | `Ctrl-O` | — | expand / collapse tool results and thinking |
 | `Ctrl-G` / `Ctrl-Shift-G` | `/view` | open the conversation in your editor — see [Copying text](#copying-text) |
-| `Ctrl-P` | — | show / hide the subagent activity panels; `Tab` focuses the next, `Alt-↑` `Alt-↓` or the mouse wheel scroll one, `Esc` closes — see [Subagents](subagents.md) |
+| `Ctrl-P` | — | show / hide the subagent activity panels; `Tab` focuses the next (vim: in normal mode), `Alt-↑` `Alt-↓` scroll the focused one a row at a time, `Esc` closes — see [Subagents](subagents.md) |
 | `y` / `n`, `Esc` or `Enter` | — | allow / deny the pending tool call; `Enter` denies (the prompt replaces the input box; `↑` `↓` `PgUp` `PgDn` and the mouse wheel scroll its detail) |
 | — | `/model` | open the model picker (`↑` `↓`, `Enter` / `Esc`); `/model <id>` switches directly |
 | — | `/mcp` | list loaded MCP servers and the ones available to load |

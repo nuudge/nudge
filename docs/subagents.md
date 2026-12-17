@@ -29,11 +29,14 @@ adjustment: wherever those instructions say to ask the user, it asks its parent 
 
 While the child works:
 
-- **You watch** — a status row above the input shows each child's latest step, named by
-  its short session id until it's renamed. `Ctrl-P` opens its full activity in a side
-  panel, one per child (`Tab` cycles focus, `Alt-↑` `Alt-↓` scroll, `Esc` closes); on a
-  terminal under 100 columns the focused panel covers the log instead. Check-ins, errors,
-  disconnects and the child's reports stay in the conversation.
+- **You watch** — a status row above the input shows each child's latest step (up to
+  three, then a count), named by its short session id until it's renamed. `Ctrl-P` opens
+  its full activity in a side panel, one per child: the focused one fills the column and
+  the others shrink to their latest line (`Tab` cycles focus, `PgUp` `PgDn` scroll, `Esc`
+  closes); on a terminal under 100 columns the focused panel covers the log instead. A
+  child's check-ins show in its panel, highlighted; errors, disconnects, escalations to
+  you and the child's reports stay in the conversation. A panel goes away when its child
+  is dismissed or disconnects.
 - **The parent supervises** — the child's gated tool calls (shell, file writes) check in
   with the parent, which decides each one *with its full conversation as context*: routine
   calls are approved, wrong turns are **denied with a corrective instruction** the child

@@ -18,6 +18,15 @@ use super::theme::TRUECOLOR;
 use super::{MAX_INPUT_LINES, SPINNER_FRAMES};
 
 const PANEL_SPLIT_MIN_WIDTH: u16 = 100;
+const MAX_PEER_STATUS_ROWS: usize = 3;
+
+// Follows the tail until the reader scrolls up, and resumes once they scroll back down.
+fn settle_scroll(scroll: &mut u16, follow: &mut bool, max: u16) {
+    if *follow || *scroll >= max {
+        *scroll = max;
+        *follow = true;
+    }
+}
 
 impl App {
     // `width` is the log viewport's inner width — collapsed lines truncate to it.
@@ -570,37 +579,73 @@ impl App {
 
     // One row per connected subagent: its latest activity.
     fn peer_status_lines(&self, width: usize) -> Vec<Line<'static>> {
-        self.peer_panels
+        let mut rows: Vec<Line<'static>> = self
+            .peer_panels
             .iter()
             .filter(|p| self.peers.iter().any(|i| i.supervised && i.name == p.name))
             .filter_map(|p| {
-                let Some(LogEntry::Info(last)) = p.log.last() else {
-                    return None;
+                let (last, style) = match p.log.last()? {
+                    LogEntry::Info(t) => (t, self.theme.muted),
+                    LogEntry::Warn(t) => (t, self.theme.warn),
+                    _ => return None,
                 };
                 let row = format!("▸ {}: {}", p.name, sanitize_span_text(last));
-                Some(Line::styled(truncate_chars(&row, width), self.theme.muted))
+                Some(Line::styled(truncate_chars(&row, width), style))
             })
-            .collect()
+            .collect();
+        if rows.len() > MAX_PEER_STATUS_ROWS {
+            let more = rows.len() - MAX_PEER_STATUS_ROWS;
+            rows.truncate(MAX_PEER_STATUS_ROWS);
+            rows.push(Line::styled(format!("  +{more} more"), self.theme.muted));
+        }
+        rows
     }
 
     fn render_peer_panel(&mut self, f: &mut ratatui::Frame, i: usize, area: Rect) {
-        let mut block = self.panel(format!(" {} ", self.peer_panels[i].name));
-        if i == self.panel_focus {
-            block = block.border_style(self.theme.accent).title_bottom(
-                Line::styled("Tab next · Alt-↑/↓ scroll · Esc close", self.theme.muted)
+        let mut block = self
+            .panel(format!(" {} ", self.peer_panels[i].name))
+            .border_style(self.theme.accent)
+            .title_bottom(
+                Line::styled("Tab next · PgUp/PgDn scroll · Esc close", self.theme.muted)
                     .right_aligned(),
+            );
+        if self.peer_panels.len() > 1 {
+            block = block.title(
+                Line::styled(
+                    format!(" {}/{} ", i + 1, self.peer_panels.len()),
+                    self.theme.muted,
+                )
+                .right_aligned(),
             );
         }
         let inner = block.inner(area);
         let lines = self.render_entries(&self.peer_panels[i].log, inner.width as usize);
         let para = Paragraph::new(lines).wrap(Wrap { trim: false });
-        let max_scroll = (para.line_count(inner.width) as u16).saturating_sub(inner.height);
+        let rows = u16::try_from(para.line_count(inner.width)).unwrap_or(u16::MAX);
         let panel = &mut self.peer_panels[i];
-        panel.scroll_back = panel.scroll_back.min(max_scroll);
-        let top = max_scroll - panel.scroll_back;
-        self.panel_areas.push((i, area));
+        settle_scroll(
+            &mut panel.scroll,
+            &mut panel.follow,
+            rows.saturating_sub(inner.height),
+        );
+        let top = panel.scroll;
+        self.panel_area = area;
         f.render_widget(Clear, area);
         f.render_widget(para.scroll((top, 0)).block(block), area);
+    }
+
+    // Leaves the panel's scroll alone, so refocusing restores the reader's place.
+    fn render_collapsed_panel(&self, f: &mut ratatui::Frame, i: usize, area: Rect) {
+        let panel = &self.peer_panels[i];
+        let block = self.panel(format!(" {} ", panel.name));
+        let last = panel
+            .log
+            .last()
+            .map(std::slice::from_ref)
+            .unwrap_or_default();
+        let lines = self.render_entries(last, block.inner(area).width as usize);
+        f.render_widget(Clear, area);
+        f.render_widget(Paragraph::new(lines).block(block), area);
     }
 
     fn header(&self) -> Line<'static> {
@@ -709,7 +754,7 @@ impl App {
         f.render_widget(Paragraph::new(peer_status), chunks[1]);
 
         // Wide frames split off a column of panels; narrow ones overlay the focused panel.
-        let show_panels = self.panels_open && !self.peer_panels.is_empty();
+        let show_panels = self.panels_shown();
         let split_panels = show_panels && f.area().width >= PANEL_SPLIT_MIN_WIDTH;
         let mut panels_area = Rect::default();
         if split_panels {
@@ -728,12 +773,7 @@ impl App {
         let log_paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
         let total = log_paragraph.line_count(inner_width) as u16;
         let max_scroll = total.saturating_sub(visible);
-        if self.auto_scroll {
-            self.scroll = max_scroll;
-        } else if self.scroll >= max_scroll {
-            self.scroll = max_scroll;
-            self.auto_scroll = true;
-        }
+        settle_scroll(&mut self.scroll, &mut self.auto_scroll, max_scroll);
 
         let log = log_paragraph
             .block(
@@ -745,15 +785,25 @@ impl App {
             .scroll((self.scroll, 0));
         f.render_widget(log, log_area);
 
-        self.panel_areas.clear();
+        self.panel_area = Rect::default();
         if split_panels {
-            let n = self.peer_panels.len() as u32;
-            let areas =
-                Layout::vertical((0..n).map(|_| Constraint::Ratio(1, n))).split(panels_area);
+            // The focused panel takes what the collapsed ones leave.
+            let constraints = (0..self.peer_panels.len()).map(|i| {
+                if i == self.panel_focus {
+                    Constraint::Min(5)
+                } else {
+                    Constraint::Length(3)
+                }
+            });
+            let areas = Layout::vertical(constraints).split(panels_area);
             for (i, area) in areas.iter().enumerate() {
-                self.render_peer_panel(f, i, *area);
+                if i == self.panel_focus {
+                    self.render_peer_panel(f, i, *area);
+                } else {
+                    self.render_collapsed_panel(f, i, *area);
+                }
             }
-        } else if show_panels && self.panel_focus < self.peer_panels.len() {
+        } else if show_panels {
             self.render_peer_panel(f, self.panel_focus, log_area);
         }
 
@@ -1105,12 +1155,15 @@ const KEYS: [(&str, &str); 9] = [
     ("Ctrl-G", "open the conversation in your editor"),
     ("Ctrl-S", "show or hide the session card"),
     (
+        "PgUp / PgDn",
+        "scroll the session card, else the focused panel, else the log (the mouse wheel too)",
+    ),
+    (
         "Alt-↑ / Alt-↓",
-        "scroll the session card, else the focused panel",
+        "the same, a row at a time (the card or panel only)",
     ),
     ("Ctrl-P", "show or hide the subagent activity panels"),
     ("Tab", "focus the next subagent panel"),
-    ("PgUp / PgDn", "scroll the log (the mouse wheel too)"),
     ("Ctrl-C", "quit"),
     ("Ctrl-D", "quit, when the message box is empty"),
 ];
