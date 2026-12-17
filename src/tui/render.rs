@@ -1951,4 +1951,84 @@ mod tests {
             assert_eq!(rows, lines.len(), "{width}");
         }
     }
+
+    fn long_session(turns: usize) -> App {
+        use super::super::app::ToolOutcome;
+        let mut app = app(false);
+        let para = "The quick brown fox jumps over the lazy dog while the build runs, ".repeat(6);
+        for i in 0..turns {
+            app.push(LogEntry::User {
+                text: format!("turn {i}: please look at the failing test"),
+                sender: "u".into(),
+                role: SenderRole::Supervisor,
+            });
+            app.push(LogEntry::Assistant(format!(
+                "## Step {i}\n\n{para}\n\n- {para}\n- `code` and **bold** {para}"
+            )));
+            app.push(LogEntry::ToolCall {
+                id: format!("t{i}"),
+                name: "Bash".into(),
+                summary: format!("cargo test --workspace -- module_{i} {para}"),
+                result: Some(ToolOutcome {
+                    content: format!("{para}\n").repeat(5),
+                    is_error: false,
+                }),
+            });
+            app.push(LogEntry::Blank);
+        }
+        app
+    }
+
+    fn time_frames(
+        app: &mut App,
+        width: u16,
+        frames: usize,
+        step: impl Fn(&mut App, usize),
+    ) -> f64 {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 40)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let start = std::time::Instant::now();
+        for i in 0..frames {
+            step(app, i);
+            terminal.draw(|f| app.render(f)).unwrap();
+        }
+        start.elapsed().as_secs_f64() * 1000.0 / frames as f64
+    }
+
+    // `cargo test --release bench_render -- --ignored --nocapture` (or without --release).
+    #[test]
+    #[ignore]
+    fn bench_render() {
+        for turns in [100, 500] {
+            let mut app = long_session(turns);
+            app.status = "running Bash".into();
+            let spinner = time_frames(&mut app, 120, 10, |app, _| {
+                app.spinner_frame = app.spinner_frame.wrapping_add(1)
+            });
+            let scroll = time_frames(&mut app, 120, 20, |app, i| {
+                if i < 10 {
+                    app.auto_scroll = false;
+                    app.scroll = app.scroll.saturating_sub(10);
+                } else {
+                    app.scroll = app.scroll.saturating_add(10);
+                }
+            });
+            for i in 0..turns * 2 {
+                app.handle_agent_event(crate::core::ControllerEvent::Notice {
+                    text: format!("[peer c1] uses Bash: cargo test {i} {}", "x ".repeat(80)),
+                    peer: Some("c1".into()),
+                });
+            }
+            app.panels_open = true;
+            let panels = time_frames(&mut app, 160, 10, |app, _| {
+                app.spinner_frame = app.spinner_frame.wrapping_add(1)
+            });
+            let entries = app.log.len();
+            println!(
+                "{entries} entries: spinner {spinner:.2} ms/frame, scroll {scroll:.2} ms/frame, \
+                 with panels {panels:.2} ms/frame"
+            );
+        }
+    }
 }
