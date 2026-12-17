@@ -3572,7 +3572,9 @@ async fn reviving_through_the_spawn_tool_refills_the_childs_panel_for_every_clie
         seen_messages: Default::default(),
         seen_tools: Default::default(),
     };
-    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(fake_peer().0)));
+    // Held for the whole test: dropping the child's end reads as a lost child.
+    let (child_ctrl, _child_ev, _child_ui) = fake_peer();
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(child_ctrl)));
     let factory: PeerFactory = Box::new(move |request, _self_handle| {
         let slot = slot.clone();
         Box::pin(async move {
