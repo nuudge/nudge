@@ -2219,9 +2219,14 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_render() {
-        for turns in [100, 500] {
+        for turns in [100, 500, 2000] {
             let mut app = long_session(turns);
             app.status = "running Bash".into();
+            let start = std::time::Instant::now();
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+            terminal.draw(|f| app.render(f)).unwrap();
+            let cold = start.elapsed().as_secs_f64() * 1000.0;
             let spinner = time_frames(&mut app, 120, 10, |app, _| {
                 app.spinner_frame = app.spinner_frame.wrapping_add(1)
             });
@@ -2245,8 +2250,8 @@ mod tests {
             });
             let entries = app.log.len();
             println!(
-                "{entries} entries: spinner {spinner:.2} ms/frame, scroll {scroll:.2} ms/frame, \
-                 with panels {panels:.2} ms/frame"
+                "{entries} entries: first frame {cold:.1} ms, spinner {spinner:.2} ms/frame, \
+                 scroll {scroll:.2} ms/frame, with panels {panels:.2} ms/frame"
             );
         }
     }
