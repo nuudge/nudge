@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use tokio::sync::{mpsc, watch};
 
 use super::{AgentConfig, AgentIo, Backend, LoopInput, run_agent};
-use crate::core::control::peers::{peer_notice, supervise_peer_event};
+use crate::core::control::peers::{peer_notice, register_edge, supervise_peer_event};
 use crate::core::control::{ControlInit, McpControl, SessionMeta};
 use crate::core::events::{AgentEvent, ControllerEvent, SenderRole, UiEvent};
 use crate::core::host::Controller;
@@ -1170,7 +1170,7 @@ fn backfilled(notices: &[AgentEvent]) -> Vec<&str> {
         .collect()
 }
 
-fn register_child(registrar: &mpsc::UnboundedSender<PeerRegistration>, supervised: bool) {
+fn child_reg(supervised: bool) -> PeerRegistration {
     let (ctrl, _ev, _ui) = fake_peer();
     let who = ClientIdentity {
         session_id: Some("child-session".into()),
@@ -1178,66 +1178,45 @@ fn register_child(registrar: &mpsc::UnboundedSender<PeerRegistration>, supervise
     };
     let mut reg = PeerRegistration::forward(ctrl, who, supervised);
     reg.history = child_history();
-    registrar.send(reg).unwrap();
+    reg
 }
 
 #[tokio::test]
-async fn a_revived_child_gets_its_history_back_in_its_panel() {
-    use crate::core::control::peers::BrokerPeers;
+async fn register_edge_backfills_a_newly_supervised_child_but_not_a_duplicate_edge() {
     let peers = PeerSet::default();
-    let (reg_tx, reg_rx) = mpsc::unbounded_channel();
-    let mut broker = BrokerPeers::new(peers.clone(), Some(reg_rx), mpsc::unbounded_channel().0);
     let want = ["[peer child-1] earlier", "[peer child-1] uses Bash: ls"];
 
-    register_child(&reg_tx, true);
-    assert_eq!(backfilled(&broker.drain_registrations()), want);
+    assert_eq!(backfilled(&register_edge(child_reg(true), &peers).1), want);
 
     peers.remove(peers.find("child-1").unwrap().unwrap());
-    register_child(&reg_tx, true);
     assert_eq!(
-        backfilled(&broker.drain_registrations()),
+        backfilled(&register_edge(child_reg(true), &peers).1),
         want,
-        "the revived child's panel is refilled"
+        "a dismissed then revived child is refilled"
     );
 
-    register_child(&reg_tx, true);
     assert!(
-        backfilled(&broker.drain_registrations()).is_empty(),
+        backfilled(&register_edge(child_reg(true), &peers).1).is_empty(),
         "a rejected duplicate edge doesn't backfill its live panel again"
     );
 }
 
 #[tokio::test]
-async fn a_restarted_parent_backfills_the_last_lines_and_only_for_children() {
-    use crate::core::control::peers::BrokerPeers;
-    let (reg_tx, reg_rx) = mpsc::unbounded_channel();
-    let mut broker = BrokerPeers::new(
-        PeerSet::default(),
-        Some(reg_rx),
-        mpsc::unbounded_channel().0,
-    );
-    let (ctrl, _ev, _ui) = fake_peer();
-    let mut reg = PeerRegistration::forward(ctrl, agent_who("child-1"), true);
+async fn register_edge_caps_the_backfill_and_skips_plain_peers() {
+    let mut reg = child_reg(true);
     reg.history = (0..350)
         .map(|i| ControllerEvent::AssistantText {
             text: format!("step {i}"),
         })
         .collect();
-    reg_tx.send(reg).unwrap();
-    let notices = broker.drain_registrations();
+    let (_, notices) = register_edge(reg, &PeerSet::default());
     let lines = backfilled(&notices);
     assert_eq!(lines.len(), 300);
     assert_eq!(lines[0], "[peer child-1] step 50");
     assert_eq!(lines[299], "[peer child-1] step 349");
 
-    let (reg_tx, reg_rx) = mpsc::unbounded_channel();
-    let mut broker = BrokerPeers::new(
-        PeerSet::default(),
-        Some(reg_rx),
-        mpsc::unbounded_channel().0,
-    );
-    register_child(&reg_tx, false);
-    assert!(backfilled(&broker.drain_registrations()).is_empty());
+    let (_, notices) = register_edge(child_reg(false), &PeerSet::default());
+    assert!(backfilled(&notices).is_empty());
 }
 
 #[tokio::test]
@@ -3253,6 +3232,105 @@ async fn live<P: Provider + Send + Sync + 'static>(
     (host, ctrl, id, dir)
 }
 
+fn peer_lines(events: &[ControllerEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|ev| match ev {
+            ControllerEvent::Notice {
+                text,
+                peer: Some(peer),
+            } if peer == "child-test" => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn reviving_through_the_spawn_tool_refills_the_childs_panel_for_every_client() {
+    let (session, dir) = mk_session();
+    let provider = ScriptedProvider {
+        responses: std::sync::Mutex::new(vec![
+            tool_use_response(
+                "Spawn",
+                serde_json::json!({"revive": "child-test", "task": "carry on"}),
+            ),
+            end_turn_response("revived"),
+        ]),
+        seen_messages: Default::default(),
+        seen_tools: Default::default(),
+    };
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(fake_peer().0)));
+    let factory: PeerFactory = Box::new(move |request, _self_handle| {
+        let slot = slot.clone();
+        Box::pin(async move {
+            assert!(matches!(request, SpawnRequest::Revive { .. }));
+            let controller = slot.lock().unwrap().take().unwrap();
+            let who = ClientIdentity {
+                session_id: Some("sess-1".into()),
+                ..agent_who("child-test")
+            };
+            let mut reg = PeerRegistration::forward(controller, who, true);
+            reg.history = child_history();
+            Ok(reg)
+        })
+    });
+    let host = SessionHost::spawn(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        mk_control(&dir, SessionMode::Normal),
+        crate::core::PeerWiring {
+            factory: Some(factory),
+            ..Default::default()
+        },
+    );
+    let mut ctrl = host.attach(ClientIdentity::human("h")).await.unwrap();
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage {
+            text: "bring it back".into(),
+        })
+        .await
+        .unwrap();
+
+    let mut seen = Vec::new();
+    loop {
+        let ev = next_event(&mut ctrl, |_| true).await;
+        if let ControllerEvent::PermissionRequest { tool_use_id, .. } = &ev {
+            ctrl.ui_tx
+                .send(UiEvent::PermissionResponse {
+                    tool_use_id: tool_use_id.clone(),
+                    allow: true,
+                })
+                .await
+                .unwrap();
+        }
+        let done = matches!(ev, ControllerEvent::TurnComplete);
+        seen.push(ev);
+        if done {
+            break;
+        }
+    }
+    let want = [
+        "[peer child-test] earlier",
+        "[peer child-test] uses Bash: ls",
+    ];
+    assert_eq!(peer_lines(&seen), want);
+
+    let mut late = host.attach(ClientIdentity::human("late")).await.unwrap();
+    let mut replay = Vec::new();
+    while let Ok(Some(ev)) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), late.events.recv()).await
+    {
+        replay.push(ev);
+    }
+    assert_eq!(peer_lines(&replay), want, "the replay buffer has them too");
+
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 async fn command(ctrl: &Controller, line: &str) {
     ctrl.ui_tx
         .send(UiEvent::Command { line: line.into() })
@@ -4778,14 +4856,22 @@ async fn a_reference_to_a_dropped_peer_says_it_disconnected() {
     let gone = peers.find("gone").unwrap().unwrap();
     peers.disconnect(gone);
     let dismissed = serde_json::json!({"peer": "dismissed"});
-    super::peer_tools::execute("DismissPeer", &dismissed, &peers, &None, &self_handle)
-        .await
-        .unwrap();
+    let (agent_tx, _agent_rx) = mpsc::channel(4);
+    super::peer_tools::execute(
+        "DismissPeer",
+        &dismissed,
+        &peers,
+        &None,
+        &self_handle,
+        &agent_tx,
+    )
+    .await
+    .unwrap();
 
     for tool in ["MessagePeer", "DismissPeer"] {
         let error = async |peer: &str| {
             let input = serde_json::json!({"peer": peer, "message": "hi"});
-            super::peer_tools::execute(tool, &input, &peers, &None, &self_handle)
+            super::peer_tools::execute(tool, &input, &peers, &None, &self_handle, &agent_tx)
                 .await
                 .unwrap_err()
                 .to_string()

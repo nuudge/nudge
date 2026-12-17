@@ -120,7 +120,7 @@ pub(super) async fn dispatch_tools<B: Backend>(
 
             if allowed {
                 let outcome = if is_peer_tool {
-                    peer_tools::execute(name, input, peers, factory, self_handle).await
+                    peer_tools::execute(name, input, peers, factory, self_handle, agent_tx).await
                 } else {
                     backend.execute(name, input, agent_tx).await
                 };

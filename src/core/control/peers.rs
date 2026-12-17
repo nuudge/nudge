@@ -173,10 +173,35 @@ pub(crate) fn supervise_peer_event(
     }
 }
 
-// Resolves the "connecting…" line on both sides, then backfills a newly supervised
-// child's panel. The panel is empty here: until now the edge was absent (its panel
-// removed with it) or unsupervised (never narrated).
-fn take_registration(mut reg: PeerRegistration, peers: &PeerSet) -> Vec<AgentEvent> {
+// Resolves the "connecting…" line on both sides.
+fn take_registration(reg: PeerRegistration, peers: &PeerSet) -> Vec<AgentEvent> {
+    let name = reg.who.name.clone();
+    let (registered, backfill) = register_edge(reg, peers);
+    let text = match registered {
+        Registered::Added(_) => format!("connected to peer {name}"),
+        Registered::Replaced(id) => format!(
+            "replaced the unsupervised edge to {} with a {} one",
+            peers.display_name(id),
+            peers.role(id)
+        ),
+        Registered::Rejected(id) => format!(
+            "already connected to {} ({})",
+            peers.display_name(id),
+            peers.role(id)
+        ),
+    };
+    let mut out = vec![AgentEvent::Notice { log: true, text }];
+    out.extend(backfill);
+    out
+}
+
+// Every edge registers here, whether the registrar or the Spawn tool brought it. A newly
+// supervised child's panel gets its history back; that panel is empty here, since until
+// now the edge was absent (its panel removed with it) or unsupervised (never narrated).
+pub(crate) fn register_edge(
+    mut reg: PeerRegistration,
+    peers: &PeerSet,
+) -> (Registered, Vec<AgentEvent>) {
     const BACKFILL_LINES: usize = 300;
     let name = reg.who.name.clone();
     let session = reg.who.session_id.clone();
@@ -194,38 +219,23 @@ fn take_registration(mut reg: PeerRegistration, peers: &PeerSet) -> Vec<AgentEve
         },
         "peer edge registered"
     );
-    let backfill = supervised && !matches!(registered, Registered::Rejected(_));
-    let text = match registered {
-        Registered::Added(_) => format!("connected to peer {name}"),
-        Registered::Replaced(id) => format!(
-            "replaced the unsupervised edge to {} with a {} one",
-            peers.display_name(id),
-            peers.role(id)
-        ),
-        Registered::Rejected(id) => format!(
-            "already connected to {} ({})",
-            peers.display_name(id),
-            peers.role(id)
-        ),
-    };
-    let mut out = vec![AgentEvent::Notice { log: true, text }];
-    if backfill {
-        let lines: Vec<String> = history
-            .iter()
-            .filter_map(|ev| peer_notice(&name, ev))
-            .collect();
-        let skip = lines.len().saturating_sub(BACKFILL_LINES);
-        out.extend(
-            lines
-                .into_iter()
-                .skip(skip)
-                .map(|text| AgentEvent::PeerActivity {
-                    peer: name.clone(),
-                    text,
-                }),
-        );
+    if !supervised || matches!(registered, Registered::Rejected(_)) {
+        return (registered, Vec::new());
     }
-    out
+    let lines: Vec<String> = history
+        .iter()
+        .filter_map(|ev| peer_notice(&name, ev))
+        .collect();
+    let skip = lines.len().saturating_sub(BACKFILL_LINES);
+    let backfill = lines
+        .into_iter()
+        .skip(skip)
+        .map(|text| AgentEvent::PeerActivity {
+            peer: name.clone(),
+            text,
+        })
+        .collect();
+    (registered, backfill)
 }
 
 // Unprefixed: the check-in header already names the peer.
