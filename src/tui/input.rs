@@ -578,7 +578,11 @@ impl App {
         }
         match &mut self.vim {
             Some(vim) => vim.insert_str(&normalized),
-            None => normalized.chars().for_each(|c| self.insert_char(c)),
+            None => {
+                let b = self.cursor_byte();
+                self.input.insert_str(b, &normalized);
+                self.cursor += normalized.chars().count();
+            }
         }
     }
 }
@@ -1855,6 +1859,40 @@ pub(super) mod tests {
         app.handle_key(press(KeyCode::Left), &tx);
         app.handle_paste("b\tc\u{7}".into());
         assert_eq!(vim_text(&app), "ab    cd");
+    }
+
+    #[tokio::test]
+    async fn paste_lands_at_the_cursor_and_leaves_it_after_the_paste() {
+        let mut app = test_app();
+        let (tx, _rx) = mpsc::channel(4);
+        type_keys(&mut app, "héllo wörld", &tx);
+        for _ in 0..5 {
+            app.handle_key(press(KeyCode::Left), &tx);
+        }
+        app.handle_paste("ñ\t→\u{7}x\ny".into());
+        assert_eq!(app.input, "héllo ñ    →x\nywörld");
+        assert_eq!(app.cursor, "héllo ñ    →x\ny".chars().count());
+        type_keys(&mut app, "!", &tx);
+        assert_eq!(app.input, "héllo ñ    →x\ny!wörld");
+    }
+
+    // Untimed so it can't flake; `--nocapture` prints the duration.
+    #[tokio::test]
+    async fn a_large_paste_lands_whole() {
+        let mut app = test_app();
+        let (tx, _rx) = mpsc::channel(4);
+        type_keys(&mut app, "[]", &tx);
+        app.handle_key(press(KeyCode::Left), &tx);
+        let text = "lorem ipsum dolor sit amet, ünïcödé\n".repeat(5_700);
+        let start = std::time::Instant::now();
+        app.handle_paste(text.clone());
+        println!(
+            "pasting {} KB took {:?}",
+            text.len() / 1024,
+            start.elapsed()
+        );
+        assert_eq!(app.input, format!("[{text}]"));
+        assert_eq!(app.cursor, 1 + text.chars().count());
     }
 
     fn logged(app: &App) -> Vec<String> {
