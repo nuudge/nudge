@@ -672,12 +672,7 @@ async fn a_failed_connect_peer_is_a_notice_and_the_session_carries_on() {
 }
 
 fn supervised_reg(controller: Controller, who: ClientIdentity) -> PeerRegistration {
-    PeerRegistration {
-        controller,
-        who,
-        supervised: true,
-        spawner: false,
-    }
+    PeerRegistration::forward(controller, who, true)
 }
 
 #[tokio::test]
@@ -1150,6 +1145,99 @@ async fn only_a_childs_activity_is_tagged_for_its_panel() {
     assert!(matches!(notices.as_slice(), [AgentEvent::Notice { .. }]));
     let (notices, _) = supervise_peer_event(&peers, pid, None);
     assert!(matches!(notices.as_slice(), [AgentEvent::Notice { .. }]));
+}
+
+fn child_history() -> Vec<ControllerEvent> {
+    vec![
+        ControllerEvent::AssistantText {
+            text: "earlier".into(),
+        },
+        ControllerEvent::ToolUseStart {
+            id: "t1".into(),
+            name: "Bash".into(),
+            summary: "ls".into(),
+        },
+    ]
+}
+
+fn backfilled(notices: &[AgentEvent]) -> Vec<&str> {
+    notices
+        .iter()
+        .filter_map(|ev| match ev {
+            AgentEvent::PeerActivity { peer, text } if peer == "child-1" => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn register_child(registrar: &mpsc::UnboundedSender<PeerRegistration>, supervised: bool) {
+    let (ctrl, _ev, _ui) = fake_peer();
+    let who = ClientIdentity {
+        session_id: Some("child-session".into()),
+        ..agent_who("child-1")
+    };
+    let mut reg = PeerRegistration::forward(ctrl, who, supervised);
+    reg.history = child_history();
+    registrar.send(reg).unwrap();
+}
+
+#[tokio::test]
+async fn a_revived_child_gets_its_history_back_in_its_panel() {
+    use crate::core::control::peers::BrokerPeers;
+    let peers = PeerSet::default();
+    let (reg_tx, reg_rx) = mpsc::unbounded_channel();
+    let mut broker = BrokerPeers::new(peers.clone(), Some(reg_rx), mpsc::unbounded_channel().0);
+    let want = ["[peer child-1] earlier", "[peer child-1] uses Bash: ls"];
+
+    register_child(&reg_tx, true);
+    assert_eq!(backfilled(&broker.drain_registrations()), want);
+
+    peers.remove(peers.find("child-1").unwrap().unwrap());
+    register_child(&reg_tx, true);
+    assert_eq!(
+        backfilled(&broker.drain_registrations()),
+        want,
+        "the revived child's panel is refilled"
+    );
+
+    register_child(&reg_tx, true);
+    assert!(
+        backfilled(&broker.drain_registrations()).is_empty(),
+        "a rejected duplicate edge doesn't backfill its live panel again"
+    );
+}
+
+#[tokio::test]
+async fn a_restarted_parent_backfills_the_last_lines_and_only_for_children() {
+    use crate::core::control::peers::BrokerPeers;
+    let (reg_tx, reg_rx) = mpsc::unbounded_channel();
+    let mut broker = BrokerPeers::new(
+        PeerSet::default(),
+        Some(reg_rx),
+        mpsc::unbounded_channel().0,
+    );
+    let (ctrl, _ev, _ui) = fake_peer();
+    let mut reg = PeerRegistration::forward(ctrl, agent_who("child-1"), true);
+    reg.history = (0..350)
+        .map(|i| ControllerEvent::AssistantText {
+            text: format!("step {i}"),
+        })
+        .collect();
+    reg_tx.send(reg).unwrap();
+    let notices = broker.drain_registrations();
+    let lines = backfilled(&notices);
+    assert_eq!(lines.len(), 300);
+    assert_eq!(lines[0], "[peer child-1] step 50");
+    assert_eq!(lines[299], "[peer child-1] step 349");
+
+    let (reg_tx, reg_rx) = mpsc::unbounded_channel();
+    let mut broker = BrokerPeers::new(
+        PeerSet::default(),
+        Some(reg_rx),
+        mpsc::unbounded_channel().0,
+    );
+    register_child(&reg_tx, false);
+    assert!(backfilled(&broker.drain_registrations()).is_empty());
 }
 
 #[tokio::test]

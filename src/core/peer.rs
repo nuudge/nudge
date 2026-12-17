@@ -83,6 +83,9 @@ pub struct PeerRegistration {
     pub supervised: bool,
     // Set on a child's return edge, or on a socket target's edge back to its supervisor.
     pub spawner: bool,
+    // The child's earlier activity from its own transcript, so a revived child's panel
+    // isn't empty.
+    pub history: Vec<ControllerEvent>,
 }
 
 #[derive(Default)]
@@ -101,6 +104,7 @@ impl PeerRegistration {
             who,
             supervised: false,
             spawner: false,
+            history: Vec::new(),
         }
     }
 

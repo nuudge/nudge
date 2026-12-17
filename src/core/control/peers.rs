@@ -49,7 +49,7 @@ impl BrokerPeers {
             },
             reg = recv_registration(&mut self.register_rx) => {
                 let notices = match reg {
-                    Some(reg) => vec![take_registration(reg, &self.set)],
+                    Some(reg) => take_registration(reg, &self.set),
                     None => {
                         self.register_rx = None;
                         Vec::new()
@@ -71,7 +71,7 @@ impl BrokerPeers {
     pub(crate) fn drain_registrations(&mut self) -> Vec<AgentEvent> {
         let mut notices = Vec::new();
         while let Some(reg) = self.register_rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
-            notices.push(take_registration(reg, &self.set));
+            notices.extend(take_registration(reg, &self.set));
         }
         notices
     }
@@ -173,11 +173,15 @@ pub(crate) fn supervise_peer_event(
     }
 }
 
-// Resolves the "connecting…" line on both sides.
-fn take_registration(reg: PeerRegistration, peers: &PeerSet) -> AgentEvent {
+// Resolves the "connecting…" line on both sides, then backfills a newly supervised
+// child's panel. The panel is empty here: until now the edge was absent (its panel
+// removed with it) or unsupervised (never narrated).
+fn take_registration(mut reg: PeerRegistration, peers: &PeerSet) -> Vec<AgentEvent> {
+    const BACKFILL_LINES: usize = 300;
     let name = reg.who.name.clone();
     let session = reg.who.session_id.clone();
     let supervised = reg.supervised;
+    let history = std::mem::take(&mut reg.history);
     let registered = peers.register(reg);
     tracing::info!(
         peer = %name,
@@ -190,6 +194,7 @@ fn take_registration(reg: PeerRegistration, peers: &PeerSet) -> AgentEvent {
         },
         "peer edge registered"
     );
+    let backfill = supervised && !matches!(registered, Registered::Rejected(_));
     let text = match registered {
         Registered::Added(_) => format!("connected to peer {name}"),
         Registered::Replaced(id) => format!(
@@ -203,7 +208,24 @@ fn take_registration(reg: PeerRegistration, peers: &PeerSet) -> AgentEvent {
             peers.role(id)
         ),
     };
-    AgentEvent::Notice { log: true, text }
+    let mut out = vec![AgentEvent::Notice { log: true, text }];
+    if backfill {
+        let lines: Vec<String> = history
+            .iter()
+            .filter_map(|ev| peer_notice(&name, ev))
+            .collect();
+        let skip = lines.len().saturating_sub(BACKFILL_LINES);
+        out.extend(
+            lines
+                .into_iter()
+                .skip(skip)
+                .map(|text| AgentEvent::PeerActivity {
+                    peer: name.clone(),
+                    text,
+                }),
+        );
+    }
+    out
 }
 
 // Unprefixed: the check-in header already names the peer.

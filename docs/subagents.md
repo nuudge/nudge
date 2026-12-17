@@ -36,7 +36,8 @@ While the child works:
   closes); on a terminal under 100 columns the focused panel covers the log instead. A
   child's check-ins show in its panel, highlighted; errors, disconnects, escalations to
   you and the child's reports stay in the conversation. A panel goes away when its child
-  is dismissed or disconnects.
+  is dismissed or disconnects, and comes back with the child's last 300 lines of activity,
+  read from its own transcript, when it is revived — after a restart of your session too.
 - **The parent supervises** — the child's gated tool calls (shell, file writes) check in
   with the parent, which decides each one *with its full conversation as context*: routine
   calls are approved, wrong turns are **denied with a corrective instruction** the child
