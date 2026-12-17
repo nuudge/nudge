@@ -12,6 +12,7 @@ use futures::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io::{self, Stdout, Write};
+use std::task::Poll;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
@@ -105,26 +106,10 @@ async fn run_loop<H: SessionHandle>(
             }
             maybe_input = input_stream.next() => {
                 match maybe_input {
-                    Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
-                        match app.mode {
-                            Mode::Foreground => {
-                                if let Some(tx) = ui_tx.as_ref() {
-                                    app.handle_key(key, tx);
-                                }
-                            }
-                            Mode::Background => app.handle_background_key(key),
-                        }
+                    Some(Ok(ev)) => {
+                        redraw = handle_input(&mut app, ev, ui_tx.as_ref());
+                        redraw |= drain_ready(&mut input_stream, &mut app, ui_tx.as_ref()).await?;
                     }
-                    Some(Ok(Event::Paste(text))) if app.mode == Mode::Foreground => {
-                        app.handle_paste(text);
-                    }
-                    Some(Ok(Event::Mouse(ev))) if app.mode == Mode::Foreground => {
-                        if !app.handle_mouse(ev) {
-                            redraw = false; // motion/button we don't act on
-                        }
-                    }
-                    Some(Ok(Event::Resize(..))) => {}
-                    Some(Ok(_)) => { redraw = false; }
                     Some(Err(e)) => return Err(e.into()),
                     None => break,
                 }
@@ -231,6 +216,57 @@ async fn run_loop<H: SessionHandle>(
     Ok(())
 }
 
+// Returns whether the event changed anything worth a redraw.
+fn handle_input(app: &mut App, ev: Event, ui_tx: Option<&mpsc::Sender<UiEvent>>) -> bool {
+    match ev {
+        Event::Key(key) if key.kind == KeyEventKind::Press => {
+            match app.mode {
+                Mode::Foreground => {
+                    if let Some(tx) = ui_tx {
+                        app.handle_key(key, tx);
+                    }
+                }
+                Mode::Background => app.handle_background_key(key),
+            }
+            true
+        }
+        Event::Paste(text) if app.mode == Mode::Foreground => {
+            app.handle_paste(text);
+            true
+        }
+        // False for a motion or button report nudge doesn't act on.
+        Event::Mouse(ev) if app.mode == Mode::Foreground => app.handle_mouse(ev),
+        Event::Resize(..) => true,
+        _ => false,
+    }
+}
+
+// Takes the input already queued behind an event, so a wheel flick or a burst of keys
+// costs one redraw. Stops at anything the run loop must act on before more input.
+// `poll!` registers this task's waker: a no-op waker would park crossterm's wake thread
+// on it and stall input.
+async fn drain_ready<S>(
+    input: &mut S,
+    app: &mut App,
+    ui_tx: Option<&mpsc::Sender<UiEvent>>,
+) -> io::Result<bool>
+where
+    S: futures::Stream<Item = io::Result<Event>> + Unpin,
+{
+    let mut redraw = false;
+    while app.pending_transition.is_none()
+        && !app.quit
+        && !app.view_requested
+        && !app.draft_requested
+    {
+        match futures::poll!(input.next()) {
+            Poll::Ready(Some(ev)) => redraw |= handle_input(app, ev?, ui_tx),
+            Poll::Ready(None) | Poll::Pending => break,
+        }
+    }
+    Ok(redraw)
+}
+
 // Button and wheel reports in SGR encoding, nothing more. crossterm's EnableMouseCapture
 // also turns on motion tracking, a report per pointer move that nudge ignores; through
 // tmux that stream can tangle with a late terminal reply and leak into the input.
@@ -296,6 +332,31 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> io::Result<Event> {
+        Ok(Event::Key(KeyEvent::new(code, modifiers)))
+    }
+
+    #[tokio::test]
+    async fn queued_input_is_handled_in_one_pass_and_stops_where_the_loop_must_act() {
+        let (tx, _rx) = mpsc::channel(4);
+        let mut app = super::super::input::tests::test_app();
+        let typed = ['a', 'b', 'c'].map(|c| key(KeyCode::Char(c), KeyModifiers::NONE));
+        let mut input = futures::stream::iter(typed).chain(futures::stream::pending());
+        assert!(drain_ready(&mut input, &mut app, Some(&tx)).await.unwrap());
+        assert_eq!(app.input, "abc", "drained up to the first pending poll");
+
+        let burst = [
+            key(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            key(KeyCode::Char('x'), KeyModifiers::NONE),
+        ];
+        let mut input = futures::stream::iter(burst);
+        drain_ready(&mut input, &mut app, Some(&tx)).await.unwrap();
+        assert!(app.view_requested);
+        assert_eq!(app.input, "abc", "keys after an editor request wait for it");
+        assert!(input.next().await.is_some());
+    }
 
     #[test]
     fn mouse_tracking_is_buttons_and_wheel_only_and_undone_on_leave() {

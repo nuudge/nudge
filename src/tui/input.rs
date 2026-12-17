@@ -642,11 +642,11 @@ fn char_index_at(input: &str, row: usize, col: usize, width: usize) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::app::{PairScope, UiConfig};
     use super::*;
 
-    fn test_app() -> App {
+    pub(in crate::tui) fn test_app() -> App {
         App::new(UiConfig {
             session_id: "s".into(),
             session_name: None,
