@@ -554,7 +554,7 @@ impl App {
         }
     }
 
-    fn scroll_panel(&mut self, up: bool, rows: u16) {
+    fn scroll_panel(&mut self, up: bool, rows: usize) {
         let panel = &mut self.peer_panels[self.panel_focus];
         if up {
             panel.follow = false;
@@ -578,7 +578,11 @@ impl App {
         }
         match &mut self.vim {
             Some(vim) => vim.insert_str(&normalized),
-            None => normalized.chars().for_each(|c| self.insert_char(c)),
+            None => {
+                let b = self.cursor_byte();
+                self.input.insert_str(b, &normalized);
+                self.cursor += normalized.chars().count();
+            }
         }
     }
 }
@@ -642,11 +646,11 @@ fn char_index_at(input: &str, row: usize, col: usize, width: usize) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::app::{PairScope, UiConfig};
     use super::*;
 
-    fn test_app() -> App {
+    pub(in crate::tui) fn test_app() -> App {
         App::new(UiConfig {
             session_id: "s".into(),
             session_name: None,
@@ -1855,6 +1859,40 @@ mod tests {
         app.handle_key(press(KeyCode::Left), &tx);
         app.handle_paste("b\tc\u{7}".into());
         assert_eq!(vim_text(&app), "ab    cd");
+    }
+
+    #[tokio::test]
+    async fn paste_lands_at_the_cursor_and_leaves_it_after_the_paste() {
+        let mut app = test_app();
+        let (tx, _rx) = mpsc::channel(4);
+        type_keys(&mut app, "héllo wörld", &tx);
+        for _ in 0..5 {
+            app.handle_key(press(KeyCode::Left), &tx);
+        }
+        app.handle_paste("ñ\t→\u{7}x\ny".into());
+        assert_eq!(app.input, "héllo ñ    →x\nywörld");
+        assert_eq!(app.cursor, "héllo ñ    →x\ny".chars().count());
+        type_keys(&mut app, "!", &tx);
+        assert_eq!(app.input, "héllo ñ    →x\ny!wörld");
+    }
+
+    // Untimed so it can't flake; `--nocapture` prints the duration.
+    #[tokio::test]
+    async fn a_large_paste_lands_whole() {
+        let mut app = test_app();
+        let (tx, _rx) = mpsc::channel(4);
+        type_keys(&mut app, "[]", &tx);
+        app.handle_key(press(KeyCode::Left), &tx);
+        let text = "lorem ipsum dolor sit amet, ünïcödé\n".repeat(5_700);
+        let start = std::time::Instant::now();
+        app.handle_paste(text.clone());
+        println!(
+            "pasting {} KB took {:?}",
+            text.len() / 1024,
+            start.elapsed()
+        );
+        assert_eq!(app.input, format!("[{text}]"));
+        assert_eq!(app.cursor, 1 + text.chars().count());
     }
 
     fn logged(app: &App) -> Vec<String> {
