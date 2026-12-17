@@ -83,6 +83,9 @@ pub struct PeerRegistration {
     pub supervised: bool,
     // Set on a child's return edge, or on a socket target's edge back to its supervisor.
     pub spawner: bool,
+    // The child's earlier activity from its own transcript, so a revived child's panel
+    // isn't empty.
+    pub history: Vec<ControllerEvent>,
 }
 
 #[derive(Default)]
@@ -101,6 +104,7 @@ impl PeerRegistration {
             who,
             supervised: false,
             spawner: false,
+            history: Vec::new(),
         }
     }
 
@@ -568,10 +572,11 @@ mod tests {
 
         b_ev.send(ControllerEvent::Notice {
             text: "from-b".into(),
+            peer: None,
         })
         .unwrap();
         match streams.next_event().await {
-            (id, Some(ControllerEvent::Notice { text })) => {
+            (id, Some(ControllerEvent::Notice { text, .. })) => {
                 assert_eq!(id, b);
                 assert_eq!(text, "from-b");
             }
@@ -580,10 +585,11 @@ mod tests {
 
         a_ev.send(ControllerEvent::Notice {
             text: "from-a".into(),
+            peer: None,
         })
         .unwrap();
         match streams.next_event().await {
-            (id, Some(ControllerEvent::Notice { text })) => {
+            (id, Some(ControllerEvent::Notice { text, .. })) => {
                 assert_eq!(id, a);
                 assert_eq!(text, "from-a");
             }
@@ -640,10 +646,11 @@ mod tests {
 
         b_ev.send(ControllerEvent::Notice {
             text: "still-here".into(),
+            peer: None,
         })
         .unwrap();
         match streams.next_event().await {
-            (id, Some(ControllerEvent::Notice { text })) => {
+            (id, Some(ControllerEvent::Notice { text, .. })) => {
                 assert_eq!(id, b);
                 assert_eq!(text, "still-here");
             }

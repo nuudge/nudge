@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 
+use crate::core::control::peers::peer_notice;
 use crate::core::reference::{self, Candidate};
 use crate::core::session::{LoggedMessage, Resumed, Session};
 use crate::core::store::{InputMode, SessionRow, SessionStore};
@@ -148,6 +149,7 @@ pub fn replay_events(entries: &[LoggedMessage], dropped: usize) -> Vec<Controlle
                 if ran_code_execution(&msg.content) {
                     out.push(ControllerEvent::Notice {
                         text: CODE_EXECUTION_NOTICE.into(),
+                        peer: None,
                     });
                 }
             }
@@ -214,6 +216,29 @@ pub fn find_child(parent: &str, reference: &str) -> Result<SessionRow> {
         parent,
         reference,
     )
+}
+
+// The events of a session's stored transcript that a parent narrates, so a reconnecting
+// parent can backfill the child's panel the way live narration would have.
+pub fn child_activity(session_id: &str) -> Result<Vec<ControllerEvent>> {
+    child_activity_in(&open_store()?, session_id)
+}
+
+fn child_activity_in(store: &SessionStore, session_id: &str) -> Result<Vec<ControllerEvent>> {
+    let entries = store
+        .load_transcript(session_id)?
+        .into_iter()
+        .map(|row| {
+            Ok(LoggedMessage {
+                message: serde_json::from_str(&row.content)?,
+                sender: row.sender,
+                sender_role: row.sender_role,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut events = replay_events(&entries, 0);
+    events.retain(|ev| peer_notice("", ev).is_some());
+    Ok(events)
 }
 
 fn find_child_in(
@@ -604,6 +629,52 @@ mod tests {
         };
         assert_eq!(pick("older"), "older", "the live one wins");
         assert_eq!(pick("none"), "newer", "otherwise the newest");
+    }
+
+    #[test]
+    fn child_activity_keeps_only_what_a_parent_narrates() {
+        let mut store = SessionStore::open_in_memory().unwrap();
+        store.insert_session("child", "/proj", None, None).unwrap();
+        let messages = [
+            Message {
+                role: "user".into(),
+                content: vec![ContentBlock::Text {
+                    text: "fix it".into(),
+                }],
+            },
+            Message {
+                role: "assistant".into(),
+                content: vec![
+                    ContentBlock::Text {
+                        text: "looking".into(),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "t1".into(),
+                        name: "Bash".into(),
+                        input: serde_json::json!({"command": "ls"}),
+                    },
+                ],
+            },
+            Message {
+                role: "user".into(),
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: "a.rs".into(),
+                    is_error: false,
+                }],
+            },
+        ];
+        for m in &messages {
+            let json = serde_json::to_string(m).unwrap();
+            store.append_message("child", &m.role, &json, None).unwrap();
+        }
+
+        let lines: Vec<_> = child_activity_in(&store, "child")
+            .unwrap()
+            .iter()
+            .filter_map(|ev| peer_notice("c", ev))
+            .collect();
+        assert_eq!(lines, ["[peer c] looking", "[peer c] uses Bash: ls"]);
     }
 
     #[test]

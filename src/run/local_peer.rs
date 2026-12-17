@@ -51,7 +51,7 @@ pub(super) async fn spawn_child(
     };
     let socket = coding::session_socket_path(&row.id)?;
     let client = SocketClient::new(socket.clone());
-    let reg = claim(
+    let mut reg = claim(
         &row,
         &socket,
         || start_host(&row, &socket),
@@ -59,6 +59,10 @@ pub(super) async fn spawn_child(
         task,
     )
     .await?;
+    reg.history = coding::child_activity(&row.id).unwrap_or_else(|err| {
+        tracing::warn!(session = %row.id, error = %err, "could not load the child's activity");
+        Vec::new()
+    });
     tracing::info!(session = %row.id, name = row.name.as_deref().map(tracing::field::display), "spawned child");
     Ok(reg)
 }

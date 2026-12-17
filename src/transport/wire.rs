@@ -587,6 +587,43 @@ mod tests {
         ));
     }
 
+    // Pinned for the Kotlin mirror (FramesTest). An untagged notice keeps its old bytes,
+    // and a client that predates `peer` still decodes a tagged one.
+    #[test]
+    fn notice_wire_bytes() {
+        use crate::core::ControllerEvent;
+
+        let plain = ControllerEvent::Notice {
+            text: "hi".into(),
+            peer: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"Notice":{"text":"hi"}}"#
+        );
+        let tagged = ControllerEvent::Notice {
+            text: "[peer c1] uses Bash: ls".into(),
+            peer: Some("c1".into()),
+        };
+        let json = serde_json::to_string(&tagged).unwrap();
+        assert_eq!(
+            json,
+            r#"{"Notice":{"text":"[peer c1] uses Bash: ls","peer":"c1"}}"#
+        );
+
+        #[derive(serde::Deserialize)]
+        enum OldControllerEvent {
+            Notice { text: String },
+        }
+        let OldControllerEvent::Notice { text } = serde_json::from_str(&json).unwrap();
+        assert_eq!(text, "[peer c1] uses Bash: ls");
+
+        assert!(matches!(
+            serde_json::from_str::<ControllerEvent>(r#"{"Notice":{"text":"hi"}}"#).unwrap(),
+            ControllerEvent::Notice { peer: None, .. }
+        ));
+    }
+
     // Pinned for the Kotlin mirror (FramesTest).
     #[test]
     fn context_tokens_wire_bytes() {

@@ -1,6 +1,8 @@
 use crate::core::ControllerEvent;
 
-use super::app::{App, LogEntry, PendingPermission, ToolOutcome};
+use super::app::{App, LogEntry, PeerPanel, PendingPermission, ToolOutcome};
+
+const PANEL_LOG_CAP: usize = 2000;
 
 impl App {
     pub(super) fn handle_agent_event(&mut self, event: ControllerEvent) {
@@ -109,7 +111,40 @@ impl App {
                 self.push(LogEntry::Warn("hit MAX_ITERATIONS".into()));
                 self.status.clear();
             }
-            ControllerEvent::Notice { text } => {
+            ControllerEvent::Notice {
+                text,
+                peer: Some(peer),
+            } => {
+                let prefix = format!("[peer {peer}] ");
+                let text = text.strip_prefix(&prefix).unwrap_or(&text).to_string();
+                let panel = match self.peer_panels.iter().position(|p| p.name == peer) {
+                    Some(i) => &mut self.peer_panels[i],
+                    None => {
+                        self.peer_panels.push(PeerPanel {
+                            name: peer,
+                            log: Vec::new(),
+                            scroll: 0,
+                            follow: true,
+                        });
+                        self.peer_panels.last_mut().unwrap()
+                    }
+                };
+                // A check-in waits on the parent, so it stands out from the narration.
+                let mut lines = text.lines();
+                panel.log.extend(lines.next().map(|first| {
+                    if first.starts_with("checks in") {
+                        LogEntry::Warn(first.to_string())
+                    } else {
+                        LogEntry::Info(first.to_string())
+                    }
+                }));
+                panel
+                    .log
+                    .extend(lines.map(|l| LogEntry::Info(l.to_string())));
+                let excess = panel.log.len().saturating_sub(PANEL_LOG_CAP);
+                panel.log.drain(..excess);
+            }
+            ControllerEvent::Notice { text, peer: None } => {
                 // One Info row per line — Info flattens newlines, so split to stay readable.
                 for line in text.lines() {
                     self.push(LogEntry::Info(line.to_string()));
@@ -156,6 +191,15 @@ impl App {
                 self.models = models;
                 self.commands = commands;
                 self.mcp = mcp;
+                let focused = self
+                    .peer_panels
+                    .get(self.panel_focus)
+                    .map(|p| p.name.clone());
+                self.peer_panels
+                    .retain(|p| peers.iter().any(|i| i.supervised && i.name == p.name));
+                self.panel_focus = focused
+                    .and_then(|name| self.peer_panels.iter().position(|p| p.name == name))
+                    .unwrap_or(0);
                 self.peers = peers;
             }
         }

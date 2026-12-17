@@ -50,6 +50,15 @@ pub(super) struct PendingPermission {
     pub(super) scroll: u16,
 }
 
+// A peer's narrated activity, kept out of the main log.
+pub(super) struct PeerPanel {
+    pub(super) name: String,
+    pub(super) log: Vec<LogEntry>,
+    // Top row shown, as for the main log; `follow` pins it to the tail.
+    pub(super) scroll: u16,
+    pub(super) follow: bool,
+}
+
 // Background = detached: the loop runs headless and buffers; the view freezes.
 #[derive(PartialEq, Clone, Copy)]
 pub(super) enum Mode {
@@ -104,6 +113,12 @@ pub(super) struct App {
     pub(super) card_area: Rect,
     pub(super) mcp: Vec<McpServerInfo>,
     pub(super) peers: Vec<PeerInfo>,
+    pub(super) peer_panels: Vec<PeerPanel>,
+    pub(super) panels_open: bool,
+    // Always a valid index while `peer_panels` is non-empty.
+    pub(super) panel_focus: usize,
+    // Where the focused panel was last drawn, so the wheel over it scrolls it.
+    pub(super) panel_area: Rect,
     // (rows, selected); opened by the daemon's reply to a bare /connect-peer.
     pub(super) session_picker: Option<(Vec<SessionChoice>, usize)>,
     pub(super) mode: Mode,
@@ -209,6 +224,10 @@ impl App {
             card_area: Rect::default(),
             mcp: Vec::new(),
             peers: Vec::new(),
+            peer_panels: Vec::new(),
+            panels_open: false,
+            panel_focus: 0,
+            panel_area: Rect::default(),
             session_picker: None,
             mode: Mode::Foreground,
             pending_transition: None,
@@ -247,8 +266,16 @@ impl App {
             .filter(|e| matches!(e, LogEntry::User { sender, .. } if *sender == self.self_name))
             .count();
         self.log.clear();
+        self.peer_panels.clear();
+        self.panel_focus = 0;
+        self.panel_area = Rect::default();
         self.scroll = 0;
         self.auto_scroll = true;
+    }
+
+    // `panels_open` survives a reattach, which empties the panels until replay refills them.
+    pub(super) fn panels_shown(&self) -> bool {
+        self.panels_open && !self.peer_panels.is_empty()
     }
 
     // Doesn't touch auto_scroll — an event shouldn't yank a reading user to the bottom.

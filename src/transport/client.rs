@@ -325,6 +325,7 @@ async fn stay_attached(
         // Input typed during the redial queues in `ui_rx` and flushes in order after.
         let _ = event_tx.send(ControllerEvent::Notice {
             text: "relay connection lost — reconnecting…".into(),
+            peer: None,
         });
         match redial(&client, &who, last_seq, &event_tx, RESTART_HINT_AFTER).await {
             Some(conn) => (reader, writer) = conn,
@@ -332,6 +333,7 @@ async fn stay_attached(
         }
         let _ = event_tx.send(ControllerEvent::Notice {
             text: "reconnected".into(),
+            peer: None,
         });
     }
 }
@@ -429,6 +431,7 @@ async fn redial(
                 text: "still reconnecting — if the session was restarted, its pairing code \
                        changed; quit and reconnect with the new code"
                     .into(),
+                peer: None,
             });
         }
     }
@@ -499,7 +502,9 @@ mod tests {
         });
 
         match timeout(Duration::from_secs(3), event_rx.recv()).await {
-            Ok(Some(ControllerEvent::Notice { text })) => assert!(text.contains("pairing code")),
+            Ok(Some(ControllerEvent::Notice { text, .. })) => {
+                assert!(text.contains("pairing code"))
+            }
             other => panic!("expected the stale-code hint, got {other:?}"),
         }
         assert!(

@@ -126,6 +126,11 @@ pub enum AgentEvent {
         log: bool,
         text: String,
     },
+    // A supervised peer's narrated activity; never logged, as it carries tool arguments.
+    PeerActivity {
+        peer: String,
+        text: String,
+    },
     Error {
         message: String,
     },
@@ -202,6 +207,10 @@ pub enum ControllerEvent {
     MaxIterations,
     Notice {
         text: String,
+        // Set on a peer's narrated activity, so a client can show it apart from the
+        // conversation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer: Option<String>,
     },
     // Never emitted by the loop; only seeded from a resumed transcript.
     Warn {

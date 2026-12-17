@@ -122,6 +122,18 @@ class FramesTest {
     }
 
     @Test
+    fun noticeWithPeerDecodes() {
+        // The bytes the Rust side pins in notice_wire_bytes.
+        assertEquals(
+            ControllerEvent.Notice("[peer c1] uses Bash: ls"),
+            WireJson.decodeFromString(
+                ControllerEvent.serializer(),
+                """{"Notice":{"text":"[peer c1] uses Bash: ls","peer":"c1"}}""",
+            ),
+        )
+    }
+
+    @Test
     fun unknownControllerEventVariantsDecodeToUnknown() {
         for (json in listOf("\"FutureUnit\"", """{"FutureVariant":{"items":[1,2]}}""")) {
             assertEquals(ControllerEvent.Unknown, WireJson.decodeFromString(ControllerEvent.serializer(), json))
