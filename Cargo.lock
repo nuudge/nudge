@@ -1945,6 +1945,7 @@ dependencies = [
  "edtui",
  "futures",
  "keyring-core",
+ "libc",
  "pulldown-cmark",
  "qrcode",
  "ratatui",

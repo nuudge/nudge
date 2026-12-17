@@ -157,9 +157,9 @@ impl SessionHost {
             ask: ask_with(provider.clone()),
             seed_len: control.seed.len(),
         });
-        let (checkins, checkin_rx) = mpsc::unbounded_channel();
+        let (peer_inputs, peer_rx) = mpsc::unbounded_channel();
         let broker_peers =
-            BrokerPeers::new(peers.initial_peers.clone(), peers.register_rx, checkins);
+            BrokerPeers::new(peers.initial_peers.clone(), peers.register_rx, peer_inputs);
 
         let agent_task = tokio::spawn(run_agent(
             cfg,
@@ -169,7 +169,7 @@ impl SessionHost {
             initial_messages,
             AgentIo {
                 ui_rx: loop_ui_rx,
-                checkin_rx,
+                peer_rx,
                 agent_tx: loop_agent_tx,
                 peers: peers.initial_peers,
                 peer_factory: peers.factory,
@@ -681,11 +681,11 @@ async fn broker(
                 PeerUpdate::RosterChanged => {
                     record(translate(control.capabilities(), &mut pending), &mut buffer, &mut attached);
                 }
-                PeerUpdate::Observed { notices, checkin } => {
+                PeerUpdate::Observed { notices, input } => {
                     for ev in notices {
                         record(translate(ev, &mut pending), &mut buffer, &mut attached);
                     }
-                    peers.forward(checkin);
+                    peers.forward(input);
                 }
             },
             (id, ui) = recv_any_ui(&mut attached) => {

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use rmcp::{
@@ -20,6 +21,10 @@ use crate::core::{AgentEvent, McpControl, McpServerInfo};
 const SEP: &str = "__";
 
 pub const LOAD_TOOL_NAME: &str = "load_tool";
+
+// A tool call can't be broken by max_iterations; dropping the call on overrun leaves the
+// service usable (rmcp discards the late response).
+const CALL_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub(super) type Client = RunningService<RoleClient, ()>;
 
@@ -250,7 +255,11 @@ impl McpRegistry {
 
     /// An `is_error` result returns `Err` so it flows through the tool_result error path.
     pub async fn call(&self, name: &str, input: &Value) -> Result<String> {
-        let (client, tool) = {
+        self.call_within(name, input, CALL_TIMEOUT).await
+    }
+
+    async fn call_within(&self, name: &str, input: &Value, deadline: Duration) -> Result<String> {
+        let (client, server, tool) = {
             let reg = self.lock();
             let route = reg
                 .routes
@@ -260,13 +269,21 @@ impl McpRegistry {
                 .servers
                 .get(&route.server)
                 .ok_or_else(|| anyhow!("MCP tool '{name}' routes to a disconnected server"))?;
-            (conn.client.clone(), route.tool.clone())
+            (
+                conn.client.clone(),
+                route.server.clone(),
+                route.tool.clone(),
+            )
         };
         let args = input.as_object().cloned().unwrap_or_default();
         // `RunningService::call_tool`, not `Peer::call_tool`: only the former drives MRTR rounds.
-        let result = client
-            .call_tool(CallToolRequestParams::new(tool).with_arguments(args))
-            .await?;
+        let call = client.call_tool(CallToolRequestParams::new(tool.clone()).with_arguments(args));
+        let result = tokio::time::timeout(deadline, call).await.map_err(|_| {
+            anyhow!(
+                "MCP server '{server}' did not answer tool '{tool}' within {}s",
+                deadline.as_secs()
+            )
+        })??;
         let text = flatten_content(&result.content);
         if result.is_error.unwrap_or(false) {
             Err(anyhow!(if text.is_empty() {
@@ -490,6 +507,31 @@ mod shared_tests {
             .await
             .expect("the in-flight call never finished")
             .unwrap();
+        assert_eq!(out.unwrap(), "done");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // The server stays usable: once it answers again, the next call goes through.
+    #[tokio::test]
+    async fn a_hung_call_times_out_naming_server_and_tool() {
+        let dir = tmp();
+        let reg = loaded(&dir).await;
+        let started = std::time::Instant::now();
+        let err = reg
+            .call_within("srv__wait", &json!({}), Duration::from_millis(300))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            err.contains("'srv'") && err.contains("'wait'") && err.contains("did not answer"),
+            "{err}"
+        );
+
+        std::fs::write(dir.join("gate"), "").unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(5), reg.call("srv__wait", &json!({})))
+            .await
+            .expect("the service was wedged by the dropped call");
         assert_eq!(out.unwrap(), "done");
         std::fs::remove_dir_all(&dir).ok();
     }

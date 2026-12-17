@@ -327,11 +327,11 @@ fn mk_io(
     peers: PeerSet,
     register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
 ) -> AgentIo {
-    let (checkins, checkin_rx) = mpsc::unbounded_channel();
-    pump_peers(peers.clone(), register_rx, agent_tx.downgrade(), checkins);
+    let (inputs, peer_rx) = mpsc::unbounded_channel();
+    pump_peers(peers.clone(), register_rx, agent_tx.downgrade(), inputs);
     AgentIo {
         ui_rx,
-        checkin_rx,
+        peer_rx,
         agent_tx,
         peers,
         peer_factory: None,
@@ -348,12 +348,12 @@ fn pump_peers(
     peers: PeerSet,
     register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
     agent_tx: mpsc::WeakSender<AgentEvent>,
-    checkins: mpsc::UnboundedSender<super::supervision::CheckIn>,
+    inputs: mpsc::UnboundedSender<super::supervision::PeerInput>,
 ) {
     use crate::core::control::peers::{BrokerPeers, PeerUpdate};
 
-    let loop_end = checkins.clone();
-    let mut half = BrokerPeers::new(peers, register_rx, checkins);
+    let loop_end = inputs.clone();
+    let mut half = BrokerPeers::new(peers, register_rx, inputs);
     tokio::spawn(async move {
         loop {
             let update = tokio::select! {
@@ -362,7 +362,7 @@ fn pump_peers(
                 update = half.next() => update,
             };
             // A roster change only feeds Capabilities, which the control plane builds.
-            let PeerUpdate::Observed { notices, checkin } = update else {
+            let PeerUpdate::Observed { notices, input } = update else {
                 continue;
             };
             let Some(tx) = agent_tx.upgrade() else {
@@ -373,7 +373,7 @@ fn pump_peers(
                     return;
                 }
             }
-            half.forward(checkin);
+            half.forward(input);
         }
     });
 }
@@ -675,6 +675,218 @@ fn supervised_reg(controller: Controller, who: ClientIdentity) -> PeerRegistrati
     PeerRegistration::forward(controller, who, true)
 }
 
+#[test]
+fn only_a_lost_supervised_edge_alerts_the_model() {
+    use super::supervision::PeerInput;
+
+    let peers = PeerSet::default();
+    let mut far_ends = Vec::new();
+    let mut add = |name: &str, supervised: bool| {
+        let (ctrl, ev, ui) = fake_peer();
+        far_ends.push((ev, ui));
+        peers.register(PeerRegistration::forward(ctrl, agent_who(name), supervised));
+        peers.find(name).unwrap().unwrap()
+    };
+    let child = add("child-1", true);
+    let plain = add("plain", false);
+    let dismissed = add("dismissed", true);
+    peers.remove(dismissed);
+
+    match supervise_peer_event(&peers, child, None) {
+        (_, Some(PeerInput::Alert(text))) => assert!(
+            text.starts_with("[peer child-1] disconnected unexpectedly"),
+            "{text}"
+        ),
+        _ => panic!("a lost supervised child must alert the model"),
+    }
+    let (notices, input) = supervise_peer_event(&peers, plain, None);
+    assert_eq!(notices.len(), 1, "a plain peer's loss is still a notice");
+    assert!(
+        input.is_none(),
+        "a plain peer's loss is not the model's business"
+    );
+    let (notices, input) = supervise_peer_event(&peers, dismissed, None);
+    assert!(
+        notices.is_empty() && input.is_none(),
+        "a dismissed edge is not lost"
+    );
+}
+
+// A supervised child and the broker's peer half watching it, on paused time.
+fn watched_child() -> (
+    crate::core::control::peers::BrokerPeers,
+    mpsc::UnboundedSender<ControllerEvent>,
+    mpsc::Receiver<UiEvent>,
+) {
+    let peers = PeerSet::default();
+    let (ctrl, ev, ui) = fake_peer();
+    peers.register(supervised_reg(ctrl, agent_who("child-1")));
+    let half =
+        crate::core::control::peers::BrokerPeers::new(peers, None, mpsc::unbounded_channel().0);
+    (half, ev, ui)
+}
+
+// `None` if no alert comes within `within`.
+async fn next_alert(
+    half: &mut crate::core::control::peers::BrokerPeers,
+    within: std::time::Duration,
+) -> Option<String> {
+    use super::supervision::PeerInput;
+    use crate::core::control::peers::PeerUpdate;
+
+    tokio::time::timeout(within, async {
+        loop {
+            if let PeerUpdate::Observed {
+                input: Some(PeerInput::Alert(text)),
+                ..
+            } = half.next().await
+            {
+                return text;
+            }
+        }
+    })
+    .await
+    .ok()
+}
+
+fn busy_event() -> ControllerEvent {
+    ControllerEvent::UserMessage {
+        text: "task".into(),
+        sender: "parent".into(),
+        role: SenderRole::Supervised,
+    }
+}
+
+const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_child_gone_silent_alerts_once_per_silent_stretch() {
+    let (mut half, ev, _ui) = watched_child();
+    let started = tokio::time::Instant::now();
+    ev.send(busy_event()).unwrap();
+
+    let text = next_alert(&mut half, 20 * MINUTE)
+        .await
+        .expect("a silent busy child must alert");
+    assert!(started.elapsed() >= 15 * MINUTE, "{:?}", started.elapsed());
+    assert!(
+        text.starts_with("[peer child-1] has been mid-turn with no activity for 15 min"),
+        "{text}"
+    );
+    assert!(
+        next_alert(&mut half, 60 * MINUTE).await.is_none(),
+        "one alert per silent stretch"
+    );
+
+    ev.send(ControllerEvent::AssistantText {
+        text: "still here".into(),
+    })
+    .unwrap();
+    assert!(
+        next_alert(&mut half, 20 * MINUTE).await.is_some(),
+        "activity re-arms the watchdog"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_child_or_one_awaiting_a_verdict_is_not_silent() {
+    let (mut half, ev, _ui) = watched_child();
+    ev.send(busy_event()).unwrap();
+    ev.send(ControllerEvent::TurnComplete).unwrap();
+    assert!(next_alert(&mut half, 60 * MINUTE).await.is_none(), "idle");
+
+    ev.send(busy_event()).unwrap();
+    ev.send(ControllerEvent::PermissionRequest {
+        tool_use_id: "t1".into(),
+        tool_name: "Bash".into(),
+        summary: "ls".into(),
+    })
+    .unwrap();
+    assert!(
+        next_alert(&mut half, 60 * MINUTE).await.is_none(),
+        "waiting on our verdict"
+    );
+
+    ev.send(ControllerEvent::PermissionResolved {
+        tool_name: "Bash".into(),
+        allow: true,
+    })
+    .unwrap();
+    assert!(
+        next_alert(&mut half, 20 * MINUTE).await.is_some(),
+        "silent again once the verdict is in"
+    );
+}
+
+// The alert waits out the running turn, then becomes a turn of its own.
+#[tokio::test]
+async fn a_lost_child_wakes_the_parent_after_the_turn() {
+    let (session, dir) = mk_session();
+    let peers = PeerSet::default();
+    let (peer_ctrl, peer_ev, peer_ui) = fake_peer();
+    peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (provider, mut gate) = parked(RecordingProvider { seen: seen.clone() });
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+    let (agent_tx, mut agent_rx) = mpsc::channel(64);
+    let task = tokio::spawn(run_agent(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        mk_io(ui_rx, agent_tx, peers, None),
+    ));
+    ui_tx
+        .send((None, UiEvent::UserMessage { text: "go".into() }))
+        .unwrap();
+    gate.parked().await;
+
+    drop((peer_ev, peer_ui));
+    loop {
+        match agent_rx.recv().await {
+            Some(AgentEvent::Notice { text, .. }) if text == "[peer child-1] disconnected" => {
+                break;
+            }
+            Some(AgentEvent::TurnComplete) => panic!("the turn ended before the release"),
+            Some(_) => {}
+            None => panic!("loop ended early"),
+        }
+    }
+    gate.release(2);
+    let mut turns = 0;
+    while turns < 2 {
+        match agent_rx.recv().await {
+            Some(AgentEvent::TurnComplete) => turns += 1,
+            Some(_) => {}
+            None => panic!("loop ended early"),
+        }
+    }
+
+    let transcript = seen.lock().unwrap().clone();
+    let texts: Vec<(String, String)> = transcript
+        .iter()
+        .map(|m| match &m.content[..] {
+            [ContentBlock::Text { text }] => (m.role.clone(), text.clone()),
+            other => panic!("unexpected content {other:?}"),
+        })
+        .collect();
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert_eq!(texts[0], ("user".into(), "go".into()));
+    assert_eq!(texts[1], ("assistant".into(), "ok".into()));
+    assert!(
+        texts[2].0 == "user"
+            && texts[2]
+                .1
+                .starts_with("[peer child-1] disconnected unexpectedly"),
+        "{texts:?}"
+    );
+
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
+    task.await.unwrap().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[tokio::test]
 async fn supervised_check_in_is_steered_to_approval() {
     let (session, dir) = mk_session();
@@ -916,6 +1128,53 @@ async fn steering_escalates_to_the_human() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[tokio::test]
+async fn a_human_deny_after_escalation_tells_the_child_to_skip_and_report() {
+    let (session, dir) = mk_session();
+    let provider = ScriptedProvider {
+        responses: std::sync::Mutex::new(vec![tool_use_response(
+            "RespondToPeer",
+            serde_json::json!({"verdict": "escalate"}),
+        )]),
+        seen_messages: Default::default(),
+        seen_tools: Default::default(),
+    };
+    let peers = PeerSet::default();
+    let (peer_ctrl, peer_ev, mut peer_ui) = fake_peer();
+    peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+    let (agent_tx, mut agent_rx) = mpsc::channel(16);
+    let task = tokio::spawn(run_agent(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        mk_io(ui_rx, agent_tx, peers, None),
+    ));
+
+    peer_ev
+        .send(ControllerEvent::PermissionRequest {
+            tool_use_id: "t1".into(),
+            tool_name: "Bash".into(),
+            summary: "push to main".into(),
+        })
+        .unwrap();
+    answer_escalation(&mut agent_rx, false).await;
+    match peer_ui.recv().await {
+        Some(UiEvent::PermissionResponse { allow, .. }) => assert!(!allow),
+        other => panic!("expected the human's deny routed to the peer, got {other:?}"),
+    }
+    match peer_ui.recv().await {
+        Some(UiEvent::UserMessage { text }) => assert!(text.contains("Needs you"), "{text}"),
+        other => panic!("expected the skip-and-report message, got {other:?}"),
+    }
+
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
+    task.await.unwrap().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // Returns the escalation's summary and the Notices emitted before it.
 async fn answer_escalation(
     agent_rx: &mut mpsc::Receiver<AgentEvent>,
@@ -991,6 +1250,12 @@ async fn steering_without_verdict_retries_then_escalates() {
             assert!(!allow);
         }
         other => panic!("expected the human's deny routed to the peer, got {other:?}"),
+    }
+    match peer_ui.recv().await {
+        Some(UiEvent::UserMessage { text }) => {
+            assert!(text.contains("could not judge"), "{text}")
+        }
+        other => panic!("expected the skip-and-report message, got {other:?}"),
     }
 
     ui_tx
@@ -1785,10 +2050,13 @@ async fn spawn_maps_task_and_revive_to_factory_requests() {
     };
     let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = requests.clone();
+    // Held so the children stay connected; a lost child would wake the model.
+    let far_ends = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let factory: PeerFactory = Box::new(move |request, _self_handle| {
         recorded.lock().unwrap().push(request);
+        let (controller, ev, ui) = fake_peer();
+        far_ends.lock().unwrap().push((ev, ui));
         Box::pin(async {
-            let (controller, _ev, _ui) = fake_peer();
             Ok(PeerRegistration::forward(
                 controller,
                 session_who("child-sess"),
@@ -3081,6 +3349,51 @@ async fn an_api_error_wakes_the_spawner() {
     assert!(text.contains("simulated provider failure"), "{text}");
 }
 
+fn progress_report() -> Response {
+    tool_use_response(
+        "MessagePeer",
+        serde_json::json!({"peer": "x", "message": "on it"}),
+    )
+}
+
+// An early progress message doesn't report the failure that follows it.
+#[tokio::test]
+async fn an_api_error_after_a_progress_message_still_wakes_the_spawner() {
+    let (peers, _peer_ev, mut peer_ui) = child_of_spawner();
+    let provider = FlakyProvider {
+        responses: std::sync::Mutex::new(vec![Some(progress_report()), None]),
+        seen_messages: Default::default(),
+    };
+    run_child_turn(mk_cfg(), provider, peers, from_spawner(), |e| {
+        matches!(e, AgentEvent::Error { .. })
+    })
+    .await;
+
+    assert_eq!(woken_with(&mut peer_ui), "on it");
+    let text = woken_with(&mut peer_ui);
+    assert!(text.starts_with("My turn stopped early"), "{text}");
+    assert!(text.contains("simulated provider failure"), "{text}");
+}
+
+#[tokio::test]
+async fn the_iteration_limit_after_a_progress_message_still_wakes_the_spawner() {
+    let mut cfg = mk_cfg();
+    cfg.max_iterations = 2;
+    let (peers, _peer_ev, mut peer_ui) = child_of_spawner();
+    let provider = scripted(vec![
+        progress_report(),
+        tool_use_response("FakeTool", serde_json::json!({})),
+    ]);
+    run_child_turn(cfg, provider, peers, from_spawner(), |e| {
+        matches!(e, AgentEvent::MaxIterations)
+    })
+    .await;
+
+    assert_eq!(woken_with(&mut peer_ui), "on it");
+    let text = woken_with(&mut peer_ui);
+    assert!(text.contains("iteration limit (2)"), "{text}");
+}
+
 #[tokio::test]
 async fn a_human_started_turn_does_not_wake_the_spawner() {
     let (peers, _peer_ev, mut peer_ui) = child_of_spawner();
@@ -3259,7 +3572,9 @@ async fn reviving_through_the_spawn_tool_refills_the_childs_panel_for_every_clie
         seen_messages: Default::default(),
         seen_tools: Default::default(),
     };
-    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(fake_peer().0)));
+    // Held for the whole test: dropping the child's end reads as a lost child.
+    let (child_ctrl, _child_ev, _child_ui) = fake_peer();
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(child_ctrl)));
     let factory: PeerFactory = Box::new(move |request, _self_handle| {
         let slot = slot.clone();
         Box::pin(async move {
@@ -3482,7 +3797,13 @@ async fn auto_mode_never_prompts_the_human() {
 
 // A denied child otherwise waits for guidance forever.
 #[tokio::test]
-async fn auto_mode_deny_without_message_tells_the_child_to_skip_and_report() {
+async fn a_deny_without_message_tells_the_child_to_skip_and_report() {
+    for mode in [SessionMode::Normal, SessionMode::Auto] {
+        deny_without_message_in(mode).await;
+    }
+}
+
+async fn deny_without_message_in(mode: SessionMode) {
     let (session, dir) = mk_session();
     let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_tools = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3507,7 +3828,7 @@ async fn auto_mode_deny_without_message_tells_the_child_to_skip_and_report() {
         FakeBackend,
         session,
         Vec::new(),
-        auto_io(ui_rx, agent_tx, peers, SessionMode::Auto),
+        auto_io(ui_rx, agent_tx, peers, mode),
     ));
 
     peer_ev
@@ -3519,12 +3840,14 @@ async fn auto_mode_deny_without_message_tells_the_child_to_skip_and_report() {
         .unwrap();
 
     match peer_ui.recv().await {
-        Some(UiEvent::PermissionResponse { allow, .. }) => assert!(!allow),
+        Some(UiEvent::PermissionResponse { allow, .. }) => assert!(!allow, "{mode:?}"),
         other => panic!("expected the deny routed to the child, got {other:?}"),
     }
     match peer_ui.recv().await {
-        Some(UiEvent::UserMessage { text }) => assert!(text.contains("Needs you"), "{text}"),
-        other => panic!("expected the skip-and-report message, got {other:?}"),
+        Some(UiEvent::UserMessage { text }) => {
+            assert!(text.contains("Needs you"), "{mode:?}: {text}")
+        }
+        other => panic!("{mode:?}: expected the skip-and-report message, got {other:?}"),
     }
 
     ui_tx.send((None, UiEvent::Quit)).unwrap();
@@ -4785,6 +5108,7 @@ async fn message_to_a_peer_gone_mid_turn_fails_and_the_peer_is_reaped() {
                 serde_json::json!({"peer": "child-1", "message": "hi"}),
             ),
             end_turn_response("ok"),
+            end_turn_response("noted"),
         ]),
         seen: seen.clone(),
     };
@@ -4840,6 +5164,8 @@ async fn message_to_a_peer_gone_mid_turn_fails_and_the_peer_is_reaped() {
         requests[1].0
     );
 
+    // The lost child then gets a turn of its own.
+    while !matches!(agent_rx.recv().await, Some(AgentEvent::TurnComplete)) {}
     ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
@@ -5414,7 +5740,9 @@ async fn peer_narration_and_disconnects_arrive_while_a_turn_runs() {
     drop(child_ev);
     next_event(&mut ctrl, notice_with("[peer child-1] disconnected")).await;
 
-    gate.release(1);
+    // The lost child then gets a turn of its own.
+    gate.release(2);
+    next_event(&mut ctrl, |ev| matches!(ev, ControllerEvent::TurnComplete)).await;
     next_event(&mut ctrl, |ev| matches!(ev, ControllerEvent::TurnComplete)).await;
     host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
