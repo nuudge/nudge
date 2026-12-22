@@ -83,10 +83,14 @@ and each drop is logged.
 1. Connect and send Hello. If the spawner answers and isn't older, use it.
 2. If it is older: send `Stop`, then wait for its socket to stop answering.
 3. Launch `stable_exe --spawner`: `setsid`, stdin null, stdout and stderr to
-   `spawner.log`, cwd `$HOME`, only `HOME` and `NUDGE_LOG` in its environment so no API
-   key sits in a process that never needs one, and every inherited fd above 2 marked
-   close-on-exec, so it never pins a pipe or tty fd of whatever launched it.
+   `spawner.log`, cwd `$HOME`, only `HOME`, `NUDGE_HOME` and `NUDGE_LOG` in its environment
+   so no API key sits in a process that never needs one, and every inherited fd above 2
+   marked close-on-exec, so it never pins a pipe or tty fd of whatever launched it.
    Then wait up to 5 s for the socket and Hello again.
+
+All of `~/.nudge` is really `core::nudge_home()`: `$NUDGE_HOME` (absolute) when set, else
+`~/.nudge`. Each nudge home is a separate instance with its own spawner, sockets, store,
+config and logs, which also makes side-by-side testing safe.
 
 `nudge --spawner` forks at the top of `main`, before the tokio runtime exists. The first
 process exits at once, and the launcher reaps it within its 5 s bound. The forked child is

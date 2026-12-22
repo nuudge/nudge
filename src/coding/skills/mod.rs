@@ -38,15 +38,16 @@ pub struct SkillRegistry {
 
 impl SkillRegistry {
     /// On a name collision, project wins over personal, matching AGENTS.md precedence.
-    pub fn discover(cwd: &Path, home: Option<&Path>) -> Self {
+    /// Personal skills live in `skills/` under the nudge home.
+    pub fn discover(cwd: &Path, nudge_home: Option<&Path>) -> Self {
         let mut reg = Self {
             skills: BTreeMap::new(),
             discovery_log: Vec::new(),
             discovery_errors: Vec::new(),
         };
         // Project scans last so its `insert` overwrites.
-        if let Some(home) = home {
-            reg.scan_root(&home.join(SKILLS_SUBDIR), "personal");
+        if let Some(dir) = nudge_home {
+            reg.scan_root(&dir.join("skills"), "personal");
         }
         reg.scan_root(&cwd.join(SKILLS_SUBDIR), "project");
         reg
@@ -289,7 +290,7 @@ mod tests {
             "shared",
             "---\nname: shared\ndescription: project version\n---\nbody\n",
         );
-        let reg = SkillRegistry::discover(&cwd, Some(&home));
+        let reg = SkillRegistry::discover(&cwd, Some(&home.join(".nudge")));
         assert_eq!(
             reg.skills.get("shared").unwrap().description,
             "project version"

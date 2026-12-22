@@ -36,7 +36,8 @@ const SLOT_WAIT: Duration = Duration::from_secs(65);
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOG_TAIL_LINES: usize = 10;
 // Everything else stays out, so no API key sits in a process that never uses one.
-const SPAWNER_ENV: &[&str] = &["HOME", "NUDGE_LOG"];
+// NUDGE_HOME keeps the spawner in its launcher's instance.
+const SPAWNER_ENV: &[&str] = &["HOME", "NUDGE_HOME", "NUDGE_LOG"];
 
 // `nudge --spawner`: runs until `Stop` or a signal. Sessions it started outlive it.
 pub async fn serve() -> Result<()> {

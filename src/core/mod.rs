@@ -25,9 +25,61 @@ pub fn is_listening(socket: &std::path::Path) -> bool {
     std::os::unix::net::UnixStream::connect(socket).is_ok()
 }
 
+// Where every per-user file lives (spawner, session sockets and logs, the store, config):
+// `$NUDGE_HOME` when set, a fully separate instance, else `~/.nudge`.
+pub fn nudge_home() -> anyhow::Result<std::path::PathBuf> {
+    resolve_nudge_home(std::env::var_os("NUDGE_HOME"), std::env::var_os("HOME"))
+}
+
+fn resolve_nudge_home(
+    nudge_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> anyhow::Result<std::path::PathBuf> {
+    use anyhow::Context;
+    if let Some(dir) = nudge_home.filter(|v| !v.is_empty()) {
+        let dir = std::path::PathBuf::from(dir);
+        // The spawner and its sessions run in other directories; a relative path would
+        // name a different instance in each.
+        anyhow::ensure!(
+            dir.is_absolute(),
+            "NUDGE_HOME must be an absolute path, got {}",
+            dir.display()
+        );
+        return Ok(dir);
+    }
+    let home = home.context("HOME env var not set")?;
+    Ok(std::path::PathBuf::from(home).join(".nudge"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nudge_home_is_the_override_else_dot_nudge_under_home() {
+        let some = |s: &str| Some(std::ffi::OsString::from(s));
+        assert_eq!(
+            resolve_nudge_home(None, some("/Users/me")).unwrap(),
+            std::path::Path::new("/Users/me/.nudge")
+        );
+        assert_eq!(
+            resolve_nudge_home(some(""), some("/Users/me")).unwrap(),
+            std::path::Path::new("/Users/me/.nudge"),
+            "an empty override reads as unset"
+        );
+        assert_eq!(
+            resolve_nudge_home(some("/srv/nudge-b"), some("/Users/me")).unwrap(),
+            std::path::Path::new("/srv/nudge-b")
+        );
+        assert_eq!(
+            resolve_nudge_home(some("/srv/nudge-b"), None).unwrap(),
+            std::path::Path::new("/srv/nudge-b"),
+            "the override needs no HOME"
+        );
+        let err = resolve_nudge_home(some("rel/dir"), some("/Users/me")).unwrap_err();
+        assert!(err.to_string().contains("absolute"), "{err}");
+        assert!(resolve_nudge_home(None, None).is_err());
+    }
 
     #[test]
     fn liveness_is_whether_the_socket_answers() {

@@ -2,13 +2,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use async_trait::async_trait;
 use rmcp::transport::auth::{AuthError, CredentialStore, StoredCredentials};
 
 fn auth_dir() -> Result<PathBuf> {
-    let home = std::env::var("HOME").map_err(|_| anyhow!("HOME not set"))?;
-    let dir = PathBuf::from(home).join(".nudge").join("mcp-auth");
+    let dir = crate::core::nudge_home()?.join("mcp-auth");
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }

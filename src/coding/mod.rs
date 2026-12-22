@@ -165,8 +165,7 @@ pub fn replay_events(entries: &[LoggedMessage], dropped: usize) -> Vec<Controlle
 }
 
 fn db_path() -> Result<PathBuf> {
-    let home = std::env::var("HOME").context("HOME env var not set")?;
-    Ok(PathBuf::from(home).join(".nudge").join("nudge.db"))
+    Ok(crate::core::nudge_home()?.join("nudge.db"))
 }
 
 // The marker is set only after a fully successful import, so a crash
@@ -349,8 +348,7 @@ pub fn session_log_path(session_id: &str) -> Result<PathBuf> {
 }
 
 pub fn run_dir() -> Result<PathBuf> {
-    let home = std::env::var("HOME").context("HOME env var not set")?;
-    let dir = PathBuf::from(home).join(".nudge").join("run");
+    let dir = crate::core::nudge_home()?.join("run");
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

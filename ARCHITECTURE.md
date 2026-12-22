@@ -168,10 +168,15 @@ device.
 Every session host is a process of its own, started by the **spawner** (`run/spawner.rs`,
 `transport/spawner.rs`): one per-user background process (`nudge --spawner`, socket
 `~/.nudge/run/spawner.sock`, log `spawner.log`). The first `nudge` that needs it starts it
-detached (double-forked so init is its parent, `setsid`, inherited fds closed, only `HOME`
-and `NUDGE_LOG` in its environment), and it runs until `nudge --spawner-stop` or reboot. An
+detached (double-forked so init is its parent, `setsid`, inherited fds closed, only `HOME`,
+`NUDGE_HOME` and `NUDGE_LOG` in its environment), and it runs until `nudge --spawner-stop` or reboot. An
 exclusive flock on `spawner.lock` keeps it single. Each connection opens with a `Hello`
 carrying the version; a client replaces a spawner older than itself and keeps a newer one.
+
+Every per-user path (`~/.nudge` in this document) comes from `core::nudge_home()`:
+`$NUDGE_HOME` when set, else `~/.nudge`. A different `NUDGE_HOME` is a separate instance with
+its own spawner, sockets, store, config and logs. Sessions inherit it through the caller
+environment the spawner passes on.
 
 Callers never decide whether a session needs starting: they send `Ensure` for the session's
 socket, carrying the binary (the caller's invoked path, so an upgrade's symlink wins over a

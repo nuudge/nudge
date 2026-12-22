@@ -71,12 +71,12 @@ struct ServerEntry {
     client_secret_env: Option<String>,
 }
 
-/// Reads `~/.nudge/.mcp.json`, then `.mcp.json` in each directory from the root
+/// Reads `.mcp.json` in the nudge home, then in each directory from the root
 /// down to `cwd`; a nearer file replaces same-named servers from farther ones.
 /// A bad file or entry is reported and skipped; the rest still load.
-pub fn load_config(cwd: &Path, home: Option<&Path>) -> (Vec<ServerSpec>, Vec<anyhow::Error>) {
-    let mut paths: Vec<PathBuf> = home
-        .map(|h| h.join(".nudge").join(CONFIG_FILE))
+pub fn load_config(cwd: &Path, nudge_home: Option<&Path>) -> (Vec<ServerSpec>, Vec<anyhow::Error>) {
+    let mut paths: Vec<PathBuf> = nudge_home
+        .map(|dir| dir.join(CONFIG_FILE))
         .into_iter()
         .collect();
     let mut ancestors: Vec<PathBuf> = cwd.ancestors().map(|d| d.join(CONFIG_FILE)).collect();
@@ -287,7 +287,7 @@ pub(super) mod tests {
             json!({ "shared": { "command": "x", "description": "b" } }),
         );
 
-        let (specs, errors) = load_config(&cwd, Some(&home));
+        let (specs, errors) = load_config(&cwd, Some(&home.join(".nudge")));
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(by_name(&specs, "only-home"), "home");
         assert_eq!(by_name(&specs, "only-a"), "a");
@@ -296,12 +296,12 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn home_nudge_dir_as_cwd_is_read_once() {
+    fn nudge_home_as_cwd_is_read_once() {
         let root = tmp();
         let cwd = root.join(".nudge");
         write_config(&cwd, json!({ "bad": { "args": [] } }));
 
-        let (_, errors) = load_config(&cwd, Some(&root));
+        let (_, errors) = load_config(&cwd, Some(&cwd));
         assert_eq!(errors.len(), 1, "{errors:?}");
         std::fs::remove_dir_all(&root).ok();
     }

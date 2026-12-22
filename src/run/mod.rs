@@ -106,8 +106,8 @@ pub async fn host(cli: Cli) -> Result<()> {
 
     // Failures are skipped; a TUI user also sees them as Notices, since the log is out of view.
     let mut startup_errors = Vec::new();
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let (mcp_specs, mcp_errors) = coding::mcp::load_config(&session.cwd, home.as_deref());
+    let nudge_home = core::nudge_home()?;
+    let (mcp_specs, mcp_errors) = coding::mcp::load_config(&session.cwd, Some(&nudge_home));
     startup_errors.extend(
         mcp_errors
             .iter()
@@ -115,7 +115,7 @@ pub async fn host(cli: Cli) -> Result<()> {
     );
     let mcp = coding::mcp::McpRegistry::new(mcp_specs);
 
-    let skills = coding::skills::SkillRegistry::discover(&session.cwd, home.as_deref());
+    let skills = coding::skills::SkillRegistry::discover(&session.cwd, Some(&nudge_home));
     for line in &skills.discovery_log {
         info!("{line}");
     }

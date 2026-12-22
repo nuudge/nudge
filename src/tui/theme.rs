@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
@@ -82,7 +82,7 @@ impl Theme {
         theme
     }
 
-    /// The built-in theme for the mode with `~/.nudge/theme.toml` applied over it.
+    /// The built-in theme for the mode with `theme.toml` in the nudge home applied over it.
     /// Call before the TUI takes the terminal: `auto` queries it.
     pub fn load(mode: ThemeMode) -> Result<Self> {
         let dark = match mode {
@@ -91,10 +91,7 @@ impl Theme {
             ThemeMode::Auto => !terminal_is_light(),
         };
         let mut theme = Self::builtin(dark);
-        if let Some(home) = std::env::var_os("HOME") {
-            let path = PathBuf::from(home).join(".nudge").join("theme.toml");
-            theme.apply_file(&path, dark)?;
-        }
+        theme.apply_file(&crate::core::nudge_home()?.join("theme.toml"), dark)?;
         if !*TRUECOLOR {
             theme.downgrade_to_256();
         }

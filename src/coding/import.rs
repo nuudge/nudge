@@ -1,6 +1,6 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::core::store::{ImportedMessage, SessionRow, SessionState, SessionStore};
 use crate::llm::Message;
@@ -9,8 +9,7 @@ use crate::llm::Message;
 // and files are counted and skipped; only a store write error aborts, leaving
 // the marker unset so the next open retries (per-session atomic, dedup by id).
 pub(super) fn run(store: &mut SessionStore) -> Result<()> {
-    let home = std::env::var("HOME").context("HOME env var not set")?;
-    let root = PathBuf::from(home).join(".nudge").join("projects");
+    let root = crate::core::nudge_home()?.join("projects");
     let stats = import_tree(&root, store)?;
     if stats.sessions > 0 || stats.skipped_lines > 0 || stats.skipped_files > 0 {
         eprintln!(
@@ -190,6 +189,7 @@ mod tests {
     use crate::core::identity::ClientKind;
     use crate::core::session::Session;
     use crate::llm::ContentBlock;
+    use std::path::PathBuf;
 
     fn temp_root() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("nudge-import-{}", uuid::Uuid::new_v4()));
