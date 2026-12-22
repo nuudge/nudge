@@ -13,7 +13,9 @@ starting sessions from the phone; an agent inside the spawner.
 - **Lifecycle.** The first `nudge` run starts the spawner detached (`setsid`). It runs until
   reboot or `nudge --spawner-stop`. There are no launchd or systemd units.
 - **Stateless.** Running sessions survive a spawner crash, restart or upgrade. The
-  handshake carries the version, and a client restarts a spawner **older** than itself.
+  handshake carries the version and a protocol number, and a client restarts a spawner
+  whose `(version, protocol)` is **older** than its own. The protocol number catches a
+  same-version build whose requests changed.
   It never restarts a newer one: a long-lived pre-upgrade session that spawns a child
   must not downgrade the spawner, and requests are additive, so a newer spawner serves
   an older client.
@@ -44,10 +46,16 @@ starting sessions from the phone; an agent inside the spawner.
 ## Protocol (`transport/spawner.rs`)
 
 ```
-client → Hello { version }          spawner → Hello { version }
-client → Ensure(EnsureRequest)      spawner → Running { started } | Failed { error }
-client → Stop                       spawner → Stopping, then exits
+client → Hello { version, protocol }   spawner → Hello { version, protocol }
+client → Ensure(EnsureRequest)         spawner → Running { started } | Failed { error }
+client → Stop                          spawner → Stopping, then exits
 ```
+
+`protocol` is `transport::spawner::PROTOCOL`. It must be bumped on any change to the
+request or reply enums, and a Hello without it reads as 0. Changes stay additive (new
+variants, `serde(default)` fields), because a newer spawner keeps serving older clients.
+This exists because a same-version client met a spawner that predated `Ensure`: comparing
+versions alone kept the old spawner, which then rejected the request.
 
 `EnsureRequest { exe, args, cwd, env: Vec<(String, String)>, socket, log }` asks for the
 session at `socket` to be available. Callers never probe or decide whether it needs
@@ -80,7 +88,8 @@ and each drop is logged.
 ## Lifecycle
 
 `run::spawner::connect()` is used by every caller:
-1. Connect and send Hello. If the spawner answers and isn't older, use it.
+1. Connect and send Hello. If the spawner answers and its `(version, protocol)` isn't
+   older, use it.
 2. If it is older: send `Stop`, then wait for its socket to stop answering.
 3. Launch `stable_exe --spawner`: `setsid`, stdin null, stdout and stderr to
    `spawner.log`, cwd `$HOME`, only `HOME`, `NUDGE_HOME` and `NUDGE_LOG` in its environment

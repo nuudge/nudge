@@ -17,7 +17,7 @@ use crate::core::is_listening;
 use crate::logging;
 use crate::transport;
 use crate::transport::spawner::{
-    EnsureRequest, SpawnerConn, SpawnerReply, SpawnerRequest, serve_spawner_conn,
+    EnsureRequest, PROTOCOL, SpawnerConn, SpawnerReply, SpawnerRequest, serve_spawner_conn,
 };
 use crate::transport::wire::{LineReader, LineWriter};
 
@@ -115,7 +115,7 @@ async fn handle_conn(stream: UnixStream, stop: mpsc::Sender<()>, slots: Slots) {
     let served = serve_spawner_conn(
         LineReader::new(BufReader::new(read_half)),
         LineWriter(write_half),
-        VERSION,
+        (VERSION, PROTOCOL),
         SLOT_HOLD,
         |request| async move {
             match request {
@@ -138,6 +138,7 @@ async fn handle_conn(stream: UnixStream, stop: mpsc::Sender<()>, slots: Slots) {
                 SpawnerRequest::Hello { .. } => (
                     SpawnerReply::Hello {
                         version: VERSION.into(),
+                        protocol: PROTOCOL,
                     },
                     None,
                 ),
@@ -311,11 +312,11 @@ pub async fn connect() -> Result<SpawnerConn> {
 async fn connect_in(dir: &Path) -> Result<SpawnerConn> {
     let socket = dir.join(SOCKET);
     if let Ok(mut conn) = handshake(&socket).await {
-        if !is_older(&conn.version, VERSION) {
+        if !is_older((&conn.version, conn.protocol), (VERSION, PROTOCOL)) {
             return Ok(conn);
         }
-        let old = conn.version.clone();
-        tracing::info!(%old, new = VERSION, "replacing an older spawner");
+        let old = format!("{} protocol {}", conn.version, conn.protocol);
+        tracing::info!(%old, new = VERSION, protocol = PROTOCOL, "replacing an older spawner");
         // A racing client may have stopped it first.
         let _ = conn.request(SpawnerRequest::Stop).await;
         anyhow::ensure!(
@@ -333,7 +334,7 @@ async fn connect_in(dir: &Path) -> Result<SpawnerConn> {
 }
 
 async fn handshake(socket: &Path) -> Result<SpawnerConn> {
-    tokio::time::timeout(LAUNCH_TIMEOUT, SpawnerConn::open(socket, VERSION))
+    tokio::time::timeout(LAUNCH_TIMEOUT, SpawnerConn::open(socket, VERSION, PROTOCOL))
         .await
         .context("the spawner accepted but never answered")?
 }
@@ -430,9 +431,11 @@ async fn wait_until(timeout: Duration, done: impl Fn() -> bool) -> bool {
     }
 }
 
-fn is_older(theirs: &str, ours: &str) -> bool {
+// Lexicographic on (version, protocol): a same-version build whose requests changed
+// still replaces a spawner that can't serve them.
+fn is_older(theirs: (&str, u32), ours: (&str, u32)) -> bool {
     let parse = |v: &str| -> Vec<u64> { v.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
-    parse(theirs) < parse(ours)
+    (parse(theirs.0), theirs.1) < (parse(ours.0), ours.1)
 }
 
 // The path this binary was started by rather than where it resolves: for Homebrew that's
@@ -467,13 +470,29 @@ mod tests {
         std::env::temp_dir().join(format!("sp-{token}.{ext}"))
     }
 
+    // `theirs` is the running spawner, `ours` the client; older means the client replaces it.
     #[test]
-    fn only_a_lower_version_is_older() {
-        assert!(is_older("0.9.0", "0.10.0"));
-        assert!(is_older("0.9.0", "0.9.1"));
-        assert!(!is_older("0.9.0", "0.9.0"));
-        assert!(!is_older("0.10.0", "0.9.5"));
-        assert!(!is_older("1.0.0", "0.99.0"));
+    fn a_spawner_is_older_by_version_then_protocol() {
+        assert!(
+            is_older(("0.9.0", 1), ("0.9.0", 2)),
+            "same version, older protocol"
+        );
+        assert!(
+            !is_older(("0.9.0", 3), ("0.9.0", 2)),
+            "same version, newer protocol"
+        );
+        assert!(!is_older(("0.9.0", 2), ("0.9.0", 2)), "identical");
+        assert!(
+            is_older(("0.9.0", 9), ("0.10.0", 1)),
+            "older version wins over protocol"
+        );
+        assert!(is_older(("0.9.0", 2), ("0.9.1", 2)));
+        assert!(!is_older(("0.10.0", 0), ("0.9.5", 9)), "newer version");
+        assert!(!is_older(("1.0.0", 1), ("0.99.0", 1)));
+        assert!(
+            is_older(("0.9.0", 0), ("0.9.0", PROTOCOL)),
+            "a spawner from before the protocol number"
+        );
     }
 
     #[test]
@@ -546,7 +565,7 @@ mod tests {
             log: host_socket.with_extension("log"),
         };
 
-        let mut conn = SpawnerConn::open(&socket, VERSION).await.unwrap();
+        let mut conn = SpawnerConn::open(&socket, VERSION, PROTOCOL).await.unwrap();
         let reply = conn.request(SpawnerRequest::Ensure(request)).await.unwrap();
         let SpawnerReply::Failed { error } = reply else {
             panic!("expected Failed, got {reply:?}");
@@ -604,8 +623,9 @@ mod tests {
         let serving = tokio::spawn(accept_loop(listener));
 
         assert!(is_listening(&socket), "a bare probe must not upset it");
-        let mut conn = SpawnerConn::open(&socket, "0.0.1").await.unwrap();
+        let mut conn = SpawnerConn::open(&socket, "0.0.1", 0).await.unwrap();
         assert_eq!(conn.version, VERSION);
+        assert_eq!(conn.protocol, PROTOCOL);
         assert!(matches!(
             conn.request(SpawnerRequest::Stop).await.unwrap(),
             SpawnerReply::Stopping
@@ -701,7 +721,9 @@ mod tests {
             })
         };
 
-        let mut first = SpawnerConn::open(&spawner, VERSION).await.unwrap();
+        let mut first = SpawnerConn::open(&spawner, VERSION, PROTOCOL)
+            .await
+            .unwrap();
         assert!(matches!(
             first.request(request()).await.unwrap(),
             SpawnerReply::Running { started: false }
@@ -710,7 +732,9 @@ mod tests {
             let spawner = spawner.clone();
             let request = request();
             async move {
-                let mut conn = SpawnerConn::open(&spawner, VERSION).await.unwrap();
+                let mut conn = SpawnerConn::open(&spawner, VERSION, PROTOCOL)
+                    .await
+                    .unwrap();
                 conn.request(request).await.unwrap()
             }
         });

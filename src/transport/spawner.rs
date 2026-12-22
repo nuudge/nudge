@@ -9,11 +9,20 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use super::wire::{FrameReader, FrameWriter, LineReader, LineWriter};
 
-// One request per connection, after a Hello each way that carries the versions. New
-// requests are added as variants, so an older client still speaks to a newer spawner.
+// Bump on ANY change to `SpawnerRequest`, `EnsureRequest` or `SpawnerReply`: a client
+// replaces a spawner whose (version, protocol) is older than its own, so a same-version
+// build with new requests must still win. Changes must stay additive, since a newer spawner
+// keeps serving older clients. A Hello without the field is 0, from before it existed.
+pub const PROTOCOL: u32 = 1;
+
+// One request per connection, after a Hello each way that carries the versions.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum SpawnerRequest {
-    Hello { version: String },
+    Hello {
+        version: String,
+        #[serde(default)]
+        protocol: u32,
+    },
     Ensure(EnsureRequest),
     Stop,
 }
@@ -33,11 +42,19 @@ pub struct EnsureRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum SpawnerReply {
-    Hello { version: String },
+    Hello {
+        version: String,
+        #[serde(default)]
+        protocol: u32,
+    },
     // The session listens. `started` = this request started it. The session's slot stays
     // held for this caller until it closes the connection.
-    Running { started: bool },
-    Failed { error: String },
+    Running {
+        started: bool,
+    },
+    Failed {
+        error: String,
+    },
     Stopping,
 }
 
@@ -45,10 +62,11 @@ pub struct SpawnerConn {
     reader: LineReader<BufReader<OwnedReadHalf>>,
     writer: LineWriter<OwnedWriteHalf>,
     pub version: String,
+    pub protocol: u32,
 }
 
 impl SpawnerConn {
-    pub async fn open(socket: &Path, version: &str) -> Result<Self> {
+    pub async fn open(socket: &Path, version: &str, protocol: u32) -> Result<Self> {
         let stream = UnixStream::connect(socket)
             .await
             .with_context(|| format!("connecting to the spawner at {}", socket.display()))?;
@@ -57,14 +75,19 @@ impl SpawnerConn {
             reader: LineReader::new(BufReader::new(read_half)),
             writer: LineWriter(write_half),
             version: String::new(),
+            protocol: 0,
         };
         conn.writer
             .send(&SpawnerRequest::Hello {
                 version: version.into(),
+                protocol,
             })
             .await?;
         match conn.reader.recv().await? {
-            Some(SpawnerReply::Hello { version }) => conn.version = version,
+            Some(SpawnerReply::Hello { version, protocol }) => {
+                conn.version = version;
+                conn.protocol = protocol;
+            }
             other => anyhow::bail!("unexpected spawner handshake: {other:?}"),
         }
         Ok(conn)
@@ -85,7 +108,7 @@ impl SpawnerConn {
 pub async fn serve_spawner_conn<R, W, F, Fut, S>(
     mut reader: R,
     mut writer: W,
-    version: &str,
+    (version, protocol): (&str, u32),
     hold: Duration,
     handle: F,
 ) -> Result<()>
@@ -104,6 +127,7 @@ where
     writer
         .send(&SpawnerReply::Hello {
             version: version.into(),
+            protocol,
         })
         .await?;
     let Some(request) = reader.recv().await? else {
@@ -116,4 +140,25 @@ where
         drop(slot);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A spawner from before the protocol number sends a bare version; it must read as 0.
+    #[test]
+    fn a_hello_without_a_protocol_is_protocol_zero() {
+        let old: SpawnerReply = serde_json::from_str(r#"{"Hello":{"version":"0.9.0"}}"#).unwrap();
+        assert!(matches!(old, SpawnerReply::Hello { protocol: 0, .. }));
+        let new = serde_json::to_string(&SpawnerRequest::Hello {
+            version: "0.9.0".into(),
+            protocol: PROTOCOL,
+        })
+        .unwrap();
+        assert_eq!(
+            new,
+            format!(r#"{{"Hello":{{"version":"0.9.0","protocol":{PROTOCOL}}}}}"#)
+        );
+    }
 }

@@ -171,7 +171,10 @@ Every session host is a process of its own, started by the **spawner** (`run/spa
 detached (double-forked so init is its parent, `setsid`, inherited fds closed, only `HOME`,
 `NUDGE_HOME` and `NUDGE_LOG` in its environment), and it runs until `nudge --spawner-stop` or reboot. An
 exclusive flock on `spawner.lock` keeps it single. Each connection opens with a `Hello`
-carrying the version; a client replaces a spawner older than itself and keeps a newer one.
+each way carrying the crate version and `PROTOCOL` (bumped on any change to the spawner's
+requests or replies; a Hello without it reads as 0). A client replaces a spawner whose
+`(version, protocol)` is lexicographically older than its own and keeps an equal or newer
+one, so spawner requests only ever grow: a newer spawner keeps serving older clients.
 
 Every per-user path (`~/.nudge` in this document) comes from `core::nudge_home()`:
 `$NUDGE_HOME` when set, else `~/.nudge`. A different `NUDGE_HOME` is a separate instance with
