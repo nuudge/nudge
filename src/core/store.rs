@@ -19,7 +19,8 @@ pub struct SessionStore {
     conn: Connection,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SessionState {
     Running,
     Ended,
@@ -81,7 +82,6 @@ pub struct InspectRow {
 pub struct SearchHit {
     pub session_id: String,
     pub session_name: Option<String>,
-    pub cwd: String,
     pub ordinal: i64,
     pub timestamp: String,
     pub role: String,
@@ -93,6 +93,19 @@ pub struct SearchHit {
 pub struct SessionListing {
     pub row: SessionRow,
     pub turns: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CatalogRow {
+    pub row: SessionRow,
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MessageMatch {
+    pub session_id: String,
+    pub ordinal: i64,
+    pub content: String,
 }
 
 // Timestamp is recovered from the legacy envelope, not now().
@@ -599,65 +612,35 @@ impl SessionStore {
         Ok(rows)
     }
 
-    pub fn list_all(&self, limit: i64) -> Result<Vec<SessionListing>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT s.id, s.cwd, s.name, s.branch, s.created, s.last_activity,
-                        s.state, s.spawned_by, s.spawn_task,
-                        (SELECT COUNT(*) FROM messages m
-                         WHERE m.session_id = s.id AND m.superseded = 0) AS turns
-                 FROM sessions s
-                 ORDER BY s.last_activity DESC
-                 LIMIT ?1",
-            )
-            .context("preparing all-projects list query")?;
-        let rows = stmt
-            .query_map(params![limit], |r| {
-                Ok(SessionListing {
-                    row: session_row(r)?,
-                    turns: r.get(9)?,
-                })
-            })
-            .context("querying all sessions")?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .context("listing all sessions")?;
-        Ok(rows)
-    }
-
-    // Deliberately naive (no FTS); includes superseded rows — this is the forensics view.
+    // Includes superseded rows: this is the forensics view of one session.
     pub fn search_messages(
         &self,
         query: &str,
-        cwd: Option<&str>,
-        session_id: Option<&str>,
+        session_id: &str,
         limit: i64,
     ) -> Result<Vec<SearchHit>> {
         let pattern = like_pattern(query);
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT m.session_id, s.name, s.cwd, m.ordinal, m.timestamp,
+                "SELECT m.session_id, s.name, m.ordinal, m.timestamp,
                         m.role, m.sender_name, m.content
                  FROM messages m JOIN sessions s ON s.id = m.session_id
-                 WHERE (?1 IS NULL OR s.cwd = ?1)
-                   AND (?4 IS NULL OR m.session_id = ?4)
-                   AND m.content LIKE ?2 ESCAPE '\\'
-                 ORDER BY s.last_activity DESC, m.session_id, m.ordinal
-                 LIMIT ?3",
+                 WHERE m.session_id = ?3 AND m.content LIKE ?1 ESCAPE '\\'
+                 ORDER BY m.ordinal
+                 LIMIT ?2",
             )
             .context("preparing search query")?;
         let rows = stmt
-            .query_map(params![cwd, pattern, limit, session_id], |r| {
+            .query_map(params![pattern, limit, session_id], |r| {
                 Ok(SearchHit {
                     session_id: r.get(0)?,
                     session_name: r.get(1)?,
-                    cwd: r.get(2)?,
-                    ordinal: r.get(3)?,
-                    timestamp: r.get(4)?,
-                    role: r.get(5)?,
-                    sender_name: r.get(6)?,
-                    content: r.get(7)?,
+                    ordinal: r.get(2)?,
+                    timestamp: r.get(3)?,
+                    role: r.get(4)?,
+                    sender_name: r.get(5)?,
+                    content: r.get(6)?,
                 })
             })
             .context("querying message search")?
@@ -666,30 +649,94 @@ impl SessionStore {
         Ok(rows)
     }
 
-    pub fn search_message_count(
-        &self,
-        query: &str,
-        cwd: Option<&str>,
-        session_id: Option<&str>,
-    ) -> Result<i64> {
+    pub fn search_message_count(&self, query: &str, session_id: &str) -> Result<i64> {
         let pattern = like_pattern(query);
         self.conn
             .query_row(
-                "SELECT COUNT(*)
-                 FROM messages m JOIN sessions s ON s.id = m.session_id
-                 WHERE (?1 IS NULL OR s.cwd = ?1)
-                   AND (?3 IS NULL OR m.session_id = ?3)
-                   AND m.content LIKE ?2 ESCAPE '\\'",
-                params![cwd, pattern, session_id],
+                "SELECT COUNT(*) FROM messages
+                 WHERE session_id = ?2 AND content LIKE ?1 ESCAPE '\\'",
+                params![pattern, session_id],
                 |r| r.get(0),
             )
             .context("counting search matches")
     }
 
-    pub fn session_count(&self) -> Result<i64> {
+    // Newest first.
+    pub fn children_of(&self, id: &str) -> Result<Vec<SessionRow>> {
+        self.sessions_where("spawned_by = ?1", params![id])
+            .context("listing child sessions")
+    }
+
+    // Every session with its summary, newest first: the catalog groups and ranks in memory.
+    pub fn catalog_rows(&self) -> Result<Vec<CatalogRow>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, cwd, name, branch, created, last_activity, state, spawned_by,
+                        spawn_task, summary
+                 FROM sessions ORDER BY last_activity DESC",
+            )
+            .context("preparing catalog query")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(CatalogRow {
+                    row: session_row(r)?,
+                    summary: r.get(9)?,
+                })
+            })
+            .context("querying the catalog")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("reading the catalog")?;
+        Ok(rows)
+    }
+
+    // The stored JSON of the session's first live user message: its opening prompt or task.
+    pub fn first_user_message(&self, session_id: &str) -> Result<Option<String>> {
         self.conn
-            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
-            .context("counting sessions")
+            .query_row(
+                "SELECT content FROM messages
+                 WHERE session_id = ?1 AND role = 'user' AND superseded = 0
+                 ORDER BY ordinal LIMIT 1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .with_context(|| format!("reading the first message of session {session_id}"))
+    }
+
+    // Per session, its first live message containing every word (case-insensitive for
+    // ASCII, like all LIKE matching here).
+    pub fn first_message_matching(&self, words: &[&str]) -> Result<Vec<MessageMatch>> {
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conditions = (1..=words.len())
+            .map(|i| format!("content LIKE ?{i} ESCAPE '\\'"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        // SQLite fills bare columns from the row that holds the MIN.
+        let sql = format!(
+            "SELECT session_id, MIN(ordinal), content FROM messages
+             WHERE superseded = 0 AND {conditions}
+             GROUP BY session_id"
+        );
+        let patterns: Vec<String> = words.iter().map(|w| like_pattern(w)).collect();
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .context("preparing transcript match")?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(patterns.iter()), |r| {
+                Ok(MessageMatch {
+                    session_id: r.get(0)?,
+                    ordinal: r.get(1)?,
+                    content: r.get(2)?,
+                })
+            })
+            .context("matching transcripts")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("reading transcript matches")?;
+        Ok(rows)
     }
 }
 
@@ -1288,7 +1335,7 @@ mod tests {
     }
 
     #[test]
-    fn search_session_filter_counts_and_session_count() {
+    fn search_stays_inside_one_session() {
         let mut s = store();
         s.insert_session("a", "/proj", None, None).unwrap();
         s.insert_session("b", "/proj", None, None).unwrap();
@@ -1296,23 +1343,48 @@ mod tests {
         s.append_message("a", "user", "needle two", None).unwrap();
         s.append_message("b", "user", "needle three", None).unwrap();
 
-        let scoped = s.search_messages("needle", None, Some("a"), 10).unwrap();
-        assert_eq!(scoped.len(), 2);
-        assert!(scoped.iter().all(|h| h.session_id == "a"));
-        assert!(!scoped[0].timestamp.is_empty());
+        let hits = s.search_messages("needle", "a", 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|h| h.session_id == "a"));
+        assert!(!hits[0].timestamp.is_empty());
+        assert_eq!(s.search_message_count("needle", "a").unwrap(), 2);
+        assert_eq!(s.search_message_count("nothing", "a").unwrap(), 0);
+    }
 
-        assert_eq!(s.search_message_count("needle", None, None).unwrap(), 3);
-        assert_eq!(
-            s.search_message_count("needle", None, Some("b")).unwrap(),
-            1
-        );
-        assert_eq!(
-            s.search_message_count("needle", Some("/proj"), None)
-                .unwrap(),
-            3
-        );
-        assert_eq!(s.search_message_count("nothing", None, None).unwrap(), 0);
+    #[test]
+    fn catalog_queries_read_first_messages_live_only() {
+        let mut s = store();
+        s.insert_session("a", "/proj", None, None).unwrap();
+        s.insert_session("kid", "/proj", Some("a"), None).unwrap();
+        s.append_message("a", "assistant", "relay intro", None)
+            .unwrap();
+        s.append_message("a", "user", "fix the relay reconnect", None)
+            .unwrap();
+        s.append_message("a", "user", "relay reconnect again", None)
+            .unwrap();
+        s.append_message("kid", "user", "dropped relay reconnect", None)
+            .unwrap();
+        s.mark_superseded_after("kid", -1).unwrap();
+        s.set_summary("a", "Relay work.").unwrap();
 
-        assert_eq!(s.session_count().unwrap(), 2);
+        assert_eq!(
+            s.first_user_message("a").unwrap().as_deref(),
+            Some("fix the relay reconnect")
+        );
+        assert_eq!(s.first_user_message("kid").unwrap(), None);
+
+        let rows = s.catalog_rows().unwrap();
+        assert_eq!(rows.len(), 2);
+        let a = rows.iter().find(|r| r.row.id == "a").unwrap();
+        assert_eq!(a.summary.as_deref(), Some("Relay work."));
+
+        let found = s.first_message_matching(&["RECONNECT", "relay"]).unwrap();
+        assert_eq!(found.len(), 1, "superseded rows never match");
+        assert_eq!(found[0].session_id, "a");
+        assert_eq!(found[0].ordinal, 1);
+        assert_eq!(found[0].content, "fix the relay reconnect");
+        assert!(s.first_message_matching(&[]).unwrap().is_empty());
+
+        assert_eq!(s.children_of("a").unwrap()[0].id, "kid");
     }
 }

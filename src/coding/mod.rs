@@ -13,6 +13,7 @@ use crate::llm::{
 };
 
 pub mod backend;
+pub mod catalog;
 pub mod context;
 pub mod file_state;
 mod import;
