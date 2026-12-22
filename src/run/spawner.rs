@@ -308,8 +308,34 @@ async fn launch(dir: &Path) -> Result<()> {
             Ok(())
         });
     }
-    command.spawn().context("starting the spawner")?;
-    Ok(())
+    let mut first = command.spawn().context("starting the spawner")?;
+    // `detach` makes this first process exit at once; reaping it here leaves no zombie,
+    // and its forked child, the spawner proper, is re-parented to init.
+    match tokio::time::timeout(LAUNCH_TIMEOUT, first.wait()).await {
+        Ok(status) => {
+            let status = status.context("waiting on the spawner launch")?;
+            anyhow::ensure!(status.success(), "the spawner launch exited ({status})");
+            Ok(())
+        }
+        Err(_) => {
+            let _ = first.kill().await;
+            anyhow::bail!(
+                "the spawner launch didn't fork within {}s",
+                LAUNCH_TIMEOUT.as_secs()
+            )
+        }
+    }
+}
+
+// The top of `nudge --spawner`, before any thread exists: the first process exits and
+// the forked child carries on as the spawner, so it never stays a child of whichever
+// session happened to launch it.
+pub fn detach() -> Result<()> {
+    match unsafe { libc::fork() } {
+        -1 => Err(std::io::Error::last_os_error()).context("forking the spawner"),
+        0 => Ok(()),
+        _ => unsafe { libc::_exit(0) },
+    }
 }
 
 // `nudge --spawner-stop`.

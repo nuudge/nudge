@@ -15,10 +15,19 @@ mod tui;
 
 use crate::cli::Cli;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Before the runtime exists: forking a multi-threaded process is unsafe.
+    if cli.spawner {
+        run::spawner::detach()?;
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_cli(cli))
+}
 
+async fn run_cli(cli: Cli) -> Result<()> {
     // Before dotenv: the spawner starts sessions with their callers' environments, so it
     // loads none of its own, keys included.
     if cli.spawner {
