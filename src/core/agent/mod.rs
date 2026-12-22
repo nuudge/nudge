@@ -27,6 +27,8 @@ use supervision::{PeerInput, attribute_message};
 // a long turn can't become one request near the context limit.
 const COALESCE_CAP_BYTES: usize = 32 * 1024;
 
+const ASK_FOR_REPLY: &str = "Your last response had no text, so the user saw no reply. Reply to the user now: say what you did and what you found.";
+
 pub async fn run_agent<P: Provider, B: Backend>(
     cfg: AgentConfig,
     provider: P,
@@ -62,7 +64,7 @@ async fn run_loop<P: Provider, B: Backend>(
         branch,
     } = io;
     let mut messages: Vec<Message> = initial_messages;
-    // Rollback point on a mid-turn API error: the API rejects consecutive user turns and
+    // Rollback point for an undecided check-in: the API rejects consecutive user turns and
     // tool_use turns missing their tool_results.
     let mut last_good_snapshot = Snapshot::of(&messages);
 
@@ -215,6 +217,7 @@ async fn run_loop<P: Provider, B: Backend>(
         // container; a paused response may not repeat its id, so keep the latest.
         let mut container: Option<String> = None;
         let mut resuming_pause = false;
+        let mut asked_for_reply = false;
         // Thinking blocks carry model-bound signatures, so a turn keeps one model.
         let model = state.borrow().model.clone();
         for iteration in 0..cfg.max_iterations {
@@ -236,8 +239,12 @@ async fn run_loop<P: Provider, B: Backend>(
 
             let resp = match provider.complete(&req).await {
                 Ok(r) => r,
+                // `messages` ends on whole messages only (the prompt, a full set of
+                // tool_results, or a paused reply), so the turn's finished work is kept.
                 Err(e) => {
-                    tracing::error!(error = %format!("{e:#}"), "turn rolled back: the API call failed");
+                    tracing::error!(error = %format!("{e:#}"), "turn stopped: the API call failed");
+                    last_good_snapshot = Snapshot::of(&messages);
+                    session.commit()?;
                     let _ = agent_tx
                         .send(AgentEvent::Error {
                             message: format!("{e:#}"),
@@ -247,12 +254,10 @@ async fn run_loop<P: Provider, B: Backend>(
                         &peers,
                         who.as_ref(),
                         &messages[turn_start..],
-                        &format!("the API call failed ({e:#}) and the turn was rolled back"),
+                        &format!("the API call failed ({e:#}); my work so far is kept, so reply 'continue' via MessagePeer to let me resume"),
                         true,
                     )
                     .await;
-                    last_good_snapshot.restore(&mut messages);
-                    session.rollback();
                     break;
                 }
             };
@@ -379,7 +384,30 @@ async fn run_loop<P: Provider, B: Backend>(
                 _ => None,
             };
             if resp.stop_reason != "tool_use" && cut_off.is_none() {
+                let ran_tools = messages.len() > turn_start;
+                let replied = has_reply_text(&assistant_msg);
                 messages.push(assistant_msg);
+                // Claude sometimes ends with no text after tool results, leaving the
+                // user without a reply.
+                if ran_tools && !replied && !asked_for_reply && iteration + 1 < cfg.max_iterations {
+                    asked_for_reply = true;
+                    let ask = Message {
+                        role: "user".into(),
+                        content: vec![ContentBlock::Text {
+                            text: ASK_FOR_REPLY.into(),
+                        }],
+                    };
+                    session.stage(&ask, None);
+                    messages.push(ask);
+                    let _ = agent_tx
+                        .send(AgentEvent::Notice {
+                            log: true,
+                            text: "the model ended its turn without a reply; asking it for one"
+                                .into(),
+                        })
+                        .await;
+                    continue;
+                }
                 last_good_snapshot = Snapshot::of(&messages);
                 session.commit()?;
                 let _ = agent_tx.send(AgentEvent::TurnComplete).await;
@@ -496,6 +524,12 @@ fn report_branch<B: Backend>(branch: &tokio::sync::watch::Sender<Option<String>>
         *b = read;
         changed
     });
+}
+
+fn has_reply_text(msg: &Message) -> bool {
+    msg.content
+        .iter()
+        .any(|b| matches!(b, ContentBlock::Text { text } if !text.trim().is_empty()))
 }
 
 // Two unstamped (None) senders count as the same.

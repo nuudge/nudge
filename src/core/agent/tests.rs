@@ -2451,10 +2451,10 @@ async fn drain_until(rx: &mut mpsc::Receiver<AgentEvent>, pred: impl Fn(&AgentEv
     panic!("event stream ended before the awaited event");
 }
 
-// The failed turn's user entry is never committed, so a resume sees no phantom entry
-// and no consecutive user roles.
+// A prompt whose request failed stays committed; the next prompt joins it, so neither the
+// live loop nor a resume sees consecutive user roles.
 #[tokio::test]
-async fn provider_error_midturn_leaves_no_phantom_log_entry() {
+async fn a_failed_prompt_is_kept_and_joins_the_next_one() {
     let (session, dir) = mk_session();
     let id = session.id.clone();
     let (ui_tx, ui_rx) = mpsc::unbounded_channel();
@@ -2502,13 +2502,13 @@ async fn provider_error_midturn_leaves_no_phantom_log_entry() {
 
     let lines = logged_lines(&dir);
     assert!(
-        !lines.iter().any(|l| l.contains("again")),
-        "rolled-back turn must not be logged: {lines:?}"
+        lines.iter().any(|l| l.contains("again")),
+        "the failed prompt is logged: {lines:?}"
     );
     assert_eq!(
         logged_roles(&dir),
-        vec!["user", "assistant", "user", "assistant"],
-        "log holds exactly the committed turns"
+        vec!["user", "assistant", "user", "user", "assistant"],
+        "each prompt is its own log entry"
     );
 
     let resumed = Session::open(
@@ -2521,8 +2521,9 @@ async fn provider_error_midturn_leaves_no_phantom_log_entry() {
     let roles: Vec<&str> = msgs.iter().map(|m| m.role.as_str()).collect();
     assert_eq!(roles, vec!["user", "assistant", "user", "assistant"]);
     assert!(
-        roles.windows(2).all(|w| w != ["user", "user"]),
-        "resume must not surface consecutive user roles: {roles:?}"
+        matches!(msgs[2].content.as_slice(),
+            [ContentBlock::Text { text: a }, ContentBlock::Text { text: b }] if a == "again" && b == "retry"),
+        "{msgs:?}"
     );
 
     std::fs::remove_dir_all(&dir).ok();
@@ -2708,6 +2709,164 @@ async fn tool_call_cut_off_by_max_tokens_gets_an_error_result_and_the_turn_conti
     );
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+fn end_turn_with(content: Vec<ContentBlock>) -> Response {
+    Response {
+        content,
+        ..end_turn_response("")
+    }
+}
+
+struct EndedTurn {
+    notices: Vec<String>,
+    replies: Vec<String>,
+    sent: Vec<Message>,
+    roles: Vec<String>,
+    resumed_roles: Vec<String>,
+}
+
+// Runs one turn on a scripted provider (which panics on an unexpected extra call).
+async fn run_one_turn(cfg: AgentConfig, responses: Vec<Response>) -> EndedTurn {
+    let (session, dir) = mk_session();
+    let id = session.id.clone();
+    let provider = scripted(responses);
+    let seen = provider.seen_messages.clone();
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+    let (agent_tx, mut agent_rx) = mpsc::channel(64);
+    let task = tokio::spawn(run_agent(
+        cfg,
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        mk_io(ui_rx, agent_tx, PeerSet::default(), None),
+    ));
+    ui_tx
+        .send((None, UiEvent::UserMessage { text: "go".into() }))
+        .unwrap();
+    let (mut notices, mut replies) = (Vec::new(), Vec::new());
+    while let Some(ev) = agent_rx.recv().await {
+        match ev {
+            AgentEvent::Notice { text, .. } => notices.push(text),
+            AgentEvent::AssistantText { text } => replies.push(text),
+            AgentEvent::TurnComplete => break,
+            _ => {}
+        }
+    }
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
+    task.await.unwrap().unwrap();
+
+    let resumed = Session::open(
+        &id,
+        dir.clone(),
+        SessionStore::open(&dir.join("nudge.db")).unwrap(),
+    )
+    .unwrap();
+    let turn = EndedTurn {
+        notices,
+        replies,
+        sent: seen.lock().unwrap().clone(),
+        roles: logged_roles(&dir),
+        resumed_roles: super::resume_messages(&resumed.entries)
+            .into_iter()
+            .map(|m| m.role)
+            .collect(),
+    };
+    std::fs::remove_dir_all(&dir).ok();
+    turn
+}
+
+fn asked_for_reply(notices: &[String]) -> usize {
+    notices
+        .iter()
+        .filter(|n| n.contains("without a reply"))
+        .count()
+}
+
+const ALTERNATING_SIX: [&str; 6] = [
+    "user",
+    "assistant",
+    "user",
+    "assistant",
+    "user",
+    "assistant",
+];
+
+#[tokio::test]
+async fn an_empty_end_turn_after_tools_asks_once_for_a_reply() {
+    let turn = run_one_turn(
+        mk_cfg(),
+        vec![
+            tool_use_response("Bash", serde_json::json!({})),
+            end_turn_with(Vec::new()),
+            end_turn_response("done"),
+        ],
+    )
+    .await;
+
+    assert_eq!(asked_for_reply(&turn.notices), 1, "{:?}", turn.notices);
+    assert_eq!(turn.replies, vec!["done"]);
+    let n = turn.sent.len();
+    assert!(
+        turn.sent[n - 2].role == "assistant" && turn.sent[n - 2].content.is_empty(),
+        "the empty reply is kept as returned: {:?}",
+        turn.sent[n - 2]
+    );
+    assert!(
+        matches!(turn.sent[n - 1].content.as_slice(),
+            [ContentBlock::Text { text }] if text == super::ASK_FOR_REPLY),
+        "the ask is its own user message: {:?}",
+        turn.sent[n - 1]
+    );
+    assert_eq!(turn.roles, ALTERNATING_SIX);
+    assert_eq!(turn.resumed_roles, ALTERNATING_SIX);
+}
+
+#[tokio::test]
+async fn a_second_empty_reply_ends_the_turn() {
+    let thinking_only = end_turn_with(vec![ContentBlock::Thinking {
+        thinking: "nothing to add".into(),
+        signature: "sig".into(),
+    }]);
+    let turn = run_one_turn(
+        mk_cfg(),
+        vec![
+            tool_use_response("Bash", serde_json::json!({})),
+            thinking_only,
+            end_turn_with(vec![ContentBlock::Text { text: " \n".into() }]),
+        ],
+    )
+    .await;
+
+    assert_eq!(asked_for_reply(&turn.notices), 1, "{:?}", turn.notices);
+    assert_eq!(turn.roles, ALTERNATING_SIX);
+    assert_eq!(turn.resumed_roles, ALTERNATING_SIX);
+}
+
+#[tokio::test]
+async fn an_empty_end_turn_without_tools_is_left_alone() {
+    let turn = run_one_turn(mk_cfg(), vec![end_turn_with(Vec::new())]).await;
+
+    assert_eq!(asked_for_reply(&turn.notices), 0, "{:?}", turn.notices);
+    assert_eq!(turn.roles, vec!["user", "assistant"]);
+}
+
+#[tokio::test]
+async fn an_empty_end_turn_on_the_last_iteration_is_not_retried() {
+    let mut cfg = mk_cfg();
+    cfg.max_iterations = 2;
+    let turn = run_one_turn(
+        cfg,
+        vec![
+            tool_use_response("Bash", serde_json::json!({})),
+            end_turn_with(Vec::new()),
+        ],
+    )
+    .await;
+
+    assert_eq!(asked_for_reply(&turn.notices), 0, "{:?}", turn.notices);
+    assert_eq!(turn.roles, vec!["user", "assistant", "user", "assistant"]);
 }
 
 #[tokio::test]
@@ -3177,7 +3336,7 @@ fn is_tool_results_then(msg: &Message, prompt: &str) -> bool {
 }
 
 // The limit is a notice for humans, never model speech: the next prompt joins the
-// turn's tool_results, and a rollback cuts a merged prompt back off.
+// turn's tool_results, and a failed request keeps it there.
 #[tokio::test]
 async fn a_prompt_after_the_iteration_limit_joins_the_tool_results() {
     let (session, dir) = mk_session();
@@ -3235,7 +3394,9 @@ async fn a_prompt_after_the_iteration_limit_joins_the_tool_results() {
     drain_until(&mut agent_rx, |e| matches!(e, AgentEvent::TurnComplete)).await;
     let msgs = seen.lock().unwrap().clone();
     assert!(
-        is_tool_results_then(msgs.last().unwrap(), "again"),
+        matches!(msgs.last().unwrap().content.as_slice(),
+            [ContentBlock::ToolResult { .. }, ContentBlock::Text { text: a }, ContentBlock::Text { text: b }]
+                if a == "continue" && b == "again"),
         "{msgs:?}"
     );
     assert!(
@@ -3254,10 +3415,89 @@ async fn a_prompt_after_the_iteration_limit_joins_the_tool_results() {
             "assistant",
             "user",
             "user",
+            "user",
             "assistant"
         ],
-        "the prompt is its own log entry"
+        "each prompt is its own log entry"
     );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn an_api_error_after_tool_iterations_keeps_them_and_resumes() {
+    let (session, dir) = mk_session();
+    let id = session.id.clone();
+    let provider = FlakyProvider {
+        responses: std::sync::Mutex::new(vec![
+            Some(tool_use_response("FakeTool", serde_json::json!({}))),
+            Some(tool_use_response("FakeTool", serde_json::json!({}))),
+            None,
+        ]),
+        seen_messages: Default::default(),
+    };
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+    let (agent_tx, mut agent_rx) = mpsc::channel(64);
+    let task = tokio::spawn(run_agent(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        mk_io(ui_rx, agent_tx, PeerSet::default(), None),
+    ));
+    ui_tx
+        .send((None, UiEvent::UserMessage { text: "go".into() }))
+        .unwrap();
+    drain_until(&mut agent_rx, |e| matches!(e, AgentEvent::Error { .. })).await;
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(
+        logged_roles(&dir),
+        ["user", "assistant", "user", "assistant", "user"],
+        "both tool iterations are kept"
+    );
+
+    let resumed = Session::open(
+        &id,
+        dir.clone(),
+        SessionStore::open(&dir.join("nudge.db")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!((resumed.dropped, resumed.added), (0, 0));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = FlakyProvider {
+        responses: std::sync::Mutex::new(vec![Some(end_turn_response("done"))]),
+        seen_messages: seen.clone(),
+    };
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+    let (agent_tx, mut agent_rx) = mpsc::channel(64);
+    let task = tokio::spawn(run_agent(
+        mk_cfg(),
+        provider,
+        FakeBackend,
+        resumed.session,
+        super::resume_messages(&resumed.entries),
+        mk_io(ui_rx, agent_tx, PeerSet::default(), None),
+    ));
+    ui_tx
+        .send((
+            None,
+            UiEvent::UserMessage {
+                text: "continue".into(),
+            },
+        ))
+        .unwrap();
+    drain_until(&mut agent_rx, |e| matches!(e, AgentEvent::TurnComplete)).await;
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
+    task.await.unwrap().unwrap();
+
+    let msgs = seen.lock().unwrap().clone();
+    assert_eq!(msgs.len(), 5, "{msgs:?}");
+    assert!(
+        is_tool_results_then(msgs.last().unwrap(), "continue"),
+        "{msgs:?}"
+    );
+    assert!(msgs.windows(2).all(|w| w[0].role != w[1].role), "{msgs:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
