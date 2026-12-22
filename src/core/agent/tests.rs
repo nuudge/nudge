@@ -2711,6 +2711,164 @@ async fn tool_call_cut_off_by_max_tokens_gets_an_error_result_and_the_turn_conti
     std::fs::remove_dir_all(&dir).ok();
 }
 
+fn end_turn_with(content: Vec<ContentBlock>) -> Response {
+    Response {
+        content,
+        ..end_turn_response("")
+    }
+}
+
+struct EndedTurn {
+    notices: Vec<String>,
+    replies: Vec<String>,
+    sent: Vec<Message>,
+    roles: Vec<String>,
+    resumed_roles: Vec<String>,
+}
+
+// Runs one turn on a scripted provider (which panics on an unexpected extra call).
+async fn run_one_turn(cfg: AgentConfig, responses: Vec<Response>) -> EndedTurn {
+    let (session, dir) = mk_session();
+    let id = session.id.clone();
+    let provider = scripted(responses);
+    let seen = provider.seen_messages.clone();
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+    let (agent_tx, mut agent_rx) = mpsc::channel(64);
+    let task = tokio::spawn(run_agent(
+        cfg,
+        provider,
+        FakeBackend,
+        session,
+        Vec::new(),
+        mk_io(ui_rx, agent_tx, PeerSet::default(), None),
+    ));
+    ui_tx
+        .send((None, UiEvent::UserMessage { text: "go".into() }))
+        .unwrap();
+    let (mut notices, mut replies) = (Vec::new(), Vec::new());
+    while let Some(ev) = agent_rx.recv().await {
+        match ev {
+            AgentEvent::Notice { text, .. } => notices.push(text),
+            AgentEvent::AssistantText { text } => replies.push(text),
+            AgentEvent::TurnComplete => break,
+            _ => {}
+        }
+    }
+    ui_tx.send((None, UiEvent::Quit)).unwrap();
+    task.await.unwrap().unwrap();
+
+    let resumed = Session::open(
+        &id,
+        dir.clone(),
+        SessionStore::open(&dir.join("nudge.db")).unwrap(),
+    )
+    .unwrap();
+    let turn = EndedTurn {
+        notices,
+        replies,
+        sent: seen.lock().unwrap().clone(),
+        roles: logged_roles(&dir),
+        resumed_roles: super::resume_messages(&resumed.entries)
+            .into_iter()
+            .map(|m| m.role)
+            .collect(),
+    };
+    std::fs::remove_dir_all(&dir).ok();
+    turn
+}
+
+fn asked_for_reply(notices: &[String]) -> usize {
+    notices
+        .iter()
+        .filter(|n| n.contains("without a reply"))
+        .count()
+}
+
+const ALTERNATING_SIX: [&str; 6] = [
+    "user",
+    "assistant",
+    "user",
+    "assistant",
+    "user",
+    "assistant",
+];
+
+#[tokio::test]
+async fn an_empty_end_turn_after_tools_asks_once_for_a_reply() {
+    let turn = run_one_turn(
+        mk_cfg(),
+        vec![
+            tool_use_response("Bash", serde_json::json!({})),
+            end_turn_with(Vec::new()),
+            end_turn_response("done"),
+        ],
+    )
+    .await;
+
+    assert_eq!(asked_for_reply(&turn.notices), 1, "{:?}", turn.notices);
+    assert_eq!(turn.replies, vec!["done"]);
+    let n = turn.sent.len();
+    assert!(
+        turn.sent[n - 2].role == "assistant" && turn.sent[n - 2].content.is_empty(),
+        "the empty reply is kept as returned: {:?}",
+        turn.sent[n - 2]
+    );
+    assert!(
+        matches!(turn.sent[n - 1].content.as_slice(),
+            [ContentBlock::Text { text }] if text == super::ASK_FOR_REPLY),
+        "the ask is its own user message: {:?}",
+        turn.sent[n - 1]
+    );
+    assert_eq!(turn.roles, ALTERNATING_SIX);
+    assert_eq!(turn.resumed_roles, ALTERNATING_SIX);
+}
+
+#[tokio::test]
+async fn a_second_empty_reply_ends_the_turn() {
+    let thinking_only = end_turn_with(vec![ContentBlock::Thinking {
+        thinking: "nothing to add".into(),
+        signature: "sig".into(),
+    }]);
+    let turn = run_one_turn(
+        mk_cfg(),
+        vec![
+            tool_use_response("Bash", serde_json::json!({})),
+            thinking_only,
+            end_turn_with(vec![ContentBlock::Text { text: " \n".into() }]),
+        ],
+    )
+    .await;
+
+    assert_eq!(asked_for_reply(&turn.notices), 1, "{:?}", turn.notices);
+    assert_eq!(turn.roles, ALTERNATING_SIX);
+    assert_eq!(turn.resumed_roles, ALTERNATING_SIX);
+}
+
+#[tokio::test]
+async fn an_empty_end_turn_without_tools_is_left_alone() {
+    let turn = run_one_turn(mk_cfg(), vec![end_turn_with(Vec::new())]).await;
+
+    assert_eq!(asked_for_reply(&turn.notices), 0, "{:?}", turn.notices);
+    assert_eq!(turn.roles, vec!["user", "assistant"]);
+}
+
+#[tokio::test]
+async fn an_empty_end_turn_on_the_last_iteration_is_not_retried() {
+    let mut cfg = mk_cfg();
+    cfg.max_iterations = 2;
+    let turn = run_one_turn(
+        cfg,
+        vec![
+            tool_use_response("Bash", serde_json::json!({})),
+            end_turn_with(Vec::new()),
+        ],
+    )
+    .await;
+
+    assert_eq!(asked_for_reply(&turn.notices), 0, "{:?}", turn.notices);
+    assert_eq!(turn.roles, vec!["user", "assistant", "user", "assistant"]);
+}
+
 #[tokio::test]
 async fn peers_command_reports_the_roster() {
     let peers = PeerSet::default();
