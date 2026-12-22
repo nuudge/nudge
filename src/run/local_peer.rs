@@ -1,14 +1,13 @@
 use anyhow::{Context, Result};
 use std::future::Future;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::coding;
 use crate::core::store::SessionRow;
-use crate::core::{
-    BrokerHandle, ClientIdentity, PeerRegistration, SpawnRequest, UiEvent, is_listening,
-};
+use crate::core::{BrokerHandle, ClientIdentity, PeerRegistration, SpawnRequest, UiEvent};
 use crate::transport::SocketClient;
+
+use super::spawner;
 
 // Makes a session on this machine a peer of this one over its socket, starting it
 // headless first if it has ended.
@@ -22,9 +21,8 @@ pub(super) async fn connect_local(
     check_target(&target, reference, self_id)?;
     let socket = coding::session_socket_path(&target.id)?;
     let client = SocketClient::new(socket.clone());
-    ensure_running_then(
-        &socket,
-        || start_host(&target, &socket),
+    ensure_then(
+        ensure_host(&target, &socket),
         client.dial_peer(self_broker, who),
     )
     .await
@@ -46,8 +44,7 @@ pub(super) async fn spawn_child(
     let client = SocketClient::new(socket.clone());
     let mut reg = claim(
         &row,
-        &socket,
-        || start_host(&row, &socket),
+        ensure_host(&row, &socket),
         client.dial_peer(self_broker, who),
         task,
     )
@@ -62,18 +59,13 @@ pub(super) async fn spawn_child(
 
 // The target grants supervision only when nothing else answers its prompts, so a refused
 // grant means the child is taken; the dropped edge closes its connection.
-async fn claim<S, SF>(
+async fn claim<S>(
     row: &SessionRow,
-    socket: &Path,
-    start: S,
+    ensure: impl Future<Output = Result<S>>,
     dial: impl Future<Output = Result<PeerRegistration>>,
     task: Option<String>,
-) -> Result<PeerRegistration>
-where
-    S: FnOnce() -> SF,
-    SF: Future<Output = Result<()>>,
-{
-    let mut reg = ensure_running_then(socket, start, dial).await?;
+) -> Result<PeerRegistration> {
+    let mut reg = ensure_then(ensure, dial).await?;
     anyhow::ensure!(
         reg.supervised,
         "{} is already taken: someone else answers its prompts; use /connect-peer to reach it",
@@ -95,68 +87,18 @@ fn check_target(target: &SessionRow, reference: &str, self_id: &str) -> Result<(
     Ok(())
 }
 
-// The lock is held through `dial`, so the dialer that started the host becomes its
-// supervisor; a racing dialer waits, then finds it live and gets a plain peer edge.
-async fn ensure_running_then<T, S, SF>(
-    socket: &Path,
-    start: S,
+// The spawner keeps the session's slot until `_slot` drops, after the dial: so the caller
+// that brought the session up dials first and its broker grants it supervision, while a
+// racing caller waits in the spawner and then gets a plain peer edge.
+async fn ensure_then<S, T>(
+    ensure: impl Future<Output = Result<S>>,
     dial: impl Future<Output = Result<T>>,
-) -> Result<T>
-where
-    S: FnOnce() -> SF,
-    SF: Future<Output = Result<()>>,
-{
-    if is_listening(socket) {
-        return dial.await;
-    }
-    let _lock = lock(socket.with_extension("lock")).await?;
-    if !is_listening(socket) {
-        start().await?;
-    }
+) -> Result<T> {
+    let _slot = ensure.await?;
     dial.await
 }
 
-// `drop` runs before the fields drop, so the path is unlinked while `_file` still holds
-// the lock; a waiter on the old inode then sees it's stale (see `lock`).
-struct RunLock {
-    _file: std::fs::File,
-    path: PathBuf,
-}
-
-impl Drop for RunLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-async fn lock(path: PathBuf) -> Result<RunLock> {
-    tokio::task::spawn_blocking(move || {
-        loop {
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&path)
-                .with_context(|| format!("opening {}", path.display()))?;
-            file.lock()
-                .with_context(|| format!("locking {}", path.display()))?;
-            // A holder unlinks the file before releasing it, so a lock won on an inode
-            // no longer at the path excludes no one; retry on the current file.
-            let held = file.metadata()?;
-            if let Ok(current) = std::fs::metadata(&path)
-                && (held.dev(), held.ino()) == (current.dev(), current.ino())
-            {
-                return Ok(RunLock { _file: file, path });
-            }
-        }
-    })
-    .await
-    .context("lock task panicked")?
-}
-
-async fn start_host(target: &SessionRow, socket: &Path) -> Result<()> {
-    let label = label(target);
-    tracing::info!(session = %target.id, cwd = %target.cwd, "starting a background host");
+async fn ensure_host(target: &SessionRow, socket: &Path) -> Result<spawner::Ensured> {
     let args = [
         "--daemon",
         "--local",
@@ -164,19 +106,22 @@ async fn start_host(target: &SessionRow, socket: &Path) -> Result<()> {
         "--resume",
         &target.id,
     ];
-    let start = async {
-        let conn = super::spawner::connect().await?;
-        super::spawner::start_session(
+    let ensured = async {
+        let conn = spawner::connect().await?;
+        spawner::ensure_session(
             conn,
             args.map(String::from).to_vec(),
             Path::new(&target.cwd),
             socket,
         )
         .await
-    };
-    start
-        .await
-        .with_context(|| format!("starting session {label} in {}", target.cwd))
+    }
+    .await
+    .with_context(|| format!("starting session {} in {}", label(target), target.cwd))?;
+    if ensured.started {
+        tracing::info!(session = %target.id, cwd = %target.cwd, "started a background host");
+    }
+    Ok(ensured)
 }
 
 // The full id, not a prefix, so the label also works as a `--resume` argument.
@@ -191,8 +136,8 @@ mod tests {
     use crate::core::host::spawn_bare_broker;
     use crate::core::store::SessionStore;
     use crate::transport::{PeerAccept, bind_listener, serve_socket};
+    use std::path::PathBuf;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::mpsc;
     use tokio::time::timeout;
@@ -221,90 +166,6 @@ mod tests {
         let own = store.session("self-id").unwrap().unwrap();
         let err = check_target(&own, "self-id", "self-id").unwrap_err();
         assert!(err.to_string().contains("this session"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn racing_connects_to_a_dead_session_start_it_once() {
-        let socket = temp_socket();
-        let starts = Arc::new(AtomicUsize::new(0));
-        let start = || {
-            let starts = starts.clone();
-            let socket = socket.clone();
-            async move {
-                starts.fetch_add(1, Ordering::SeqCst);
-                // Slow enough that the other connect is already waiting on the lock.
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let listener = bind_listener(&socket)?;
-                tokio::spawn(async move { while listener.accept().await.is_ok() {} });
-                Ok(())
-            }
-        };
-
-        let (a, b) = tokio::join!(
-            ensure_running_then(&socket, start, async { Ok(()) }),
-            ensure_running_then(&socket, start, async { Ok(()) }),
-        );
-        a.unwrap();
-        b.unwrap();
-        assert_eq!(starts.load(Ordering::SeqCst), 1);
-        assert!(!socket.with_extension("lock").exists());
-
-        let _ = std::fs::remove_file(&socket);
-    }
-
-    #[tokio::test]
-    async fn a_waiter_on_an_unlinked_lock_retries_on_the_fresh_file() {
-        let path = temp_socket().with_extension("lock");
-        let first = lock(path.clone()).await.unwrap();
-        let waiter = tokio::spawn(lock(path.clone()));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(
-            !waiter.is_finished(),
-            "the waiter must block on the held lock"
-        );
-
-        drop(first);
-        let second = timeout(Duration::from_secs(5), waiter)
-            .await
-            .expect("the waiter never acquired")
-            .unwrap()
-            .unwrap();
-        let at_path = std::fs::File::open(&path).expect("the waiter recreated the file");
-        assert!(
-            at_path.try_lock().is_err(),
-            "the waiter must hold the file now at the path, not the unlinked one"
-        );
-
-        drop(second);
-        assert!(!path.exists());
-    }
-
-    #[tokio::test]
-    async fn concurrent_lockers_never_overlap() {
-        let path = temp_socket().with_extension("lock");
-        let inside = Arc::new(AtomicUsize::new(0));
-        let lockers: Vec<_> = (0..8)
-            .map(|_| {
-                let path = path.clone();
-                let inside = inside.clone();
-                tokio::spawn(async move {
-                    for _ in 0..20 {
-                        let _lock = lock(path.clone()).await.unwrap();
-                        assert_eq!(
-                            inside.fetch_add(1, Ordering::SeqCst),
-                            0,
-                            "overlapping holders"
-                        );
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                        inside.fetch_sub(1, Ordering::SeqCst);
-                    }
-                })
-            })
-            .collect();
-        for locker in lockers {
-            locker.await.unwrap();
-        }
-        assert!(!path.exists());
     }
 
     fn child_row() -> SessionRow {
@@ -343,23 +204,18 @@ mod tests {
         let mut child = spawn_bare_broker(Vec::new());
         let bb_self = spawn_bare_broker(Vec::new());
         let served = std::sync::Mutex::new(None);
-        let starts = AtomicUsize::new(0);
-        let start = || {
-            starts.fetch_add(1, Ordering::SeqCst);
-            *served.lock().unwrap() = Some(serve_child(&socket, child.handle.clone()));
-            async { Ok(()) }
-        };
 
         let reg = claim(
             &child_row(),
-            &socket,
-            start,
+            async {
+                *served.lock().unwrap() = Some(serve_child(&socket, child.handle.clone()));
+                Ok(())
+            },
             SocketClient::new(socket.clone()).dial_peer(bb_self.handle.clone(), agent("parent")),
             Some("count files".into()),
         )
         .await
         .expect("claim the started child");
-        assert_eq!(starts.load(Ordering::SeqCst), 1);
         assert!(reg.supervised);
         assert_eq!(reg.who.name, "child-x");
         assert_eq!(reg.who.task.as_deref(), Some("count files"));
@@ -375,6 +231,8 @@ mod tests {
         let _ = std::fs::remove_file(&socket);
     }
 
+    // The revive of a child lingering with no answerer: the spawner reports it running,
+    // and the dial reclaims supervision without a start.
     #[tokio::test]
     async fn a_live_child_with_no_answerer_is_reclaimed_without_starting_it() {
         let socket = temp_socket();
@@ -384,8 +242,7 @@ mod tests {
 
         let reg = claim(
             &child_row(),
-            &socket,
-            || async { anyhow::bail!("a live child must not be started") },
+            async { Ok(()) },
             SocketClient::new(socket.clone()).dial_peer(bb_self.handle.clone(), agent("parent")),
             None,
         )
@@ -422,8 +279,7 @@ mod tests {
 
         let err = claim(
             &child_row(),
-            &socket,
-            || async { anyhow::bail!("a live child must not be started") },
+            async { Ok(()) },
             SocketClient::new(socket.clone()).dial_peer(bb_self.handle.clone(), agent("parent")),
             Some("ignored".into()),
         )
@@ -449,6 +305,65 @@ mod tests {
         let _ = std::fs::remove_file(&socket);
     }
 
+    // Two callers race for an ended child. The one that brings it up holds the slot
+    // (standing in for the spawner's) through its dial, so it is the supervisor and the
+    // other, let in only afterwards, is refused.
+    #[tokio::test]
+    async fn the_caller_that_brings_a_child_up_supervises_it_and_a_racer_is_refused() {
+        let socket = temp_socket();
+        let child = spawn_bare_broker(Vec::new());
+        let slot = Arc::new(tokio::sync::Mutex::new(None));
+        let ensure = || {
+            let slot = slot.clone();
+            let socket = socket.clone();
+            let broker = child.handle.clone();
+            async move {
+                let mut held = slot.lock_owned().await;
+                if held.is_none() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    *held = Some(serve_child(&socket, broker));
+                }
+                Ok::<_, anyhow::Error>(held)
+            }
+        };
+        let (bb_a, bb_b) = (spawn_bare_broker(Vec::new()), spawn_bare_broker(Vec::new()));
+        let row = child_row();
+        let client = SocketClient::new(socket.clone());
+
+        let (a, b) = tokio::join!(
+            claim(
+                &row,
+                ensure(),
+                client.dial_peer(bb_a.handle.clone(), agent("a")),
+                None,
+            ),
+            claim(
+                &row,
+                ensure(),
+                client.dial_peer(bb_b.handle.clone(), agent("b")),
+                None,
+            ),
+        );
+        let (won, lost) = match (a, b) {
+            (Ok(reg), Err(e)) | (Err(e), Ok(reg)) => (reg, e),
+            (a, b) => panic!(
+                "exactly one claim must win, got {:?} and {:?}",
+                a.map(|r| r.supervised),
+                b.map(|r| r.supervised)
+            ),
+        };
+        assert!(won.supervised);
+        assert!(lost.to_string().contains("already taken"), "{lost}");
+
+        if let Some((serve, _)) = slot.lock().await.take() {
+            serve.abort();
+        }
+        for t in [child.task, bb_a.task, bb_b.task] {
+            t.abort();
+        }
+        let _ = std::fs::remove_file(&socket);
+    }
+
     // The target has no human attached, so the step-2 grant makes the dialer its supervisor.
     #[tokio::test]
     async fn a_live_unattended_session_is_dialed_and_supervised() {
@@ -467,9 +382,8 @@ mod tests {
 
         let bb_self = spawn_bare_broker(Vec::new());
         let client = SocketClient::new(path.clone());
-        let edge = ensure_running_then(
-            &path,
-            || async { anyhow::bail!("a live session must not be started") },
+        let edge = ensure_then(
+            async { Ok(()) },
             client.dial_peer(bb_self.handle.clone(), agent("self")),
         )
         .await

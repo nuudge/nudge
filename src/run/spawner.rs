@@ -1,12 +1,15 @@
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::future::Future;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::BufReader;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedMutexGuard, mpsc};
 use tracing::info;
 
 use crate::coding;
@@ -14,7 +17,7 @@ use crate::core::is_listening;
 use crate::logging;
 use crate::transport;
 use crate::transport::spawner::{
-    SpawnerConn, SpawnerReply, SpawnerRequest, StartRequest, serve_spawner_conn,
+    EnsureRequest, SpawnerConn, SpawnerReply, SpawnerRequest, serve_spawner_conn,
 };
 use crate::transport::wire::{LineReader, LineWriter};
 
@@ -25,6 +28,10 @@ const LOG: &str = "spawner.log";
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
 // Covers the MCP bootstrap, which runs before a host binds its socket.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
+// How long a caller may keep a session's slot after the reply: enough to dial it.
+const SLOT_HOLD: Duration = Duration::from_secs(30);
+// A waiter outlasts one holder's start plus its hold.
+const SLOT_WAIT: Duration = Duration::from_secs(65);
 // Covers an old spawner still exiting after a version-mismatch Stop.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOG_TAIL_LINES: usize = 10;
@@ -87,11 +94,12 @@ async fn take_lock(path: &Path, wait: Duration) -> Result<Option<std::fs::File>>
 
 async fn accept_loop(listener: UnixListener) -> &'static str {
     let (stop_tx, mut stop_rx) = mpsc::channel::<()>(1);
+    let slots = Slots::default();
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    tokio::spawn(handle_conn(stream, stop_tx.clone()));
+                    tokio::spawn(handle_conn(stream, stop_tx.clone(), slots.clone()));
                 }
                 // Errors like EMFILE persist; without a pause this would spin a core.
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -101,27 +109,37 @@ async fn accept_loop(listener: UnixListener) -> &'static str {
     }
 }
 
-async fn handle_conn(stream: UnixStream, stop: mpsc::Sender<()>) {
+async fn handle_conn(stream: UnixStream, stop: mpsc::Sender<()>, slots: Slots) {
     let (read_half, write_half) = stream.into_split();
     let served = serve_spawner_conn(
         LineReader::new(BufReader::new(read_half)),
         LineWriter(write_half),
         VERSION,
+        SLOT_HOLD,
         |request| async move {
             match request {
-                SpawnerRequest::Start(request) => match start(request).await {
-                    Ok(()) => SpawnerReply::Started,
-                    Err(e) => SpawnerReply::Failed {
-                        error: format!("{e:#}"),
-                    },
-                },
+                SpawnerRequest::Ensure(request) => {
+                    let socket = request.socket.clone();
+                    match ensure(&slots, &socket, || start(request)).await {
+                        Ok((started, slot)) => (SpawnerReply::Running { started }, Some(slot)),
+                        Err(e) => (
+                            SpawnerReply::Failed {
+                                error: format!("{e:#}"),
+                            },
+                            None,
+                        ),
+                    }
+                }
                 SpawnerRequest::Stop => {
                     let _ = stop.try_send(());
-                    SpawnerReply::Stopping
+                    (SpawnerReply::Stopping, None)
                 }
-                SpawnerRequest::Hello { .. } => SpawnerReply::Hello {
-                    version: VERSION.into(),
-                },
+                SpawnerRequest::Hello { .. } => (
+                    SpawnerReply::Hello {
+                        version: VERSION.into(),
+                    },
+                    None,
+                ),
             }
         },
     )
@@ -131,9 +149,43 @@ async fn handle_conn(stream: UnixStream, stop: mpsc::Sender<()>) {
     }
 }
 
+// One slot per session socket. Whoever holds it decides whether the session starts, and
+// keeps it while dialing: so the caller that brought a session up dials it first and is
+// granted its supervision, and a racing caller waits, then finds it running.
+#[derive(Clone, Default)]
+struct Slots(Arc<std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>);
+
+impl Slots {
+    async fn take(&self, socket: &Path) -> OwnedMutexGuard<()> {
+        let slot = self
+            .0
+            .lock()
+            .expect("slots lock")
+            .entry(socket.to_path_buf())
+            .or_default()
+            .clone();
+        slot.lock_owned().await
+    }
+}
+
+async fn ensure<S, F>(slots: &Slots, socket: &Path, start: S) -> Result<(bool, OwnedMutexGuard<()>)>
+where
+    S: FnOnce() -> F,
+    F: Future<Output = Result<()>>,
+{
+    let slot = tokio::time::timeout(SLOT_WAIT, slots.take(socket))
+        .await
+        .context("another caller held the session past its bound")?;
+    if is_listening(socket) {
+        return Ok((false, slot));
+    }
+    start().await?;
+    Ok((true, slot))
+}
+
 // Ok once the host listens on `socket`. The env is the caller's alone, never the
 // spawner's own. The host then runs unwatched; a task only reaps it.
-async fn start(request: StartRequest) -> Result<()> {
+async fn start(request: EnsureRequest) -> Result<()> {
     info!(cwd = %request.cwd.display(), args = ?request.args, "starting a session host");
     let log = logging::open_run_log(&request.log, chrono::Local::now())?;
     let mut child = tokio::process::Command::new(&request.exe)
@@ -181,15 +233,21 @@ async fn start(request: StartRequest) -> Result<()> {
     Ok(())
 }
 
-// Starts a session host through the spawner with this process's environment and the
-// given cwd, which is what running nudge there would give it. `conn` is from `connect`.
-pub async fn start_session(
-    conn: SpawnerConn,
+// The session is listening once this returns. The caller holds its slot until `Ensured`
+// drops, which it does after dialing. Uses this process's environment and the given cwd,
+// which is what running nudge there would give the session.
+pub struct Ensured {
+    pub started: bool,
+    _slot: SpawnerConn,
+}
+
+pub async fn ensure_session(
+    mut conn: SpawnerConn,
     args: Vec<String>,
     cwd: &Path,
     socket: &Path,
-) -> Result<()> {
-    let request = StartRequest {
+) -> Result<Ensured> {
+    let request = EnsureRequest {
         exe: stable_exe()?,
         args,
         cwd: cwd.to_path_buf(),
@@ -198,13 +256,16 @@ pub async fn start_session(
         log: socket.with_extension("log"),
     };
     let reply = tokio::time::timeout(
-        START_TIMEOUT + LAUNCH_TIMEOUT,
-        conn.request(SpawnerRequest::Start(request)),
+        SLOT_WAIT + START_TIMEOUT + LAUNCH_TIMEOUT,
+        conn.request(SpawnerRequest::Ensure(request)),
     )
     .await
-    .context("the spawner never answered the start request")??;
+    .context("the spawner never answered")??;
     match reply {
-        SpawnerReply::Started => Ok(()),
+        SpawnerReply::Running { started } => Ok(Ensured {
+            started,
+            _slot: conn,
+        }),
         SpawnerReply::Failed { error } => anyhow::bail!("{error}"),
         other => anyhow::bail!("unexpected spawner reply: {other:?}"),
     }
@@ -248,7 +309,7 @@ pub async fn connect() -> Result<SpawnerConn> {
 
 async fn connect_in(dir: &Path) -> Result<SpawnerConn> {
     let socket = dir.join(SOCKET);
-    if let Ok(conn) = handshake(&socket).await {
+    if let Ok(mut conn) = handshake(&socket).await {
         if !is_older(&conn.version, VERSION) {
             return Ok(conn);
         }
@@ -341,7 +402,7 @@ pub fn detach() -> Result<()> {
 // `nudge --spawner-stop`.
 pub async fn stop() -> Result<()> {
     let socket = coding::run_dir()?.join(SOCKET);
-    let Ok(conn) = handshake(&socket).await else {
+    let Ok(mut conn) = handshake(&socket).await else {
         println!("no spawner is running");
         return Ok(());
     };
@@ -472,7 +533,7 @@ mod tests {
         let cwd = std::env::temp_dir().join(format!("sp-cwd-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&cwd).unwrap();
         let host_socket = temp_path("sock");
-        let request = StartRequest {
+        let request = EnsureRequest {
             exe: "/bin/sh".into(),
             args: vec![
                 "-c".into(),
@@ -484,8 +545,8 @@ mod tests {
             log: host_socket.with_extension("log"),
         };
 
-        let conn = SpawnerConn::open(&socket, VERSION).await.unwrap();
-        let reply = conn.request(SpawnerRequest::Start(request)).await.unwrap();
+        let mut conn = SpawnerConn::open(&socket, VERSION).await.unwrap();
+        let reply = conn.request(SpawnerRequest::Ensure(request)).await.unwrap();
         let SpawnerReply::Failed { error } = reply else {
             panic!("expected Failed, got {reply:?}");
         };
@@ -519,7 +580,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
             std::os::unix::net::UnixListener::bind(&binding).unwrap()
         });
-        let started = start(StartRequest {
+        let started = start(EnsureRequest {
             exe: "/bin/sleep".into(),
             args: vec!["2".into()],
             cwd: std::env::temp_dir(),
@@ -542,7 +603,7 @@ mod tests {
         let serving = tokio::spawn(accept_loop(listener));
 
         assert!(is_listening(&socket), "a bare probe must not upset it");
-        let conn = SpawnerConn::open(&socket, "0.0.1").await.unwrap();
+        let mut conn = SpawnerConn::open(&socket, "0.0.1").await.unwrap();
         assert_eq!(conn.version, VERSION);
         assert!(matches!(
             conn.request(SpawnerRequest::Stop).await.unwrap(),
@@ -554,5 +615,119 @@ mod tests {
             .unwrap();
         assert_eq!(reason, "asked to stop");
         std::fs::remove_file(&socket).ok();
+    }
+
+    fn listen_at(socket: &Path) -> std::os::unix::net::UnixListener {
+        std::os::unix::net::UnixListener::bind(socket).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_running_session_is_reported_and_not_started() {
+        let socket = temp_path("sock");
+        let _host = listen_at(&socket);
+        let (started, _slot) = ensure(&Slots::default(), &socket, || async {
+            anyhow::bail!("a running session must not be started")
+        })
+        .await
+        .unwrap();
+        assert!(!started);
+        std::fs::remove_file(&socket).ok();
+    }
+
+    // The slot is what makes the caller that brought a session up dial it before anyone
+    // else: a racing caller gets nothing until that slot drops.
+    #[tokio::test]
+    async fn racing_ensures_start_once_and_the_second_waits_for_the_first_to_let_go() {
+        let socket = temp_path("sock");
+        let slots = Slots::default();
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = Arc::new(std::sync::Mutex::new(None));
+        let start = {
+            let starts = starts.clone();
+            let socket = socket.clone();
+            move || {
+                let starts = starts.clone();
+                let listener = listener.clone();
+                let socket = socket.clone();
+                async move {
+                    starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    *listener.lock().unwrap() = Some(listen_at(&socket));
+                    Ok(())
+                }
+            }
+        };
+
+        let (first_started, first_slot) = ensure(&slots, &socket, start.clone()).await.unwrap();
+        let second = tokio::spawn({
+            let slots = slots.clone();
+            let socket = socket.clone();
+            async move { ensure(&slots, &socket, start).await.map(|(s, _)| s) }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(first_started);
+        assert!(
+            !second.is_finished(),
+            "the second caller got in while the first held it"
+        );
+
+        drop(first_slot);
+        let second_started = tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .expect("the second caller never got the slot")
+            .unwrap()
+            .unwrap();
+        assert!(!second_started, "the second caller started it again");
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        std::fs::remove_file(&socket).ok();
+    }
+
+    // Over the wire, the slot lasts as long as the first caller's connection.
+    #[tokio::test]
+    async fn a_callers_slot_lasts_until_it_closes_its_connection() {
+        let spawner = temp_path("sock");
+        let serving = tokio::spawn(accept_loop(transport::bind_listener(&spawner).unwrap()));
+        let host = temp_path("sock");
+        let _listening = listen_at(&host);
+        let request = || {
+            SpawnerRequest::Ensure(EnsureRequest {
+                exe: "/usr/bin/false".into(),
+                args: Vec::new(),
+                cwd: std::env::temp_dir(),
+                env: Vec::new(),
+                socket: host.clone(),
+                log: host.with_extension("log"),
+            })
+        };
+
+        let mut first = SpawnerConn::open(&spawner, VERSION).await.unwrap();
+        assert!(matches!(
+            first.request(request()).await.unwrap(),
+            SpawnerReply::Running { started: false }
+        ));
+        let second = tokio::spawn({
+            let spawner = spawner.clone();
+            let request = request();
+            async move {
+                let mut conn = SpawnerConn::open(&spawner, VERSION).await.unwrap();
+                conn.request(request).await.unwrap()
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !second.is_finished(),
+            "answered while the first caller held the slot"
+        );
+
+        drop(first);
+        let reply = tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .expect("the slot outlived the first connection")
+            .unwrap();
+        assert!(matches!(reply, SpawnerReply::Running { started: false }));
+        serving.abort();
+        for f in [spawner, host] {
+            std::fs::remove_file(f).ok();
+        }
     }
 }

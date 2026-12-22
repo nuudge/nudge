@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::io::BufReader;
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -13,14 +14,15 @@ use super::wire::{FrameReader, FrameWriter, LineReader, LineWriter};
 #[derive(Debug, Serialize, Deserialize)]
 pub enum SpawnerRequest {
     Hello { version: String },
-    Start(StartRequest),
+    Ensure(EnsureRequest),
     Stop,
 }
 
+// Make the session at `socket` available: started with these if nothing listens there.
 // `env` is the caller's whole environment: the session gets exactly it, nothing of the
-// spawner's own. `socket` is how the spawner knows the host is up.
+// spawner's own.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct StartRequest {
+pub struct EnsureRequest {
     pub exe: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
@@ -32,7 +34,9 @@ pub struct StartRequest {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum SpawnerReply {
     Hello { version: String },
-    Started,
+    // The session listens. `started` = this request started it. The session's slot stays
+    // held for this caller until it closes the connection.
+    Running { started: bool },
     Failed { error: String },
     Stopping,
 }
@@ -66,7 +70,8 @@ impl SpawnerConn {
         Ok(conn)
     }
 
-    pub async fn request(mut self, request: SpawnerRequest) -> Result<SpawnerReply> {
+    // The connection stays open after the reply; dropping `self` closes it.
+    pub async fn request(&mut self, request: SpawnerRequest) -> Result<SpawnerReply> {
         self.writer.send(&request).await?;
         self.reader
             .recv()
@@ -75,18 +80,20 @@ impl SpawnerConn {
     }
 }
 
-// Generic over the codec so a relay leg can drive the same handler later.
-pub async fn serve_spawner_conn<R, W, F, Fut>(
+// Generic over the codec so a relay leg can drive the same handler later. A `slot` the
+// handler returns is held until the client closes the connection, or `hold` passes.
+pub async fn serve_spawner_conn<R, W, F, Fut, S>(
     mut reader: R,
     mut writer: W,
     version: &str,
+    hold: Duration,
     handle: F,
 ) -> Result<()>
 where
     R: FrameReader<SpawnerRequest>,
     W: FrameWriter<SpawnerReply>,
     F: FnOnce(SpawnerRequest) -> Fut,
-    Fut: Future<Output = SpawnerReply>,
+    Fut: Future<Output = (SpawnerReply, Option<S>)>,
 {
     match reader.recv().await? {
         Some(SpawnerRequest::Hello { .. }) => {}
@@ -102,6 +109,11 @@ where
     let Some(request) = reader.recv().await? else {
         return Ok(());
     };
-    let reply = handle(request).await;
-    writer.send(&reply).await
+    let (reply, slot) = handle(request).await;
+    writer.send(&reply).await?;
+    if let Some(slot) = slot {
+        let _ = tokio::time::timeout(hold, reader.recv()).await;
+        drop(slot);
+    }
+    Ok(())
 }

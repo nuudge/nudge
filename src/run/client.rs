@@ -30,11 +30,6 @@ pub async fn run(cli: Cli) -> Result<()> {
         None => coding::create_session()?,
     };
     let socket = coding::session_socket_path(&row.id)?;
-    anyhow::ensure!(
-        !is_listening(&socket),
-        "session {} is already running",
-        row.id
-    );
     let mut args = vec!["--owned".to_string(), "--resume".into(), row.id.clone()];
     if let Some(thinking) = &cli.thinking {
         args.extend(["--thinking".into(), thinking.as_display()]);
@@ -43,15 +38,18 @@ pub async fn run(cli: Cli) -> Result<()> {
         args.extend(["--connect".into(), target.clone()]);
     }
     let label = super::local_peer::label(&row);
-    spawner::start_session(spawner, args, &cwd, &socket)
+    let ensured = spawner::ensure_session(spawner, args, &cwd, &socket)
         .await
         .with_context(|| format!("starting session {label}"))?;
+    anyhow::ensure!(ensured.started, "session {} is already running", row.id);
 
+    // The slot is held until the lease is ours, so no other caller gets in first.
     let client = SocketClient::new(socket.clone());
     let lease = client
         .own()
         .await?
         .with_context(|| format!("session {label} already has an owner"))?;
+    drop(ensured);
     let who = local_identity();
     let controller = client
         .connect(None, who.clone())

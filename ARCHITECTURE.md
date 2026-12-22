@@ -168,18 +168,27 @@ device.
 Every session host is a process of its own, started by the **spawner** (`run/spawner.rs`,
 `transport/spawner.rs`): one per-user background process (`nudge --spawner`, socket
 `~/.nudge/run/spawner.sock`, log `spawner.log`). The first `nudge` that needs it starts it
-detached (`setsid`, inherited fds closed, only `HOME` and `NUDGE_LOG` in its environment),
-and it runs until `nudge --spawner-stop` or reboot. An exclusive flock on `spawner.lock`
-keeps it single. Each connection opens with a `Hello` carrying the version; a client
-replaces a spawner older than itself and keeps a newer one. The spawner is a launcher
-only: a `Start` request carries the binary (the caller's invoked path, so an upgrade's
-symlink wins over a stale Cellar path), args, cwd and the caller's whole environment, and
-the spawner runs exactly that with `env_clear` first, replying once the host's socket
-listens or with the host log's tail if it exits first. It holds no session state and no
-credentials, so sessions outlive it, and a restarted spawner finds them by their sockets.
+detached (double-forked so init is its parent, `setsid`, inherited fds closed, only `HOME`
+and `NUDGE_LOG` in its environment), and it runs until `nudge --spawner-stop` or reboot. An
+exclusive flock on `spawner.lock` keeps it single. Each connection opens with a `Hello`
+carrying the version; a client replaces a spawner older than itself and keeps a newer one.
 
-Plain `nudge` is a client. It creates or resolves the session row, asks the spawner to start
-`--owned --resume <id>` in its cwd with its environment, then opens the **owner lease**: a
+Callers never decide whether a session needs starting: they send `Ensure` for the session's
+socket, carrying the binary (the caller's invoked path, so an upgrade's symlink wins over a
+stale Cellar path), args, cwd and the caller's whole environment. The spawner takes that
+session's **slot**, probes the socket, and if nothing listens runs exactly that command with
+`env_clear` first. It answers `Running { started }` once the socket listens, or `Failed`
+with the host log's tail. The slot stays held for that caller until it closes the
+connection (at most 30 s), which callers do only after dialing. So the caller that brought a
+session up dials it first, and its broker grants that caller supervision; a racing caller
+waits for the slot, gets `started: false`, and dials second. The spawner holds no other
+session state and no credentials, so sessions outlive it, and a restarted spawner finds
+them by their sockets.
+
+Plain `nudge` is a client. It creates or resolves the session row, sends `Ensure` for
+`--owned --resume <id>` in its cwd with its environment (`started: false` means the session
+is already running, which it refuses), then, still holding the slot, opens the **owner
+lease**: a
 second socket connection sending `Own`, answered with `Owned { codes }` (the pairing QRs and
 codes when `$NUDGE_RELAY` is set). It attaches over the socket like any client and runs
 `tui::run` with an `OwnerHandle`, whose `detach` (`/background`) sends `Handoff` on the
@@ -203,12 +212,10 @@ second host resuming the same session is refused because the socket is live.
 
 `/connect-peer` (which `--connect` issues at startup) routes by its argument: a `nudge:` pairing code dials
 the relay, and anything else is resolved as a session id or name (`run::local_peer`) and
-dialed over that session's socket. If nothing listens there, the dialer takes an exclusive lock on
-`~/.nudge/run/<id>.lock`, re-probes, and if the socket is still dead asks the spawner to start a headless
-host for the session in its stored cwd (`--daemon --local --needs-answerer --resume
-<id>`, logging to `<id>.log`) with the dialer's environment. It holds the lock
-until its own handshake completes, then unlinks the lock file before releasing it; a
-locker that wins an unlinked file retries on the current one. So the dialer that started
+dialed over that session's socket, after an `Ensure` that has the spawner start a headless
+host for it if none runs, in its stored cwd (`--daemon --local --needs-answerer --resume
+<id>`, logging to `<id>.log`) with the dialer's environment. The dialer holds the slot
+until its own handshake completes, so the dialer that started
 the host becomes its supervisor and a racing dialer gets a plain
 peer edge. The hidden `--needs-answerer` makes the daemon exit, marking the session
 ended, when none of the controllers that can answer its permission prompts (a human TUI or
@@ -218,8 +225,8 @@ as its spawner, so it reports stalls up that edge.
 
 `Spawn` uses the same path (`run::local_peer::spawn_child`). A new child gets a session
 row with `spawned_by`/`spawn_task`; a revive looks up one of this
-session's own children by id or name. Either way the factory runs `ensure_running_then`
-with `start_host` and the socket dial, requires the returned edge to be `supervised`
+session's own children by id or name. Either way the factory runs `ensure_then` with the
+spawner `Ensure` and the socket dial, requires the returned edge to be `supervised`
 (otherwise it drops the edge and fails as taken), sends the task, and hands the edge to
 the `Spawn` tool to register. A session whose row has `spawned_by` is hosted with no
 factory and with the subagent role note, however it was started. The note names no one:
