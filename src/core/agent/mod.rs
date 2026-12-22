@@ -62,7 +62,7 @@ async fn run_loop<P: Provider, B: Backend>(
         branch,
     } = io;
     let mut messages: Vec<Message> = initial_messages;
-    // Rollback point on a mid-turn API error: the API rejects consecutive user turns and
+    // Rollback point for an undecided check-in: the API rejects consecutive user turns and
     // tool_use turns missing their tool_results.
     let mut last_good_snapshot = Snapshot::of(&messages);
 
@@ -236,8 +236,12 @@ async fn run_loop<P: Provider, B: Backend>(
 
             let resp = match provider.complete(&req).await {
                 Ok(r) => r,
+                // `messages` ends on whole messages only (the prompt, a full set of
+                // tool_results, or a paused reply), so the turn's finished work is kept.
                 Err(e) => {
-                    tracing::error!(error = %format!("{e:#}"), "turn rolled back: the API call failed");
+                    tracing::error!(error = %format!("{e:#}"), "turn stopped: the API call failed");
+                    last_good_snapshot = Snapshot::of(&messages);
+                    session.commit()?;
                     let _ = agent_tx
                         .send(AgentEvent::Error {
                             message: format!("{e:#}"),
@@ -247,12 +251,10 @@ async fn run_loop<P: Provider, B: Backend>(
                         &peers,
                         who.as_ref(),
                         &messages[turn_start..],
-                        &format!("the API call failed ({e:#}) and the turn was rolled back"),
+                        &format!("the API call failed ({e:#}); my work so far is kept, so reply 'continue' via MessagePeer to let me resume"),
                         true,
                     )
                     .await;
-                    last_good_snapshot.restore(&mut messages);
-                    session.rollback();
                     break;
                 }
             };
