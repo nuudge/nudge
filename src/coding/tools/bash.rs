@@ -65,20 +65,44 @@ pub async fn execute(input: &Value) -> Result<String> {
     run(command, COMMAND_TIMEOUT).await
 }
 
+// Kills the command's whole process group when dropped (timeout or a cancelled turn), so
+// grandchildren don't outlive it. Tokio reaps the dropped `sh` in the background.
+struct GroupGuard(Option<libc::pid_t>);
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0 {
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        }
+    }
+}
+
 async fn run(command: &str, deadline: Duration) -> Result<String> {
-    // kill_on_drop: on timeout the dropped future drops the Child, killing it
-    // instead of orphaning it.
-    let child = Command::new("sh")
-        .arg("-c")
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
         .arg(command)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("failed to spawn shell")?;
+        .stderr(Stdio::piped());
+    // A new session has no controlling tty, so a command touching the tty fails instead
+    // of stopping the host's process group with SIGTTIN/SIGTTOU.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().context("failed to spawn shell")?;
+    let mut group = GroupGuard(child.id().map(|pid| pid as libc::pid_t));
 
     let output = match timeout(deadline, child.wait_with_output()).await {
-        Ok(result) => result.context("failed to wait on shell")?,
+        Ok(result) => {
+            // `sh` is reaped, so its pgid may be reused.
+            group.0 = None;
+            result.context("failed to wait on shell")?
+        }
         Err(_) => bail!(
             "command timed out after {}s and was killed. Bash runs each command to completion — it can't host a long-running or interactive process (dev server, watcher, REPL). Re-run in a bounded form, or background the process outside the agent.",
             deadline.as_secs()
@@ -180,5 +204,43 @@ mod tests {
             .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(err.to_string().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn tty_access_fails_promptly_instead_of_stopping() {
+        let started = std::time::Instant::now();
+        let out = run("exec 3</dev/tty", Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!out.starts_with("[exit 0]"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn stdin_is_empty() {
+        let out = run("cat", Duration::from_secs(10)).await.unwrap();
+        assert_eq!(out, "[exit 0]\n");
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_background_grandchildren() {
+        let pidfile = std::env::temp_dir().join(format!("nudge-bash-{}.pid", uuid::Uuid::new_v4()));
+        let command = format!("sleep 30 & echo $! > {}; sleep 30", pidfile.display());
+        run(&command, Duration::from_millis(500)).await.unwrap_err();
+        let pid: libc::pid_t = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        std::fs::remove_file(&pidfile).ok();
+        // The killed sleep is a zombie until init reaps it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background sleep {pid} survived the timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }

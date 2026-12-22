@@ -27,6 +27,15 @@ pub(super) fn attribute_message(
     }
 }
 
+// Broker input the loop takes only between turns: steering and alerts add to its
+// conversation, which mid-turn would split a tool_use from its tool_result.
+pub(crate) enum PeerInput {
+    CheckIn(CheckIn),
+    // A supervised peer was lost or went silent. It becomes an unattributed user turn, so
+    // it never wakes a spawner.
+    Alert(String),
+}
+
 // A check-in is handed to the loop rather than handled here: steering needs its
 // conversation, so it runs there, between turns.
 pub(crate) struct CheckIn {

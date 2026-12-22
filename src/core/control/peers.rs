@@ -1,8 +1,14 @@
+use std::time::Duration;
+
 use tokio::sync::mpsc;
 
-use crate::core::agent::supervision::CheckIn;
+use crate::core::agent::supervision::{CheckIn, PeerInput};
 use crate::core::events::{AgentEvent, ControllerEvent};
 use crate::core::peer::{PeerId, PeerRegistration, PeerSet, PeerSignal, PeerStreams, Registered};
+
+// Above the Bash, MCP and model API timeouts, so a child that is merely slow never trips it.
+const PEER_SILENCE_LIMIT: Duration = Duration::from_secs(15 * 60);
+const WATCHDOG_PERIOD: Duration = Duration::from_secs(60);
 
 // The broker's side of the peer edges: it reads every edge's events and registers the
 // edges added at runtime, so narration and disconnects are live mid-turn.
@@ -10,16 +16,18 @@ pub(crate) struct BrokerPeers {
     set: PeerSet,
     streams: PeerStreams,
     register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
-    // Check-ins wait for the loop's next idle moment.
-    checkins: mpsc::UnboundedSender<CheckIn>,
+    // Check-ins and alerts wait for the loop's next idle moment.
+    inputs: mpsc::UnboundedSender<PeerInput>,
+    // A stopped or wedged child can't report itself, so its silence is watched for here.
+    watchdog: tokio::time::Interval,
 }
 
 pub(crate) enum PeerUpdate {
     RosterChanged,
-    // Notices for clients, and a check-in to hand to the loop once they're recorded.
+    // Notices for clients, and input to hand to the loop once they're recorded.
     Observed {
         notices: Vec<AgentEvent>,
-        checkin: Option<CheckIn>,
+        input: Option<PeerInput>,
     },
 }
 
@@ -27,13 +35,19 @@ impl BrokerPeers {
     pub(crate) fn new(
         set: PeerSet,
         register_rx: Option<mpsc::UnboundedReceiver<PeerRegistration>>,
-        checkins: mpsc::UnboundedSender<CheckIn>,
+        inputs: mpsc::UnboundedSender<PeerInput>,
     ) -> Self {
+        let mut watchdog = tokio::time::interval_at(
+            tokio::time::Instant::now() + WATCHDOG_PERIOD,
+            WATCHDOG_PERIOD,
+        );
+        watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         Self {
             streams: PeerStreams::new(set.clone()),
             set,
             register_rx,
-            checkins,
+            inputs,
+            watchdog,
         }
     }
 
@@ -43,8 +57,8 @@ impl BrokerPeers {
             signal = self.streams.next() => match signal {
                 PeerSignal::RosterChanged => PeerUpdate::RosterChanged,
                 PeerSignal::Event(pid, ev) => {
-                    let (notices, checkin) = supervise_peer_event(&self.set, pid, ev);
-                    PeerUpdate::Observed { notices, checkin }
+                    let (notices, input) = supervise_peer_event(&self.set, pid, ev);
+                    PeerUpdate::Observed { notices, input }
                 }
             },
             reg = recv_registration(&mut self.register_rx) => {
@@ -55,14 +69,15 @@ impl BrokerPeers {
                         Vec::new()
                     }
                 };
-                PeerUpdate::Observed { notices, checkin: None }
+                PeerUpdate::Observed { notices, input: None }
             }
+            _ = self.watchdog.tick() => silence_update(&self.set),
         }
     }
 
-    pub(crate) fn forward(&self, checkin: Option<CheckIn>) {
-        if let Some(checkin) = checkin {
-            let _ = self.checkins.send(checkin);
+    pub(crate) fn forward(&self, input: Option<PeerInput>) {
+        if let Some(input) = input {
+            let _ = self.inputs.send(input);
         }
     }
 
@@ -75,6 +90,26 @@ impl BrokerPeers {
         }
         notices
     }
+}
+
+// Several peers silent at one tick share one alert, so the model gets one turn for them.
+fn silence_update(peers: &PeerSet) -> PeerUpdate {
+    let mut notices = Vec::new();
+    let mut lines = Vec::new();
+    for (name, session, quiet) in peers.take_silent(PEER_SILENCE_LIMIT) {
+        let minutes = quiet.as_secs() / 60;
+        tracing::warn!(peer = %name, session = session.as_deref().map(tracing::field::display), minutes, "supervised peer silent mid-turn");
+        notices.push(AgentEvent::Notice {
+            log: true,
+            text: format!("[peer {name}] mid-turn with no activity for {minutes} min"),
+        });
+        lines.push(format!(
+            "[peer {name}]{} has been mid-turn with no activity for {minutes} min; it may be hung. Inspect it with InspectSession `log`, message it, or dismiss it.",
+            session.map(|s| format!(" (session {s})")).unwrap_or_default()
+        ));
+    }
+    let input = (!lines.is_empty()).then(|| PeerInput::Alert(lines.join("\n")));
+    PeerUpdate::Observed { notices, input }
 }
 
 // Pends forever without a registrar, so the select arm stays quiet for a peerless session.
@@ -93,20 +128,37 @@ pub(crate) fn supervise_peer_event(
     peers: &PeerSet,
     pid: PeerId,
     ev: Option<ControllerEvent>,
-) -> (Vec<AgentEvent>, Option<CheckIn>) {
+) -> (Vec<AgentEvent>, Option<PeerInput>) {
     let name = peers.display_name(pid);
+    if let Some(ev) = &ev {
+        peers.observe(pid, ev);
+    }
     match ev {
         // `None` from `disconnect`: the edge was dismissed or replaced, not lost.
-        None => match peers.disconnect(pid) {
-            Some(name) => (
-                vec![AgentEvent::Notice {
-                    log: true,
-                    text: format!("[peer {name}] disconnected"),
-                }],
-                None,
-            ),
-            None => (Vec::new(), None),
-        },
+        None => {
+            let supervised = peers.is_supervised(pid);
+            let session = peers.session_id(pid);
+            match peers.disconnect(pid) {
+                Some(name) => {
+                    // Notices never reach the model, so a lost child would leave a
+                    // headless parent waiting on it forever.
+                    let alert = supervised.then(|| {
+                        PeerInput::Alert(format!(
+                            "[peer {name}]{} disconnected unexpectedly (its process exited or the connection was lost). Revive it with Spawn `revive` or carry on without it.",
+                            session.map(|s| format!(" (session {s})")).unwrap_or_default()
+                        ))
+                    });
+                    (
+                        vec![AgentEvent::Notice {
+                            log: true,
+                            text: format!("[peer {name}] disconnected"),
+                        }],
+                        alert,
+                    )
+                }
+                None => (Vec::new(), None),
+            }
+        }
         Some(ControllerEvent::PermissionRequest {
             tool_use_id,
             tool_name,
@@ -132,7 +184,7 @@ pub(crate) fn supervise_peer_event(
                 tool_name,
                 summary,
             };
-            (vec![notice], Some(checkin))
+            (vec![notice], Some(PeerInput::CheckIn(checkin)))
         }
         Some(ControllerEvent::SessionInfo { summary, .. }) => {
             peers.set_summary(pid, summary);

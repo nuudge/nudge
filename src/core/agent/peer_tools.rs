@@ -281,11 +281,14 @@ fn truncated(s: &str, max: usize) -> String {
 
 // Notices and plain text never reach the spawner's model, so a turn it asked for that
 // ends without a MessagePeer back would leave it idle. A human's turn isn't its business.
+// A `failed` turn (API error, iteration limit) always wakes it: an earlier "on it" in the
+// turn didn't report the failure.
 pub(super) async fn wake_spawner(
     peers: &PeerSet,
     who: Option<&Author>,
     turn: &[Message],
     reason: &str,
+    failed: bool,
 ) {
     let Some(spawner) = peers.spawner_id() else {
         return;
@@ -301,10 +304,14 @@ pub(super) async fn wake_spawner(
             .is_some_and(|p| matches!(peers.find(p), Ok(Some(id)) if id == spawner)),
         _ => false,
     });
-    if reported {
+    if reported && !failed {
         return;
     }
-    let mut text = format!("My turn ended without a MessagePeer to you: {reason}.");
+    let mut text = if failed {
+        format!("My turn stopped early: {reason}.")
+    } else {
+        format!("My turn ended without a MessagePeer to you: {reason}.")
+    };
     let last_text = turn
         .iter()
         .rev()

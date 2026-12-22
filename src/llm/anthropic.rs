@@ -1,8 +1,9 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use super::{ContentBlock, Message, Provider, Request, Response, Usage, WEB_FETCH_TOOL};
 
@@ -10,6 +11,15 @@ const API_URL: &str = "https://api.anthropic.com/v1/messages";
 const COUNT_TOKENS_URL: &str = "https://api.anthropic.com/v1/messages/count_tokens";
 const MODELS_URL: &str = "https://api.anthropic.com/v1/models";
 const CONTEXT_MANAGEMENT_BETA: &str = "context-management-2025-06-27";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+// Responses aren't streamed, so nothing arrives until the whole reply is generated; this
+// sits well above a full `MAX_TOKENS` reply and still ends a stalled connection.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+// Four attempts wait 2s, 4s and 8s between them, long enough for Wi-Fi to come back after
+// a laptop wakes.
+const MAX_ATTEMPTS: u32 = 4;
+const RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModelCaps {
@@ -48,7 +58,7 @@ pub struct AnthropicProvider {
 impl AnthropicProvider {
     pub fn new(api_key: String) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: http_client(REQUEST_TIMEOUT),
             api_key,
             caps: Mutex::new(HashMap::new()),
         }
@@ -160,6 +170,14 @@ impl AnthropicProvider {
             warning,
         }
     }
+}
+
+fn http_client(request_timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(request_timeout)
+        .build()
+        .expect("the HTTP client config is static")
 }
 
 // Server tools go first so the caller's stable prefix keeps its order; the
@@ -332,46 +350,7 @@ impl Provider for AnthropicProvider {
         if let Some(beta) = beta_header(&body) {
             post = post.header("anthropic-beta", beta);
         }
-        let started = std::time::Instant::now();
-        let mut request_id = None;
-        let result = async {
-            let resp = post
-                .json(&body)
-                .send()
-                .await
-                .context("API request failed")?;
-            request_id = resp
-                .headers()
-                .get("request-id")
-                .and_then(|v| v.to_str().ok())
-                .map(String::from);
-            check_status(resp, "API")
-                .await?
-                .json::<MessagesResponse>()
-                .await
-                .context("failed to parse API response")
-        }
-        .await;
-        let latency_ms = started.elapsed().as_millis() as u64;
-        let request_id = request_id.as_deref().unwrap_or("-");
-        let resp = match result {
-            Ok(resp) => resp,
-            Err(e) => {
-                tracing::warn!(model = req.model, request_id, latency_ms, error = %format!("{e:#}"), "API call failed");
-                return Err(e);
-            }
-        };
-        tracing::info!(
-            model = req.model,
-            request_id,
-            latency_ms,
-            input_tokens = resp.usage.input_tokens,
-            output_tokens = resp.usage.output_tokens,
-            cache_read = resp.usage.cache_read_input_tokens,
-            cache_write = resp.usage.cache_creation_input_tokens,
-            stop_reason = %resp.stop_reason,
-            "API call"
-        );
+        let resp = send_with_retry(post.json(&body), req.model, RETRY_BASE_DELAY).await?;
         Ok(Response {
             content: resp.content,
             stop_reason: resp.stop_reason,
@@ -444,6 +423,105 @@ fn error_detail(body: &str) -> String {
         .ok()
         .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
         .unwrap_or_else(|| body.trim().to_string())
+}
+
+struct Failure {
+    error: anyhow::Error,
+    transient: bool,
+    retry_after: Option<Duration>,
+}
+
+impl Failure {
+    // Decode and builder errors are a malformed reply or request and fail the same way
+    // again; any other transport error (connect, timeout, reset) may pass on a new try.
+    fn transport(e: reqwest::Error, what: &'static str) -> Self {
+        Self {
+            transient: !e.is_decode() && !e.is_builder(),
+            error: anyhow::Error::new(e).context(what),
+            retry_after: None,
+        }
+    }
+}
+
+async fn send_with_retry(
+    post: reqwest::RequestBuilder,
+    model: &str,
+    base_delay: Duration,
+) -> Result<MessagesResponse> {
+    let mut attempt = 1;
+    loop {
+        let started = std::time::Instant::now();
+        let mut request_id = None;
+        let result = send_once(&post, &mut request_id).await;
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let request_id = request_id.as_deref().unwrap_or("-");
+        let failure = match result {
+            Ok(resp) => {
+                tracing::info!(
+                    model,
+                    request_id,
+                    latency_ms,
+                    input_tokens = resp.usage.input_tokens,
+                    output_tokens = resp.usage.output_tokens,
+                    cache_read = resp.usage.cache_read_input_tokens,
+                    cache_write = resp.usage.cache_creation_input_tokens,
+                    stop_reason = %resp.stop_reason,
+                    "API call"
+                );
+                return Ok(resp);
+            }
+            Err(f) => f,
+        };
+        tracing::warn!(model, request_id, latency_ms, attempt, error = %format!("{:#}", failure.error), "API call failed");
+        if !failure.transient || attempt == MAX_ATTEMPTS {
+            return Err(failure.error);
+        }
+        let delay = failure
+            .retry_after
+            .unwrap_or(base_delay * 2u32.pow(attempt - 1))
+            .min(MAX_RETRY_DELAY);
+        tracing::warn!(
+            attempt,
+            delay_ms = delay.as_millis() as u64,
+            "retrying the API call"
+        );
+        tokio::time::sleep(delay).await;
+        attempt += 1;
+    }
+}
+
+async fn send_once(
+    post: &reqwest::RequestBuilder,
+    request_id: &mut Option<String>,
+) -> Result<MessagesResponse, Failure> {
+    let resp = post
+        .try_clone()
+        .expect("a JSON request body is cloneable")
+        .send()
+        .await
+        .map_err(|e| Failure::transport(e, "API request failed"))?;
+    *request_id = resp
+        .headers()
+        .get("request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let status = resp.status();
+    if !status.is_success() {
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()?.parse().ok())
+            .map(Duration::from_secs);
+        let body = resp.text().await.unwrap_or_default();
+        return Err(Failure {
+            error: anyhow!("API returned {status}: {}", error_detail(&body)),
+            transient: status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error(),
+            retry_after,
+        });
+    }
+    resp.json()
+        .await
+        .map_err(|e| Failure::transport(e, "failed to parse API response"))
 }
 
 #[derive(Deserialize, Debug)]
@@ -571,6 +649,133 @@ fn messages_with_floating_breakpoint(messages: &[Message]) -> Vec<serde_json::Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stalled_connection_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accepts and reads nothing back, like a server that never answers.
+        let server = tokio::spawn(async move {
+            let (_conn, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let started = std::time::Instant::now();
+        let err = http_client(Duration::from_millis(300))
+            .post(format!("http://{addr}/v1/messages"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.is_timeout(), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(Failure::transport(err, "API request failed").transient);
+        server.abort();
+    }
+
+    fn http(status: &str, extra_headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n{extra_headers}\r\n{body}",
+            body.len()
+        )
+    }
+
+    const OK_REPLY: &str =
+        r#"{"content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn"}"#;
+
+    // Each connection reads one request and gets the next reply; an empty reply drops the
+    // connection unanswered. Returns the URL and the number of requests read.
+    async fn serve(
+        replies: Vec<String>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = served.clone();
+        tokio::spawn(async move {
+            for reply in replies {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let complete = |buf: &[u8]| {
+                    let text = String::from_utf8_lossy(buf);
+                    let Some(end) = text.find("\r\n\r\n") else {
+                        return false;
+                    };
+                    let len: usize = text[..end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
+                        .unwrap_or(0);
+                    buf.len() >= end + 4 + len
+                };
+                while !complete(&buf) {
+                    let n = conn.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if !reply.is_empty() {
+                    conn.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        (url, served)
+    }
+
+    async fn send_to(url: &str) -> Result<MessagesResponse> {
+        let post = http_client(REQUEST_TIMEOUT).post(url).json(&json!({}));
+        send_with_retry(post, "m", Duration::from_millis(1)).await
+    }
+
+    #[tokio::test]
+    async fn transient_failures_are_retried_until_one_succeeds() {
+        let (url, served) = serve(vec![
+            String::new(),
+            http(
+                "529 Overloaded",
+                "",
+                r#"{"error": {"message": "Overloaded"}}"#,
+            ),
+            http("429 Too Many Requests", "retry-after: 0\r\n", "{}"),
+            http("200 OK", "", OK_REPLY),
+        ])
+        .await;
+        let resp = send_to(&url).await.unwrap();
+        assert_eq!(resp.stop_reason, "end_turn");
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn a_client_error_is_not_retried() {
+        let (url, served) = serve(vec![
+            http(
+                "400 Bad Request",
+                "",
+                r#"{"error": {"message": "prompt is too long"}}"#,
+            ),
+            http("200 OK", "", OK_REPLY),
+        ])
+        .await;
+        let err = send_to(&url).await.unwrap_err();
+        assert!(format!("{err:#}").contains("prompt is too long"), "{err:#}");
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn retries_stop_after_the_last_attempt() {
+        let replies = (0..MAX_ATTEMPTS + 1)
+            .map(|_| http("500 Internal Server Error", "", "{}"))
+            .collect();
+        let (url, served) = serve(replies).await;
+        let err = send_to(&url).await.unwrap_err();
+        assert!(format!("{err:#}").contains("500"), "{err:#}");
+        assert_eq!(
+            served.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_ATTEMPTS as usize
+        );
+    }
 
     #[test]
     fn models_response_maps_to_label_id_window_in_order() {
