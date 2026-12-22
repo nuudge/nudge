@@ -88,6 +88,19 @@ pub struct Cli {
     #[arg(long, hide = true, requires_all = ["daemon", "resume"])]
     pub needs_answerer: bool,
 
+    /// Internal: host the session for the plain `nudge` TUI that started it, which holds
+    /// its owner lease; the session ends when the lease closes.
+    // Explicit conflicts: clap counts `--owned` toward the `run_mode` group, which lets
+    // the daemon-only flags' `requires = "daemon"` pass.
+    #[arg(
+        long,
+        hide = true,
+        requires = "resume",
+        group = "run_mode",
+        conflicts_with_all = ["local", "watch", "peer", "needs_answerer"]
+    )]
+    pub owned: bool,
+
     /// Delete the logs of sessions that aren't running and haven't written for
     /// --older-than (default 14d), then exit.
     #[arg(long)]
@@ -101,6 +114,14 @@ pub struct Cli {
     /// (this directory), then exit.
     #[arg(long, value_name = "id|name")]
     pub log: Option<String>,
+
+    /// Internal: run the spawner, the background process that starts session hosts.
+    #[arg(long, hide = true, group = "run_mode")]
+    pub spawner: bool,
+
+    /// Stop the background spawner, then exit. Running sessions keep running.
+    #[arg(long, group = "run_mode")]
+    pub spawner_stop: bool,
 }
 
 fn parse_age(s: &str) -> Result<Duration, String> {
@@ -189,6 +210,28 @@ mod tests {
             );
         }
         assert!(parse(&["--older-than", "7d"]).is_err());
+    }
+
+    #[test]
+    fn owned_needs_a_resume_and_no_other_mode() {
+        let cli = parse(&["--owned", "--resume", "x", "--connect", "w"]).unwrap();
+        assert!(cli.owned);
+        assert!(parse(&["--owned"]).is_err());
+        assert!(parse(&["--owned", "--resume", "x", "--daemon"]).is_err());
+        for daemon_only in ["--local", "--watch", "--peer", "--needs-answerer"] {
+            assert!(
+                parse(&["--owned", "--resume", "x", daemon_only]).is_err(),
+                "{daemon_only}"
+            );
+        }
+    }
+
+    #[test]
+    fn spawner_flags_stand_alone() {
+        assert!(parse(&["--spawner"]).unwrap().spawner);
+        assert!(parse(&["--spawner-stop"]).unwrap().spawner_stop);
+        assert!(parse(&["--spawner", "--daemon"]).is_err());
+        assert!(parse(&["--spawner-stop", "--attach", "x"]).is_err());
     }
 
     #[test]

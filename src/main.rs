@@ -15,11 +15,30 @@ mod tui;
 
 use crate::cli::Cli;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    // Before the runtime exists: forking a multi-threaded process is unsafe.
+    if cli.spawner {
+        run::spawner::detach()?;
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_cli(cli))
+}
+
+async fn run_cli(cli: Cli) -> Result<()> {
+    // Before dotenv: the spawner starts sessions with their callers' environments, so it
+    // loads none of its own, keys included.
+    if cli.spawner {
+        return run::spawner::serve().await;
+    }
+
     config::load_dotenv();
 
-    let cli = Cli::parse();
+    if cli.spawner_stop {
+        return run::spawner::stop().await;
+    }
 
     // These run before `run::host`: they need no API key or session.
     if cli.list {
@@ -36,6 +55,11 @@ async fn main() -> Result<()> {
 
     if let Some(target) = &cli.attach {
         return run::attach::run(target, &cli).await;
+    }
+
+    // The interactive TUI is a client: the spawner starts its host, started on first use.
+    if !cli.daemon && !cli.owned && !cli.print_prompt {
+        return run::client::run(cli).await;
     }
 
     // A no-op if the host failed before it installed the logger.

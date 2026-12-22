@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use tokio::time::timeout;
 
-use super::daemon::PeerAccept;
+use super::daemon::{OwnerSeat, PeerAccept};
 use super::encryption::Cipher;
+use super::pairing::PairingCodes;
 use super::wire::{ClientFrame, ServerFrame};
 use super::{RelayClient, RelayLeg, SocketClient, bind_listener, run_relay_daemon, serve_socket};
 use crate::core::BrokerHandle;
@@ -32,6 +33,18 @@ fn spawn_socket_host(
     tokio::task::JoinHandle<()>,
     tokio::sync::mpsc::UnboundedReceiver<PeerRegistration>,
 ) {
+    spawn_socket_host_owned(broker, identity, None)
+}
+
+fn spawn_socket_host_owned(
+    broker: BrokerHandle,
+    identity: ClientIdentity,
+    owner: Option<OwnerSeat>,
+) -> (
+    PathBuf,
+    tokio::task::JoinHandle<()>,
+    tokio::sync::mpsc::UnboundedReceiver<PeerRegistration>,
+) {
     let path = unique_socket_path();
     let listener = bind_listener(&path).expect("bind socket listener");
     let (registrar, reg_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -42,8 +55,82 @@ fn spawn_socket_host(
             identity,
             registrar,
         },
+        owner,
     ));
     (path, serve, reg_rx)
+}
+
+// The owner lease end to end: one owner, `/background` asks for a handoff and keeps the
+// lease, relay progress reaches the owner, and dropping the handle is the owner leaving.
+#[tokio::test]
+async fn the_owner_lease_is_granted_once_relays_handoffs_and_ends_on_drop() {
+    use tokio::sync::{mpsc, oneshot};
+    let bb = spawn_bare_broker(Vec::new());
+    let (claimed_tx, claimed_rx) = oneshot::channel();
+    let (handoff_tx, mut handoff_rx) = mpsc::unbounded_channel();
+    let (status_tx, status_rx) = mpsc::channel(8);
+    let codes = PairingCodes {
+        qr: "q".into(),
+        code: "nudge:full".into(),
+        qr_watch: "qw".into(),
+        code_watch: "nudge:watch".into(),
+        qr_agent: "qa".into(),
+        code_agent: "nudge:agent".into(),
+    };
+    let seat = OwnerSeat {
+        codes: Some(codes),
+        claimed: claimed_tx,
+        handoff: handoff_tx,
+        status: status_rx,
+    };
+    let (path, serve, _reg) =
+        spawn_socket_host_owned(bb.handle.clone(), ClientIdentity::human("host"), Some(seat));
+    let client = SocketClient::new(path.clone());
+
+    let mut lease = client.own().await.unwrap().expect("first Own is granted");
+    assert_eq!(lease.codes.as_ref().unwrap().code, "nudge:full");
+    timeout(Duration::from_secs(5), claimed_rx)
+        .await
+        .expect("the host never learned it was claimed")
+        .unwrap();
+    assert!(
+        client.own().await.unwrap().is_none(),
+        "a second Own got the seat"
+    );
+
+    // The owner also attaches like any client.
+    let _ctrl = timeout(
+        Duration::from_secs(5),
+        lease.handle.attach(ClientIdentity::human("me")),
+    )
+    .await
+    .unwrap()
+    .expect("owner attach");
+
+    lease.handle.detach();
+    timeout(Duration::from_secs(5), handoff_rx.recv())
+        .await
+        .expect("no handoff request")
+        .expect("detaching closed the lease");
+    status_tx
+        .send(crate::core::HandoffStatus::Connected)
+        .await
+        .unwrap();
+    let status = timeout(Duration::from_secs(5), lease.status.recv())
+        .await
+        .expect("no status")
+        .unwrap();
+    assert!(matches!(status, crate::core::HandoffStatus::Connected));
+
+    drop(lease.handle);
+    let closed = timeout(Duration::from_secs(5), handoff_rx.recv())
+        .await
+        .expect("the host never saw the owner leave");
+    assert!(closed.is_none(), "the lease outlived its handle");
+
+    serve.abort();
+    bb.task.abort();
+    std::fs::remove_file(&path).ok();
 }
 
 async fn attach_at(client: &SocketClient, after_seq: Option<u64>) -> Controller {

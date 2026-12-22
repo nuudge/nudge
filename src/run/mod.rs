@@ -1,7 +1,9 @@
 pub mod attach;
+pub mod client;
 mod daemon;
-mod local;
 mod local_peer;
+mod owned;
+pub mod spawner;
 
 use anyhow::Result;
 use tracing::{info, warn};
@@ -14,9 +16,8 @@ use crate::core::store::SessionRow;
 use crate::core::{self, AgentConfig, Backend, ClientIdentity};
 use crate::llm;
 use crate::logging;
-use crate::models::{MODELS, owned_models, resolve_models};
+use crate::models::{MODELS, resolve_models};
 use crate::transport;
-use crate::tui;
 
 pub const MAX_TOKENS: u32 = 16384;
 pub const MAX_ITERATIONS: usize = 50;
@@ -33,7 +34,6 @@ pub fn local_identity() -> ClientIdentity {
 
 pub async fn host(cli: Cli) -> Result<()> {
     let config = Config::from_env()?;
-    let theme = tui::Theme::load(crate::config::theme_mode()?)?;
     if cli.daemon && !cli.local && config.relay.is_none() {
         anyhow::bail!("--daemon serves the relay too: set NUDGE_RELAY, or pass --local");
     }
@@ -79,6 +79,7 @@ pub async fn host(cli: Cli) -> Result<()> {
         resume = cli.resume.as_deref().map(tracing::field::display),
         local = cli.local,
         needs_answerer = cli.needs_answerer,
+        owned = cli.owned,
         watch = cli.watch,
         peer = cli.peer,
         connect = cli.connect.is_some(),
@@ -94,27 +95,6 @@ pub async fn host(cli: Cli) -> Result<()> {
     }
 
     let who = local_identity();
-    let mut ui_cfg = tui::UiConfig {
-        session_id: session.id.clone(),
-        session_name: name.clone(),
-        auto: session_mode == SessionMode::Auto,
-        yolo: session_mode == SessionMode::Yolo,
-        model: config.model.clone(),
-        thinking_display: thinking_display.clone(),
-        pairing_qr: None,
-        pairing_code: None,
-        pairing_qr_watch: None,
-        pairing_code_watch: None,
-        pairing_qr_agent: None,
-        pairing_code_agent: None,
-        is_owner: true,
-        user_name: who.name.clone(),
-        models: owned_models(MODELS),
-        input_mode: coding::input_mode()?,
-        save_input_mode: coding::set_input_mode,
-        splash: cli.resume.is_none(),
-        theme,
-    };
     let cfg = AgentConfig {
         max_tokens: MAX_TOKENS,
         max_iterations: config.max_iterations,
@@ -122,12 +102,12 @@ pub async fn host(cli: Cli) -> Result<()> {
     };
     let provider = llm::AnthropicProvider::new(config.anthropic_api_key);
 
-    ui_cfg.models = resolve_models(&provider, MODELS).await;
+    let models = resolve_models(&provider, MODELS).await;
 
     // Failures are skipped; a TUI user also sees them as Notices, since the log is out of view.
     let mut startup_errors = Vec::new();
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let (mcp_specs, mcp_errors) = coding::mcp::load_config(&session.cwd, home.as_deref());
+    let nudge_home = core::nudge_home()?;
+    let (mcp_specs, mcp_errors) = coding::mcp::load_config(&session.cwd, Some(&nudge_home));
     startup_errors.extend(
         mcp_errors
             .iter()
@@ -135,7 +115,7 @@ pub async fn host(cli: Cli) -> Result<()> {
     );
     let mcp = coding::mcp::McpRegistry::new(mcp_specs);
 
-    let skills = coding::skills::SkillRegistry::discover(&session.cwd, home.as_deref());
+    let skills = coding::skills::SkillRegistry::discover(&session.cwd, Some(&nudge_home));
     for line in &skills.discovery_log {
         info!("{line}");
     }
@@ -193,7 +173,7 @@ pub async fn host(cli: Cli) -> Result<()> {
         1,
         core::ControllerEvent::Capabilities {
             commands: core::control::command_catalog(),
-            models: ui_cfg.models.clone(),
+            models: models.clone(),
             mcp: core::McpControl::catalog(&mcp),
             peers: Vec::new(),
         },
@@ -246,7 +226,6 @@ pub async fn host(cli: Cli) -> Result<()> {
             ))
         });
 
-    let session_id = session.id.clone();
     let host = core::SessionHost::spawn(
         cfg,
         provider,
@@ -258,7 +237,7 @@ pub async fn host(cli: Cli) -> Result<()> {
             state,
             store: coding::open_store()?,
             mcp: std::sync::Arc::new(mcp),
-            models: ui_cfg.models.clone(),
+            models,
         },
         core::PeerWiring {
             factory,
@@ -284,68 +263,50 @@ pub async fn host(cli: Cli) -> Result<()> {
     );
 
     let relay = config.relay;
+    let peer_accept = transport::PeerAccept {
+        identity: peer_identity.clone(),
+        registrar: peer_reg_tx.clone(),
+    };
+    let (seat, owner) = if cli.owned {
+        let (seat, owner) = owned::prepare(relay.clone(), peer_accept.clone())?;
+        (Some(seat), Some(owner))
+    } else {
+        (None, None)
+    };
     let serving = tokio::spawn(transport::serve_socket(
         listener,
         host.broker_handle(),
-        transport::PeerAccept {
-            identity: peer_identity.clone(),
-            registrar: peer_reg_tx.clone(),
-        },
+        peer_accept,
+        seat,
     ));
 
     if let Some(target) = &cli.connect {
         request_connect(&host.broker_handle(), who.clone(), target).await;
     }
 
-    let result = if cli.daemon {
-        let peer_accept = cli.peer.then(|| transport::PeerAccept {
-            identity: peer_identity,
-            registrar: peer_reg_tx,
-        });
-        let relay = relay.filter(|_| !cli.local);
-        daemon::run(
-            host,
-            &socket_path,
-            relay,
-            cli.watch,
-            peer_accept,
-            cli.needs_answerer,
-        )
-        .await
-    } else {
-        let result = local::run(host, ui_cfg, who, relay, peer_identity, peer_reg_tx).await;
-        print_resume_hint(&session_id);
-        result
+    let result = match owner {
+        Some(owner) => owned::run(host, owner).await,
+        None => {
+            let peer_accept = cli.peer.then(|| transport::PeerAccept {
+                identity: peer_identity,
+                registrar: peer_reg_tx,
+            });
+            let relay = relay.filter(|_| !cli.local);
+            daemon::run(
+                host,
+                &socket_path,
+                relay,
+                cli.watch,
+                peer_accept,
+                cli.needs_answerer,
+            )
+            .await
+        }
     };
     serving.abort();
     // The listener doesn't unlink the socket file on drop.
     let _ = std::fs::remove_file(&socket_path);
     result
-}
-
-// Read back from the store, not the startup copy, so a mid-session /rename is honoured.
-// Several sessions may share a name; --resume picks the most recently active, which is
-// the one just closed.
-fn print_resume_hint(session_id: &str) {
-    match coding::find_session(session_id) {
-        Ok(row) => println!(
-            "Resume this session with: nudge --resume {}",
-            shell_quote(&peer_name(row.name.as_deref(), &row.id))
-        ),
-        Err(e) => warn!("no resume hint: {e:#}"),
-    }
-}
-
-// /rename accepts any text, so the printed command must survive a paste into a shell.
-fn shell_quote(s: &str) -> String {
-    let plain = !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    if plain {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', r"'\''"))
-    }
 }
 
 // The user's own `/connect-peer`, so it dials and fails exactly like one; commands aren't
@@ -418,15 +379,6 @@ async fn dial_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn resume_label_is_the_name_or_short_id_quoted_for_the_shell() {
-        let id = "0e1b8a08-1234-4abc-8def-001122334455";
-        assert_eq!(shell_quote(&peer_name(None, id)), "0e1b8a08");
-        assert_eq!(shell_quote(&peer_name(Some("auth-fix"), id)), "auth-fix");
-        assert_eq!(shell_quote(&peer_name(Some("my fix"), id)), "'my fix'");
-        assert_eq!(shell_quote("it's"), r"'it'\''s'");
-    }
 
     #[test]
     fn only_a_session_with_a_parent_gets_the_subagent_role() {

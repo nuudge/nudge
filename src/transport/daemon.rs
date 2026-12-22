@@ -2,14 +2,16 @@ use anyhow::{Context, Result};
 use futures::StreamExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::BufReader;
 use tokio::net::UnixListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::error::{Error as WsError, UrlError};
 
 use super::encryption::Cipher;
+use super::pairing::PairingCodes;
 use super::wire::{
     ClientFrame, FrameReader, FrameWriter, LineReader, LineWriter, ServerFrame, WsReader, WsWriter,
     keepalive_timer, spawn_writer,
@@ -41,9 +43,15 @@ pub fn bind_listener(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-// Runs until aborted; the caller owns the socket file. Shares the process with the
-// local TUI, so it must never write stderr.
-pub async fn serve_socket(listener: UnixListener, broker: BrokerHandle, peer_accept: PeerAccept) {
+// Runs until aborted; the caller owns the socket file. `owner` is set only on an
+// `--owned` host, whose first `Own` takes it.
+pub async fn serve_socket(
+    listener: UnixListener,
+    broker: BrokerHandle,
+    peer_accept: PeerAccept,
+    owner: Option<OwnerSeat>,
+) {
+    let seat = Arc::new(Mutex::new(owner));
     loop {
         let Ok((stream, _addr)) = listener.accept().await else {
             // Errors like EMFILE persist; without a pause this would spin a core.
@@ -52,12 +60,23 @@ pub async fn serve_socket(listener: UnixListener, broker: BrokerHandle, peer_acc
         };
         let broker = broker.clone();
         let peer_accept = peer_accept.clone();
+        let seat = seat.clone();
         tokio::spawn(async move {
             let (read_half, write_half) = stream.into_split();
             let mut reader = LineReader::new(BufReader::new(read_half));
             let writer = LineWriter(write_half);
-            let Some((after_seq, who, reverse_offer)) = recv_attach(&mut reader).await else {
-                return;
+            let (after_seq, who, reverse_offer) = match reader.recv().await {
+                Ok(Some(ClientFrame::Attach {
+                    after_seq,
+                    who,
+                    reverse_offer,
+                })) => (after_seq, who, reverse_offer),
+                Ok(Some(ClientFrame::Own)) => {
+                    let taken = seat.lock().expect("owner seat lock").take();
+                    serve_lease(reader, writer, taken).await;
+                    return;
+                }
+                _ => return,
             };
             // Only this OS user can open the socket, so a non-peer client gets full rights.
             let grant = if reverse_offer {
@@ -80,6 +99,53 @@ pub async fn serve_socket(listener: UnixListener, broker: BrokerHandle, peer_acc
     }
 }
 
+// The `--owned` host's end of the owner lease.
+pub struct OwnerSeat {
+    pub codes: Option<PairingCodes>,
+    pub claimed: oneshot::Sender<()>,
+    // Dropped when the lease closes, which is how the host learns its owner left.
+    pub handoff: mpsc::UnboundedSender<()>,
+    pub status: mpsc::Receiver<HandoffStatus>,
+}
+
+// A second `Own` finds the seat taken and gets `Busy`.
+async fn serve_lease<R, W>(mut reader: R, mut writer: W, seat: Option<OwnerSeat>)
+where
+    R: FrameReader<ClientFrame>,
+    W: FrameWriter<ServerFrame>,
+{
+    let Some(OwnerSeat {
+        codes,
+        claimed,
+        handoff,
+        mut status,
+    }) = seat
+    else {
+        let _ = writer.send(&ServerFrame::Busy).await;
+        return;
+    };
+    if writer.send(&ServerFrame::Owned { codes }).await.is_err() {
+        return;
+    }
+    let _ = claimed.send(());
+    loop {
+        tokio::select! {
+            frame = reader.recv() => match frame {
+                Ok(Some(ClientFrame::Handoff)) => {
+                    let _ = handoff.send(());
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return,
+            },
+            Some(s) = status.recv() => {
+                if writer.send(&ServerFrame::Handoff(s)).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 enum Grant {
     Fixed(ClientProfile),
     // `supervisor` or `agent_peer`, decided by the target's broker.
@@ -88,6 +154,7 @@ enum Grant {
 
 // Full and watch-only are separate rooms, so the profile follows the room and a
 // client can't move between them. `peer_accept` is set only on an agent-scope leg.
+#[derive(Clone)]
 pub struct RelayLeg {
     pub dial_url: String,
     pub cipher: Cipher,
@@ -132,8 +199,7 @@ pub async fn run_relay_daemon(legs: Vec<RelayLeg>, broker: BrokerHandle) -> Resu
     Ok(())
 }
 
-// Shares the process with the local TUI, so it must never write stderr; progress
-// goes over `status` instead.
+// Dialed on the owner's `/background`; progress goes to its pair screen over `status`.
 pub async fn serve_relay_handoff(
     relay_url: String,
     cipher: Cipher,
@@ -379,8 +445,8 @@ async fn bridge<R, W>(
                         }
                     }
                     Ok(Some(ClientFrame::Detach)) | Ok(None) | Err(_) => return,
-                    // A second Attach mid-session is a protocol error; ignore it.
-                    Ok(Some(ClientFrame::Attach { .. })) => {}
+                    // Handshake and lease frames mid-session are protocol errors; ignore them.
+                    Ok(Some(ClientFrame::Attach { .. } | ClientFrame::Own | ClientFrame::Handoff)) => {}
                 }
             }
             // The PeerSet dropped the return peer (a duplicate edge): close so the dialer

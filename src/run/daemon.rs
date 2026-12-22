@@ -115,7 +115,7 @@ async fn wait_for_exit(mut answerers: watch::Receiver<usize>, grace: Duration, l
     }
 }
 
-async fn shutdown_signal() {
+pub(super) async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };

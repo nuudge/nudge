@@ -32,7 +32,7 @@ pub struct Controller {
     pub ui_tx: mpsc::Sender<UiEvent>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum HandoffStatus {
     Connecting,
     // On the relay; the QR is now scannable.
@@ -106,8 +106,6 @@ pub struct SessionHost {
     agent_task: JoinHandle<Result<()>>,
     broker_task: JoinHandle<()>,
     ctl_tx: mpsc::UnboundedSender<HostCommand>,
-    // Injected so `core` never names the transport. The hook dedupes its own dials.
-    handoff_hook: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl SessionHost {
@@ -198,7 +196,6 @@ impl SessionHost {
             agent_task,
             broker_task,
             ctl_tx,
-            handoff_hook: None,
         }
     }
 
@@ -206,10 +203,6 @@ impl SessionHost {
         BrokerHandle {
             ctl_tx: self.ctl_tx.clone(),
         }
-    }
-
-    pub fn set_handoff_hook(&mut self, hook: impl Fn() + Send + Sync + 'static) {
-        self.handoff_hook = Some(Box::new(hook));
     }
 
     // Idempotent: if the loop already ended, the send no-ops and the tasks return.
@@ -226,12 +219,8 @@ impl SessionHandle for SessionHost {
         self.broker_handle().attach(who).await
     }
 
-    // The real detach is the TUI dropping its `Controller`; this only arms handoff.
-    fn detach(&self) {
-        if let Some(hook) = &self.handoff_hook {
-            hook();
-        }
-    }
+    // Detach is drop-based: the broker reaps a dropped `Controller` on its next poll.
+    fn detach(&self) {}
 }
 
 #[derive(Clone)]

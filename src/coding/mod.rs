@@ -165,8 +165,7 @@ pub fn replay_events(entries: &[LoggedMessage], dropped: usize) -> Vec<Controlle
 }
 
 fn db_path() -> Result<PathBuf> {
-    let home = std::env::var("HOME").context("HOME env var not set")?;
-    Ok(PathBuf::from(home).join(".nudge").join("nudge.db"))
+    Ok(crate::core::nudge_home()?.join("nudge.db"))
 }
 
 // The marker is set only after a fully successful import, so a crash
@@ -192,6 +191,17 @@ pub fn open_new() -> Result<Session> {
     let cwd = std::env::current_dir().context("could not determine cwd")?;
     let store = open_store()?;
     Session::create(cwd, store)
+}
+
+// A new session's row in the cwd, for a host started with `--resume` on it.
+pub fn create_session() -> Result<SessionRow> {
+    let cwd = std::env::current_dir().context("could not determine cwd")?;
+    let store = open_store()?;
+    let id = uuid::Uuid::new_v4().to_string();
+    store.insert_session(&id, &cwd.display().to_string(), None, None)?;
+    store
+        .session(&id)?
+        .with_context(|| format!("no session {id} in the store"))
 }
 
 pub fn new_child(parent: &str, task: &str) -> Result<SessionRow> {
@@ -264,10 +274,17 @@ pub fn parent_of(session_id: &str) -> Result<Option<SessionRow>> {
 
 pub fn open_resume(reference: &str) -> Result<Resumed> {
     let cwd = std::env::current_dir().context("could not determine cwd")?;
+    let row = resume_target(reference)?;
+    Session::open(&row.id, cwd, open_store()?)
+}
+
+// The session `--resume <reference>` means from the cwd, refused if it belongs elsewhere.
+pub fn resume_target(reference: &str) -> Result<SessionRow> {
+    let cwd = std::env::current_dir().context("could not determine cwd")?;
     let store = open_store()?;
     let row = resolve_session(&store, &cwd.display().to_string(), reference, |_| false)?;
     check_resume_dir(&row, &cwd.display().to_string())?;
-    Session::open(&row.id, cwd, store)
+    Ok(row)
 }
 
 // The tools are rooted at the cwd, so resuming elsewhere would point a session's history
@@ -331,8 +348,7 @@ pub fn session_log_path(session_id: &str) -> Result<PathBuf> {
 }
 
 pub fn run_dir() -> Result<PathBuf> {
-    let home = std::env::var("HOME").context("HOME env var not set")?;
-    let dir = PathBuf::from(home).join(".nudge").join("run");
+    let dir = crate::core::nudge_home()?.join("run");
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

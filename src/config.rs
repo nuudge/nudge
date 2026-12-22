@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::cli::Thinking;
 use crate::run::MAX_ITERATIONS;
@@ -8,13 +8,13 @@ use crate::run::MAX_ITERATIONS;
 // Only for configs lacking NUDGE_MODEL; the template sets it explicitly.
 const FALLBACK_MODEL: &str = "claude-fable-5";
 
-/// Precedence: shell env > project `.env` > `~/.nudge/config.env` (dotenvy never
-/// overrides a set var). First run writes the global template: `cargo install` has
-/// no post-install hook.
+/// Precedence: shell env > project `.env` > `config.env` in the nudge home (dotenvy never
+/// overrides a set var), so `NUDGE_HOME` itself comes from the shell or a project `.env`.
+/// First run writes the global template: `cargo install` has no post-install hook.
 pub fn load_dotenv() {
     let _ = dotenvy::dotenv();
-    if let Some(home) = env::var_os("HOME") {
-        let dir = PathBuf::from(home).join(".nudge");
+    // An unusable NUDGE_HOME fails again, with the same message, at the first path use.
+    if let Ok(dir) = crate::core::nudge_home() {
         if let Err(e) = ensure_private_dir(&dir) {
             eprintln!("[config] could not make {} private: {e:#}", dir.display());
         }
@@ -26,7 +26,7 @@ pub fn load_dotenv() {
     }
 }
 
-// Everything under ~/.nudge (API key, transcripts, OAuth tokens) is guarded by the
+// Everything in the nudge home (API key, transcripts, OAuth tokens) is guarded by the
 // directory's mode alone; its files keep whatever modes their writers gave them.
 #[cfg(unix)]
 fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {

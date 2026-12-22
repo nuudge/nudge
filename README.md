@@ -210,6 +210,9 @@ nudge      # first run creates ~/.nudge/config.env — add your ANTHROPIC_API_KE
 Use the full `nuudge/tap/nudge` name — a bare `brew install nudge` resolves to an
 unrelated cask.
 
+All per-user state lives in `~/.nudge`; set `NUDGE_HOME` to an absolute path for a separate
+instance (see [Getting started](docs/getting-started.md#a-separate-nudge-home)).
+
 Or install straight from git (requires Rust, edition 2024, via [rustup](https://rustup.rs)):
 
 ```bash

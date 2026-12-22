@@ -105,6 +105,20 @@ line falls back to the built-in default:
 | `NUDGE_THEME` | `auto` | Colors: `auto` (follow the terminal's background), `dark` or `light`; commented out in the generated file — see [Themes](terminal-agent.md#themes) |
 | `NUDGE_RELAY` | shared relay | Relay WebSocket URL for phone handoff and remote peers — see [Remote control & relay](remote-and-relay.md) |
 
+## A separate nudge home
+
+Everything nudge keeps per user lives in `~/.nudge`: `config.env`, the session store,
+session sockets and logs, the background spawner, MCP tokens, `theme.toml`, `.mcp.json`
+and personal skills. Set `NUDGE_HOME` to an absolute path to use another directory
+instead, which gives a fully separate instance with its own spawner, sessions and config:
+
+```bash
+NUDGE_HOME=/tmp/nudge-scratch nudge
+```
+
+Set it in your shell or a project `.env`; `config.env` can't move itself. Sessions and
+subagents started from that instance inherit it.
+
 ## Next steps
 
 - [Terminal agent](terminal-agent.md) — CLI flags, TUI controls, and slash commands.

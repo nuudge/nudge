@@ -134,10 +134,12 @@ graph TD
 
   tuirun --> sh{SessionHandle}
 
-  sh --> inproc["SessionHost<br/>(local TUI / daemon host)<br/>direct channels to broker"]
+  sh --> inproc["SessionHost / BrokerHandle<br/>direct channels to broker"]
+  sh --> owner["OwnerHandle<br/>(plain nudge)<br/>socket attach + owner lease"]
   sh --> sock["SocketClient<br/>(--attach id|name)<br/>local session socket"]
   sh --> relayc["RelayClient<br/>(--attach pairing-code)<br/>E2E-encrypted WebSocket"]
 
+  owner -. "newline-JSON frames" .-> daemon
   sock -. "newline-JSON frames" .-> daemon["session socket<br/>(every host)"]
   relayc -. "sealed Ws frames" .-> relaybox["relay binary"]
   relaybox -. "sealed Ws frames" .-> daemonr["transport relay daemon<br/>(--daemon / $NUDGE_RELAY)"]
@@ -162,19 +164,50 @@ frames for the relay path - the relay box only ever sees ciphertext; `pairing`
 mints/encodes the QR that carries the relay URL, room id, and E2E key to a
 device.
 
-## The `/background` handoff hook
+## The spawner and the owner lease
 
-`SessionHost::set_handoff_hook` registers a closure that fires on every
-`/background`, lazily. The hook is wired in `main.rs` (not `core`) to keep `core`
-below the transport layer. It is installed only when `$NUDGE_RELAY` is set: a
-`Pairing` (room id + E2E key) is generated at startup, and on `/background` the
-hook dials OUT to the relay so a phone can attach, reporting its progress
-(`connecting` → `connected` → `failed`) back to the TUI's pair screen. The QR and
-pairing code are surfaced once connected. The hook dedupes its own re-dialing, so
-firing each time just lets a failed dial be retried by backgrounding again. With
-no relay configured, `/background` still pauses the session — it just shows no QR.
+Every session host is a process of its own, started by the **spawner** (`run/spawner.rs`,
+`transport/spawner.rs`): one per-user background process (`nudge --spawner`, socket
+`~/.nudge/run/spawner.sock`, log `spawner.log`). The first `nudge` that needs it starts it
+detached (double-forked so init is its parent, `setsid`, inherited fds closed, only `HOME`,
+`NUDGE_HOME` and `NUDGE_LOG` in its environment), and it runs until `nudge --spawner-stop` or reboot. An
+exclusive flock on `spawner.lock` keeps it single. Each connection opens with a `Hello`
+each way carrying the crate version and `PROTOCOL` (bumped on any change to the spawner's
+requests or replies; a Hello without it reads as 0). A client replaces a spawner whose
+`(version, protocol)` is lexicographically older than its own and keeps an equal or newer
+one, so spawner requests only ever grow: a newer spawner keeps serving older clients.
 
-Every host (TUI or `--daemon`) also listens on a Unix socket at
+Every per-user path (`~/.nudge` in this document) comes from `core::nudge_home()`:
+`$NUDGE_HOME` when set, else `~/.nudge`. A different `NUDGE_HOME` is a separate instance with
+its own spawner, sockets, store, config and logs. Sessions inherit it through the caller
+environment the spawner passes on.
+
+Callers never decide whether a session needs starting: they send `Ensure` for the session's
+socket, carrying the binary (the caller's invoked path, so an upgrade's symlink wins over a
+stale Cellar path), args, cwd and the caller's whole environment. The spawner takes that
+session's **slot**, probes the socket, and if nothing listens runs exactly that command with
+`env_clear` first. It answers `Running { started }` once the socket listens, or `Failed`
+with the host log's tail. The slot stays held for that caller until it closes the
+connection (at most 30 s), which callers do only after dialing. So the caller that brought a
+session up dials it first, and its broker grants that caller supervision; a racing caller
+waits for the slot, gets `started: false`, and dials second. The spawner holds no other
+session state and no credentials, so sessions outlive it, and a restarted spawner finds
+them by their sockets.
+
+Plain `nudge` is a client. It creates or resolves the session row, sends `Ensure` for
+`--owned --resume <id>` in its cwd with its environment (`started: false` means the session
+is already running, which it refuses), then, still holding the slot, opens the **owner
+lease**: a
+second socket connection sending `Own`, answered with `Owned { codes }` (the pairing QRs and
+codes when `$NUDGE_RELAY` is set). It attaches over the socket like any client and runs
+`tui::run` with an `OwnerHandle`, whose `detach` (`/background`) sends `Handoff` on the
+lease: the host dials its relay legs so a phone can attach, and streams `HandoffStatus`
+(`connecting` → `connected` → `failed`) back for the pair screen. The host shuts down when
+the lease closes for any reason, so quitting the TUI or closing its terminal ends the
+session, while a backgrounded TUI keeps it up. A host nobody claims within 30 s exits, and
+only one lease is granted.
+
+Every host also listens on a Unix socket at
 `~/.nudge/run/<session-id>.sock` (mode 0600, so the trust boundary is the OS user)
 and unlinks it on exit. It serves clients concurrently and accepts reverse-edge peer
 offers. The target's broker picks the dialer's profile at attach: if no attached
@@ -188,12 +221,10 @@ second host resuming the same session is refused because the socket is live.
 
 `/connect-peer` (which `--connect` issues at startup) routes by its argument: a `nudge:` pairing code dials
 the relay, and anything else is resolved as a session id or name (`run::local_peer`) and
-dialed over that session's socket. If nothing listens there, the dialer takes an exclusive lock on
-`~/.nudge/run/<id>.lock`, re-probes, and if the socket is still dead starts a headless
-host for the session in its stored cwd (`--daemon --local --needs-answerer --resume
-<id>`, logging to `<id>.log`). It holds the lock
-until its own handshake completes, then unlinks the lock file before releasing it; a
-locker that wins an unlinked file retries on the current one. So the dialer that started
+dialed over that session's socket, after an `Ensure` that has the spawner start a headless
+host for it if none runs, in its stored cwd (`--daemon --local --needs-answerer --resume
+<id>`, logging to `<id>.log`) with the dialer's environment. The dialer holds the slot
+until its own handshake completes, so the dialer that started
 the host becomes its supervisor and a racing dialer gets a plain
 peer edge. The hidden `--needs-answerer` makes the daemon exit, marking the session
 ended, when none of the controllers that can answer its permission prompts (a human TUI or
@@ -203,8 +234,8 @@ as its spawner, so it reports stalls up that edge.
 
 `Spawn` uses the same path (`run::local_peer::spawn_child`). A new child gets a session
 row with `spawned_by`/`spawn_task`; a revive looks up one of this
-session's own children by id or name. Either way the factory runs `ensure_running_then`
-with `start_host` and the socket dial, requires the returned edge to be `supervised`
+session's own children by id or name. Either way the factory runs `ensure_then` with the
+spawner `Ensure` and the socket dial, requires the returned edge to be `supervised`
 (otherwise it drops the edge and fails as taken), sends the task, and hands the edge to
 the `Spawn` tool to register. A session whose row has `spawned_by` is hosted with no
 factory and with the subagent role note, however it was started. The note names no one:
@@ -221,10 +252,10 @@ calls, permission prompts and who answered them, and why the session stopped. It
 holds credentials, pairing codes, or message and tool bodies, so agents read it without a
 permission prompt (`InspectSession` `mode: "log"`); humans use `nudge --log <id|name>`.
 
-`NUDGE_LOG` sets the filter (`EnvFilter` syntax, default `nudge=info,warn`). A TUI host
-writes the file only; a `--daemon` also mirrors to stderr. A host started by
-`start_host` finds its stderr already is the log (same device and inode, opened by the
-parent), so it writes through stderr and doesn't reopen the file. Each run starts with a
+`NUDGE_LOG` sets the filter (`EnvFilter` syntax, default `nudge=info,warn`). A `--daemon`
+run from a terminal writes the file and mirrors to stderr. A host started by the spawner
+finds its stderr already is the log (same device and inode, opened by the
+spawner), so it writes through stderr and doesn't reopen the file. Each run starts with a
 `--- started` separator, and readers show only the current run. Opening a log over 10 MB
 trims it in place to its last 5 MB. Nothing is pruned automatically: past 200 MB of logs
 the TUI shows a Notice, and `nudge --prune-logs [--older-than 14d]` deletes the logs of
@@ -234,13 +265,14 @@ sessions that aren't running.
 
 | Invocation                                   | Topology                                                                                          |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `nudge`                                      | In-process `SessionHost` + local TUI. `/background` dials `$NUDGE_RELAY` and arms three scoped pairing legs — full-access, watch-only, agent-peer (`w` cycles the QR). |
+| `nudge`                                      | TUI client (`OwnerHandle`) on an `--owned` host the spawner starts in this cwd with this environment; the session ends when the TUI does. `/background` has the host dial `$NUDGE_RELAY` and arm three scoped pairing legs — full-access, watch-only, agent-peer (`w` cycles the QR). |
 | `nudge --daemon`                             | Headless host on its session socket that also dials **out** to `$NUDGE_RELAY`, which it requires; mints a room + key and prints a QR. `--watch` / `--peer` mint and park the watch-only / agent-peer scopes too. |
 | `nudge --daemon --local`                     | Headless host on its session socket only, with no relay legs even if `$NUDGE_RELAY` is set.       |
 | `nudge --attach <id\|name>`                  | Front-end only (`SocketClient`) on a live local session's socket; an ended session is not started. |
 | `nudge --attach <pairing-code>`              | Front-end only (`RelayClient`) over the relay; the code carries relay + room + key.               |
 | `nudge [--resume <a>] --connect <target>`    | Modifier on a TUI or `--daemon` run: once the host starts, it issues `/connect-peer <target>` to its own broker, so the dial runs in the background and a failure is a Notice. |
 | `nudge --print-prompt`                       | Standalone one-shot action, then exit.                                                            |
+| `nudge --spawner-stop`                       | Stops the spawner; running sessions keep running.                                                 |
 
 Each pairing scope is a distinct room + key mapped daemon-side to a `ClientProfile`
 (rights are the room's, never the client's claim). An agent-peer room accepts
@@ -288,7 +320,7 @@ swapped) on its own:
 
 | Module | Role |
 |---|---|
-| `src/main.rs`, `src/cli.rs`, `src/run/` | the composition root: CLI parsing, session create/resume, run-mode wiring (in-process / daemon / connect), and the subagent factory |
+| `src/main.rs`, `src/cli.rs`, `src/run/` | the composition root: CLI parsing, session create/resume, run-mode wiring (TUI client / owned host / daemon / connect), the spawner, and the subagent factory |
 | `src/llm/` | provider-agnostic LLM API: a neutral message model + `Provider` trait, with `AnthropicProvider` owning all Anthropic wire shaping (cache-breakpoint placement, the floating breakpoint, the HTTP calls) |
 | `src/core/` | the generic harness: the turn executor (build request → call provider → dispatch tools → repeat) + a `Backend` trait, the agent↔UI event contract, the multi-client broker that is each session's control plane (session state, commands, MCP control, peer edges, summaries — `core/control/`), the peer system (holding/steering/messaging other agents), and the session mechanism (persistence, resume with strict truncation) — knows nothing about concrete tools or prompts |
 | `src/coding/` | the coding agent: implements `Backend` — system prompt, project/env context, the tool registry + dispatch + permission classification, the MCP client, file-state tracking, and the cwd-keyed session path policy |
