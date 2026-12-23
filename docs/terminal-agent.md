@@ -50,16 +50,16 @@ it's costing you.
 nudge [OPTIONS]
 
 OPTIONS:
-    --resume <ref>       Resume a previous session by id, short id, or name (this
-                         directory); the id is shown in the TUI title bar
+    --resume <ref>       Resume a session by id, short id, or name (this directory),
+                         from any directory; the id is shown in the TUI title bar
     --list               List this project's saved sessions (name, id, branch,
                          transcript size, last used), most-recent-first, then exit
     --thinking <mode>    Thinking display: summarized (default) or omitted
     --daemon             Run the session headless (no TUI) on its local socket and
                          over $NUDGE_RELAY, which must be set unless --local is given
     --local              (--daemon) Serve only the local socket; open no relay legs
-    --attach <target>    Attach a TUI to a running session: a session id, short id or
-                         name on this machine, or a pairing code from a remote host's QR
+    --attach <code>      Attach a TUI to a remote session by the pairing code from its
+                         host's QR
     --connect <target>   At startup, make another session a peer of this one (an id,
                          name, or pairing code, as with /connect-peer)
     --watch, --peer      (--daemon) Also mint a watch-only / agent-peer pairing code
@@ -81,7 +81,23 @@ stays up under whoever owns or supervises it, and nudge prints how to rejoin it.
 `/background` in a guest TUI only pauses your view, since the phone handoff belongs to the
 owner.
 
-The `--daemon` / `--attach` flags are about detaching and remote control — see
+`--resume` works from any directory. Pass the id or short id there, since a name only
+matches the current directory's sessions. A session that is running is joined as a guest
+as above. An ended one is started in its own directory, with the environment a new
+terminal there would have: the spawner runs your login shell (bash, zsh or fish, from your
+account's passwd entry) with `-l -i` in that directory, applies `direnv` and `mise` if they
+are installed, and hands the result to the session, with `NUDGE_HOME` kept. The session
+then loads its project `.env` and `~/.nudge/config.env` as usual, so the API key comes from
+your shell's rc files or `config.env`; a key exported only in the current terminal doesn't
+reach it. The login shell gets 10 s; if it fails, times out or prints no environment,
+`--resume` fails with the end of its stderr. Resuming in the same directory skips the
+login shell and passes your current environment, as a fresh `nudge` does.
+
+`--thinking` and `--connect` set up a session as it starts, from any directory. Given for a
+session that is already running, they are an error and nothing attaches: resume it without
+them to join as a guest.
+
+The `--daemon` / `--attach` flags are about headless sessions and remote control — see
 [Remote control & relay](remote-and-relay.md). `--connect` is covered in
 [Peer agents](peers.md).
 

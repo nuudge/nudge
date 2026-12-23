@@ -25,13 +25,14 @@ impl Thinking {
 /// With no mode flag it runs an interactive TUI in-process; /background then dials
 /// the relay from $NUDGE_RELAY and shows a QR for a phone to attach. `--daemon` hosts
 /// the session headless on its local session socket and over that relay, or only on the
-/// socket with `--local`. `--attach` opens a TUI on a running session, local or remote.
+/// socket with `--local`. `--attach` opens a TUI on a remote session by pairing code.
 /// `--connect` makes another session a peer of this one at startup.
 #[derive(Parser)]
 #[command(name = "nudge", version)]
 pub struct Cli {
-    /// Resume a previous session by id, short id (its first 8 characters) or name. A name
-    /// (set via /session-rename) matches only this directory's sessions.
+    /// Resume a session by id, short id (its first 8 characters) or name, from any
+    /// directory: it runs in its own, and a running one is joined as a guest. A name (set
+    /// via /session-rename) matches only this directory's sessions.
     #[arg(long, value_name = "id-or-name")]
     pub resume: Option<String>,
 
@@ -48,13 +49,13 @@ pub struct Cli {
     pub print_prompt: bool,
 
     /// Host the session headless on its local socket and over $NUDGE_RELAY, which must
-    /// be set unless --local is given. Runs until stopped; clients attach with --attach.
+    /// be set unless --local is given. Runs until stopped; join it with --resume.
     #[arg(long, group = "run_mode")]
     pub daemon: bool,
 
-    /// Attach a TUI to a running session: a session id or short id (any project) or name
-    /// (this directory) on this machine, or a pairing code from a remote host's QR.
-    #[arg(long, value_name = "id|name|pairing-code", group = "run_mode")]
+    /// Attach a TUI to a remote session by the pairing code from its host's QR. Sessions
+    /// on this machine open with --resume.
+    #[arg(long, value_name = "pairing-code", group = "run_mode")]
     pub attach: Option<String>,
 
     /// At startup, make another session a peer of this one, exactly as `/connect-peer`
@@ -166,6 +167,12 @@ mod tests {
         );
         let cli = parse(&["--resume", "me", "--connect", "worker"]).unwrap();
         assert_eq!(cli.resume.as_deref(), Some("me"));
+        let cli = parse(&["--owned", "--resume", "me", "--connect=-x y"]).unwrap();
+        assert_eq!(
+            cli.connect.as_deref(),
+            Some("-x y"),
+            "the spawner's joined form"
+        );
         assert!(parse(&["--daemon", "--connect", "worker"]).unwrap().daemon);
         assert!(parse(&["--connect"]).is_err());
         assert!(parse(&["--connect", "w", "--attach", "x"]).is_err());

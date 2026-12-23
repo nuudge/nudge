@@ -136,7 +136,7 @@ graph TD
 
   sh --> inproc["SessionHost / BrokerHandle<br/>direct channels to broker"]
   sh --> owner["OwnerHandle<br/>(plain nudge)<br/>socket attach + owner lease"]
-  sh --> sock["SocketClient<br/>(--attach id|name)<br/>local session socket"]
+  sh --> sock["SocketClient<br/>(--resume of a running session)<br/>local session socket"]
   sh --> relayc["RelayClient<br/>(--attach pairing-code)<br/>E2E-encrypted WebSocket"]
 
   owner -. "newline-JSON frames" .-> daemon
@@ -180,7 +180,7 @@ one, so spawner requests only ever grow: a newer spawner keeps serving older cli
 Every per-user path (`~/.nudge` in this document) comes from `core::nudge_home()`:
 `$NUDGE_HOME` when set, else `~/.nudge`. A different `NUDGE_HOME` is a separate instance with
 its own spawner, sockets, store, config and logs. Sessions inherit it through the caller
-environment the spawner passes on.
+environment the spawner passes on, or, for a captured environment, from the spawner itself.
 
 Callers never decide whether a session needs starting: they send `Ensure` for the session's
 socket, carrying the binary (the caller's invoked path, so an upgrade's symlink wins over a
@@ -194,8 +194,37 @@ waits for the slot, gets `started: false`, and dials second. The spawner holds n
 session state and no credentials, so sessions outlive it, and a restarted spawner finds
 them by their sockets.
 
-Plain `nudge` is a client. It creates or resolves the session row, sends `Ensure` for
-`--owned --resume <id>` in its cwd with its environment, then, still holding the slot, opens
+`EnsureInDir { session, cwd, host }` (protocol 3) is the request a caller with no shell of
+its own may send, and the one a relayed request will use; raw `Ensure` runs whatever the
+caller names, so it stays on the local socket. The caller names only the session, its
+directory and a `HostMode`: `Owned { thinking, connect }` becomes `--owned --resume <id>`
+plus `--thinking <mode>` and `--connect=<ref>` (typed fields, never a command line; the
+reference only has to be non-empty with no NUL or newline, and the host resolves it in its
+own cwd). The spawner picks the rest:
+its own invoked path as the binary (the stable path its launching client resolved; a spawner
+is never older than its clients), the socket and log from the session id, and, only when the
+session must start, the environment of the user's **login shell** in that directory
+(`run/login_env.rs`). The shell comes from the passwd entry, since the spawner has no
+`SHELL`, and only bash, zsh and fish are accepted. It runs as `<shell> -l -i -c <script>` in
+`cwd` with just `HOME`, `USER`, `LOGNAME`, `SHELL` and `TERM=dumb`, stdin `/dev/null`,
+output to unlinked temp files (a background job from an rc file can't hold a pipe open), in
+a new session (`setsid`, so an interactive shell has no terminal to take), killed as a group
+after 10 s. The script applies `direnv export` and `mise env` (their prompt hooks never fire
+under `-c`), then prints a NUL-delimited marker and `env -0`, so rc-file noise is skipped.
+`NUDGE_HOME` is then forced to the spawner's own. A timeout, a non-zero exit or a missing
+marker fails the request with the shell's stderr tail; there is no fallback. The host loads
+its project `.env` and the instance's `config.env` as always, so the API key comes from the
+user's rc files or `config.env` and the spawner stays keyless.
+
+Plain `nudge` is a client. It creates or resolves the session row. For a new session, or
+one from its own cwd, it sends `Ensure` for `--owned --resume <id>` in its cwd with its
+environment, which is exact and costs no shell start. A `--resume` of a session from
+another directory sends `EnsureInDir` for the session's own directory instead (the host
+still refuses a cwd that isn't its session's). `--thinking` and `--connect` reach the host
+either way, as args or as `HostMode` fields. They only configure a starting host, so if
+the spawner answers `started: false` with either given, the client fails ("session X is
+already running; … only apply when starting it") and attaches nothing, in any directory.
+Then, still holding the slot, it opens
 the **owner lease**: a
 second socket connection sending `Own`, answered with `Owned { codes }` (the pairing QRs and
 codes when `$NUDGE_RELAY` is set). It attaches over the socket like any client and runs
@@ -207,7 +236,7 @@ session, while a backgrounded TUI keeps it up. A host nobody claims within 30 s 
 only one lease is granted.
 
 `started: false` means the session is already running, owned by another TUI or running
-headless. The client then attaches as a **guest**, as `--attach` does: no lease, `is_owner:
+headless. The client then attaches as a **guest**: no lease, `is_owner:
 false`, and quitting only detaches. If the attach fails because the session ended after the
 spawner answered, the client goes back through `Ensure` (up to three tries), so a session
 that is gone by then is started and owned.
@@ -271,9 +300,9 @@ sessions that aren't running.
 | Invocation                                   | Topology                                                                                          |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | `nudge`                                      | TUI client (`OwnerHandle`) on an `--owned` host the spawner starts in this cwd with this environment; the session ends when the TUI does. `/background` has the host dial `$NUDGE_RELAY` and arm three scoped pairing legs — full-access, watch-only, agent-peer (`w` cycles the QR). |
+| `nudge --resume <ref>`                       | As `nudge`, for an existing session from any directory: one from this cwd is started with this environment, one from elsewhere with a login shell's environment in its own directory (`EnsureInDir`), and a running one is joined as a guest (`SocketClient`). |
 | `nudge --daemon`                             | Headless host on its session socket that also dials **out** to `$NUDGE_RELAY`, which it requires; mints a room + key and prints a QR. `--watch` / `--peer` mint and park the watch-only / agent-peer scopes too. |
 | `nudge --daemon --local`                     | Headless host on its session socket only, with no relay legs even if `$NUDGE_RELAY` is set.       |
-| `nudge --attach <id\|name>`                  | Front-end only (`SocketClient`) on a live local session's socket; an ended session is not started. |
 | `nudge --attach <pairing-code>`              | Front-end only (`RelayClient`) over the relay; the code carries relay + room + key.               |
 | `nudge [--resume <a>] --connect <target>`    | Modifier on a TUI or `--daemon` run: once the host starts, it issues `/connect-peer <target>` to its own broker, so the dial runs in the background and a failure is a Notice. |
 | `nudge --print-prompt`                       | Standalone one-shot action, then exit.                                                            |

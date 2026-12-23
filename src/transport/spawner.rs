@@ -13,7 +13,7 @@ use super::wire::{FrameReader, FrameWriter, LineReader, LineWriter};
 // replaces a spawner whose (version, protocol) is older than its own, so a same-version
 // build with new requests must still win. Changes must stay additive, since a newer spawner
 // keeps serving older clients. A Hello without the field is 0, from before it existed.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 3;
 
 // One request per connection, after a Hello each way that carries the versions.
 #[derive(Debug, Serialize, Deserialize)]
@@ -25,11 +25,12 @@ pub enum SpawnerRequest {
     },
     Ensure(EnsureRequest),
     Stop,
+    EnsureInDir(EnsureInDirRequest),
 }
 
 // Make the session at `socket` available: started with these if nothing listens there.
 // `env` is the caller's whole environment: the session gets exactly it, nothing of the
-// spawner's own.
+// spawner's own. It runs whatever the caller names, so it is for the local socket only.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EnsureRequest {
     pub exe: PathBuf,
@@ -38,6 +39,58 @@ pub struct EnsureRequest {
     pub env: Vec<(String, String)>,
     pub socket: PathBuf,
     pub log: PathBuf,
+}
+
+// Make `session` available, started in `cwd` if it isn't running. The spawner picks the
+// binary, args and environment itself (a login shell's in `cwd`), so this is the request
+// a caller with no shell of its own, such as a relayed one, may send.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EnsureInDirRequest {
+    pub session: String,
+    pub cwd: PathBuf,
+    pub host: HostMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum HostMode {
+    // `--owned`: the caller takes the owner lease once it runs. The options are typed, so
+    // the request never carries a command line.
+    Owned {
+        thinking: Option<ThinkingMode>,
+        connect: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum ThinkingMode {
+    Summarized,
+    Omitted,
+}
+
+impl HostMode {
+    pub fn args(&self, session: &str) -> Result<Vec<String>> {
+        match self {
+            HostMode::Owned { thinking, connect } => {
+                let mut args = vec!["--owned".into(), "--resume".into(), session.into()];
+                if let Some(thinking) = thinking {
+                    let mode = match thinking {
+                        ThinkingMode::Summarized => "summarized",
+                        ThinkingMode::Omitted => "omitted",
+                    };
+                    args.extend(["--thinking".into(), mode.into()]);
+                }
+                if let Some(target) = connect {
+                    anyhow::ensure!(
+                        !target.is_empty() && !target.contains(['\0', '\n', '\r']),
+                        "not a session reference: {target:?}"
+                    );
+                    // One argument, so a reference starting with `-` can't read as a flag.
+                    args.push(format!("--connect={target}"));
+                }
+                Ok(args)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -160,5 +213,50 @@ mod tests {
             new,
             format!(r#"{{"Hello":{{"version":"0.9.0","protocol":{PROTOCOL}}}}}"#)
         );
+    }
+
+    // What a relayed caller could send: names and typed options, never a command line.
+    #[test]
+    fn ensure_in_dir_carries_no_raw_command() {
+        let request = SpawnerRequest::EnsureInDir(EnsureInDirRequest {
+            session: "s1".into(),
+            cwd: "/proj".into(),
+            host: HostMode::Owned {
+                thinking: Some(ThinkingMode::Omitted),
+                connect: Some("worker".into()),
+            },
+        });
+        assert_eq!(
+            serde_json::to_string(&request).unwrap(),
+            r#"{"EnsureInDir":{"session":"s1","cwd":"/proj","host":{"Owned":{"thinking":"Omitted","connect":"worker"}}}}"#
+        );
+    }
+
+    #[test]
+    fn host_options_become_flags_and_a_bad_reference_is_refused() {
+        let owned = |thinking, connect: Option<&str>| HostMode::Owned {
+            thinking,
+            connect: connect.map(String::from),
+        };
+        assert_eq!(
+            owned(None, None).args("s1").unwrap(),
+            ["--owned", "--resume", "s1"]
+        );
+        assert_eq!(
+            owned(Some(ThinkingMode::Summarized), Some("-x y"))
+                .args("s1")
+                .unwrap(),
+            [
+                "--owned",
+                "--resume",
+                "s1",
+                "--thinking",
+                "summarized",
+                "--connect=-x y"
+            ]
+        );
+        for bad in ["", "a\nb", "a\0b"] {
+            assert!(owned(None, Some(bad)).args("s1").is_err(), "{bad:?}");
+        }
     }
 }
