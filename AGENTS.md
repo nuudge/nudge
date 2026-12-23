@@ -45,3 +45,5 @@ Turn the task into a check you can run, then loop until it passes: a bug fix get
 
 - Prefix the subject: `feat:`, `fix:`, `refactor:`, `doc:`, `chore:`.
 - Say what changed and why. Don't report that tests, fmt, or clippy pass, and don't add a test plan made of CI checks. Mention only manual verification CI can't do (e.g. on a real device or network).
+- Never commit plan files (`PLAN-*.md` or similar working notes). They're local scratch for the agent and the user, not part of the repo.
+- Never refer to a plan file in a commit message or PR description. When a design or decision needs a durable record, open a GitHub issue for it and link the issue.
