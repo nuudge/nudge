@@ -5,7 +5,7 @@ mod local_peer;
 mod owned;
 pub mod spawner;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tracing::{info, warn};
 
 use crate::cli::Cli;
@@ -246,17 +246,34 @@ pub async fn host(cli: Cli) -> Result<()> {
             dialer: Some(dialer),
             lister: Some(Box::new(|| {
                 Box::pin(async {
-                    Ok(coding::list_sessions()?
+                    let cwd = std::env::current_dir().context("could not determine cwd")?;
+                    // Top-level sessions only: a child answers to its parent, and stays
+                    // reachable by name or id.
+                    let page = coding::catalog::recent(
+                        &coding::open_store()?,
+                        Some(&cwd.display().to_string()),
+                        usize::MAX,
+                        coding::is_live,
+                    )?;
+                    page.items
                         .into_iter()
-                        .map(|l| core::SessionChoice {
-                            id: l.id,
-                            name: l.name,
-                            live: l.live,
-                            turns: l.turns.max(0) as u64,
-                            last_activity: l.last_activity.timestamp(),
-                            connected: false,
+                        .map(|card| {
+                            let last_activity =
+                                chrono::DateTime::parse_from_rfc3339(&card.last_activity)
+                                    .with_context(|| {
+                                        format!("invalid last_activity on session {}", card.id)
+                                    })?
+                                    .timestamp();
+                            Ok(core::SessionChoice {
+                                id: card.id,
+                                name: card.name,
+                                live: card.live,
+                                turns: card.turns.max(0) as u64,
+                                last_activity,
+                                connected: false,
+                            })
                         })
-                        .collect())
+                        .collect()
                 })
             })),
         },

@@ -2435,9 +2435,11 @@ fn logged_lines(dir: &std::path::Path) -> Vec<String> {
 
 fn logged_rows(dir: &std::path::Path) -> Vec<crate::core::store::MessageRow> {
     let store = SessionStore::open(&dir.join("nudge.db")).unwrap();
-    let listings = store.list_by_cwd(&dir.display().to_string()).unwrap();
-    match listings.first() {
-        Some(l) => store.load_transcript(&l.row.id).unwrap(),
+    let page =
+        crate::coding::catalog::recent(&store, Some(&dir.display().to_string()), 1, |_| false)
+            .unwrap();
+    match page.items.first() {
+        Some(card) => store.load_transcript(&card.id).unwrap(),
         None => Vec::new(),
     }
 }

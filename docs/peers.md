@@ -27,7 +27,8 @@ name within this directory:
 /connect-peer backend-api
 ```
 
-Or type `/connect-peer` alone to pick from this directory's other sessions: each row
+Or type `/connect-peer` alone to pick from this directory's other top-level sessions
+(subagents are reached by name or id): each row
 shows whether it's live or ended, its turns and last activity, and whether it's already
 a peer. `↑`/`↓` to move, `Enter` to connect, `Esc` to cancel.
 

@@ -116,9 +116,7 @@ pub async fn execute(input: &Value) -> Result<String> {
         .context("could not determine cwd")?
         .display()
         .to_string();
-    run(input, &store, &cwd, &|id| {
-        crate::coding::session_socket_path(id).is_ok_and(|s| crate::core::is_listening(&s))
-    })
+    run(input, &store, &cwd, &crate::coding::is_live)
 }
 
 // Split from `execute` so tests can inject a scratch store, cwd and liveness.

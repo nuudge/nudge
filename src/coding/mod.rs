@@ -308,7 +308,7 @@ pub fn find_session(reference: &str) -> Result<SessionRow> {
         &open_store()?,
         &cwd.display().to_string(),
         reference,
-        |id| session_socket_path(id).is_ok_and(|socket| crate::core::is_listening(&socket)),
+        is_live,
     )
 }
 
@@ -340,6 +340,10 @@ pub(crate) fn resolve_session(
     Ok(found.swap_remove(pick))
 }
 
+pub fn is_live(session_id: &str) -> bool {
+    session_socket_path(session_id).is_ok_and(|socket| crate::core::is_listening(&socket))
+}
+
 pub fn session_socket_path(session_id: &str) -> Result<PathBuf> {
     Ok(run_dir()?.join(format!("{session_id}.sock")))
 }
@@ -356,35 +360,6 @@ pub fn run_dir() -> Result<PathBuf> {
         .create(&dir)
         .with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
-}
-
-pub struct SessionListing {
-    pub id: String,
-    pub name: Option<String>,
-    pub live: bool,
-    pub last_activity: chrono::DateTime<chrono::Utc>,
-    pub turns: i64,
-}
-
-pub fn list_sessions() -> Result<Vec<SessionListing>> {
-    let cwd = std::env::current_dir().context("could not determine cwd")?;
-    let store = open_store()?;
-    store
-        .list_by_cwd(&cwd.display().to_string())?
-        .into_iter()
-        .map(|l| {
-            let last_activity = chrono::DateTime::parse_from_rfc3339(&l.row.last_activity)
-                .with_context(|| format!("invalid last_activity on session {}", l.row.id))?
-                .with_timezone(&chrono::Utc);
-            Ok(SessionListing {
-                live: crate::core::is_listening(&session_socket_path(&l.row.id)?),
-                id: l.row.id,
-                name: l.row.name,
-                last_activity,
-                turns: l.turns,
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]

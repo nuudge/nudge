@@ -33,9 +33,12 @@ pub fn print_log(reference: &str) -> Result<()> {
 pub fn print_sessions() -> Result<()> {
     let cwd = std::env::current_dir().context("could not determine cwd")?;
     let store = coding::open_store()?;
-    let page = catalog::recent(&store, Some(&cwd.display().to_string()), usize::MAX, |id| {
-        coding::session_socket_path(id).is_ok_and(|s| crate::core::is_listening(&s))
-    })?;
+    let page = catalog::recent(
+        &store,
+        Some(&cwd.display().to_string()),
+        usize::MAX,
+        coding::is_live,
+    )?;
     if page.items.is_empty() {
         println!("No saved sessions for this directory.");
         return Ok(());

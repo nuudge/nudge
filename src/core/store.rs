@@ -90,12 +90,6 @@ pub struct SearchHit {
 }
 
 #[derive(Debug, Clone)]
-pub struct SessionListing {
-    pub row: SessionRow,
-    pub turns: i64,
-}
-
-#[derive(Debug, Clone)]
 pub struct CatalogRow {
     pub row: SessionRow,
     pub summary: Option<String>,
@@ -595,32 +589,6 @@ impl SessionStore {
             ))?
             .query_map(args, session_row)?
             .collect()
-    }
-
-    pub fn list_by_cwd(&self, cwd: &str) -> Result<Vec<SessionListing>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT s.id, s.cwd, s.name, s.branch, s.created, s.last_activity,
-                        s.state, s.spawned_by, s.spawn_task,
-                        (SELECT COUNT(*) FROM messages m
-                         WHERE m.session_id = s.id AND m.superseded = 0) AS turns
-                 FROM sessions s
-                 WHERE s.cwd = ?1
-                 ORDER BY s.last_activity DESC",
-            )
-            .context("preparing list query")?;
-        let rows = stmt
-            .query_map(params![cwd], |r| {
-                Ok(SessionListing {
-                    row: session_row(r)?,
-                    turns: r.get(9)?,
-                })
-            })
-            .context("querying sessions by cwd")?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .context("listing sessions")?;
-        Ok(rows)
     }
 
     // Includes superseded rows: this is the forensics view of one session.
@@ -1278,25 +1246,6 @@ mod tests {
             ["new", "old"],
             "this cwd only, newest first"
         );
-    }
-
-    #[test]
-    fn list_by_cwd_scopes_orders_and_counts_live_turns() {
-        let mut s = store();
-        s.insert_session("a", "/proj", None, None).unwrap();
-        s.insert_session("b", "/proj", None, None).unwrap();
-        s.insert_session("c", "/other", None, None).unwrap();
-        s.append_message("a", "user", "{}", None).unwrap();
-        s.append_message("a", "assistant", "{}", None).unwrap();
-        s.mark_superseded_after("a", 0).unwrap();
-        s.append_message("b", "user", "{}", None).unwrap();
-
-        let listings = s.list_by_cwd("/proj").unwrap();
-        assert_eq!(listings.len(), 2);
-        assert_eq!(listings[0].row.id, "b");
-        assert_eq!(listings[0].turns, 1);
-        assert_eq!(listings[1].row.id, "a");
-        assert_eq!(listings[1].turns, 1);
     }
 
     #[test]
