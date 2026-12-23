@@ -33,6 +33,12 @@ pub struct Listing {
     pub note: Option<String>,
 }
 
+// The greeting agent's answer to one message. Phase 5 adds the agent's `ask` candidates
+// (shown in the catalog as suggested) and its `open` action.
+pub struct Reply {
+    pub message: String,
+}
+
 // How the TUI reaches sessions. The front-end names no transport, so the link type is
 // the opener's.
 pub trait Opener {
@@ -40,6 +46,8 @@ pub trait Opener {
     fn open(&self, target: OpenTarget) -> impl Future<Output = Result<Opened<Self::Link>>>;
     // Recent sessions for an empty query, else the matches; with the total available.
     fn find(&self, query: &str) -> impl Future<Output = Result<(Vec<Listing>, usize)>> + 'static;
+    // The greeting's agent pane: one user message, one reply.
+    fn ask(&self, message: String) -> impl Future<Output = Result<Reply>>;
 }
 
 // Dropping a page drops its link, so an owner page's lease closes and its session ends,
@@ -221,8 +229,9 @@ impl<L: SessionHandle> Workspace<L> {
         }
     }
 
-    // What the greeting asked for that needs the opener; the rest is applied here.
-    pub(super) fn take_request(&mut self) -> Option<OpenTarget> {
+    // What the greeting asked for that needs the opener (an open or a message to its
+    // agent); the rest is applied here.
+    pub(super) fn take_request(&mut self) -> Option<Request> {
         if let Some(app) = self.active_app()
             && std::mem::take(&mut app.show_greeting)
         {
@@ -233,7 +242,7 @@ impl<L: SessionHandle> Workspace<L> {
                 self.show(self.page_of(&id));
                 None
             }
-            Request::Open(target) => Some(target),
+            request @ (Request::Open(_) | Request::Ask(_)) => Some(request),
             Request::Back => {
                 if let Some(last) = self.last.filter(|&l| l < self.pages.len()) {
                     self.active = Some(last);
@@ -444,11 +453,11 @@ pub(super) mod tests {
         ws.pages[0].app.auto_scroll = false;
         ws.pages[0].app.scroll = 7;
 
-        ws.greeting.query = "stale".into();
+        ws.greeting.filter.text = "stale".into();
         ws.handle_input(ctrl('t'));
         assert_eq!(ws.active, None, "Ctrl-T shows the greeting");
         assert!(
-            ws.greeting.query.is_empty() && ws.greeting.refilter,
+            ws.greeting.filter.text.is_empty() && ws.greeting.refilter,
             "a fresh, reloaded list"
         );
         let _b = open(&mut ws, "b");
@@ -482,7 +491,10 @@ pub(super) mod tests {
 
         type_text(&mut ws, "x");
         ws.handle_input(key(KeyCode::Esc, KeyModifiers::NONE));
-        assert_eq!(ws.greeting.query, "", "the first Esc clears the filter");
+        assert_eq!(
+            ws.greeting.filter.text, "",
+            "the first Esc clears the filter"
+        );
         assert_eq!(ws.take_request(), None);
         assert_eq!(ws.active, None);
         ws.handle_input(key(KeyCode::Esc, KeyModifiers::NONE));
@@ -542,7 +554,7 @@ pub(super) mod tests {
     async fn the_greeting_quits_on_ctrl_c_and_opens_fresh_on_enter() {
         let mut ws = workspace();
         ws.handle_input(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(ws.take_request(), Some(OpenTarget::Fresh));
+        assert_eq!(ws.take_request(), Some(Request::Open(OpenTarget::Fresh)));
         ws.handle_input(ctrl('c'));
         ws.take_request();
         assert!(ws.quitting());

@@ -21,11 +21,11 @@ use crate::core::{ClientIdentity, SessionHandle};
 
 use super::SPINNER_TICK;
 use super::app::{App, LogEntry};
-use super::greeting::Greeting;
+use super::greeting::{Greeting, Request};
 use super::theme::Theme;
 use super::view::{self, Edited};
 use super::vim;
-use super::workspace::{Listing, Opened, Opener, Workspace};
+use super::workspace::{Listing, Opened, Opener, Reply, Workspace};
 
 pub async fn run<O: Opener>(
     opener: &O,
@@ -66,14 +66,17 @@ async fn run_loop<O: Opener>(
     let mut opening: Option<Pending<'_, Opened<O::Link>>> = None;
     // A newer query replaces the search in flight.
     let mut finding: Option<Pending<'_, (Vec<Listing>, usize)>> = None;
+    let mut asking: Option<Pending<'_, Reply>> = None;
 
     let mut redraw = true;
     loop {
-        if let Some(target) = ws.take_request() {
-            opening = Some(Box::pin(opener.open(target)));
+        match ws.take_request() {
+            Some(Request::Open(target)) => opening = Some(Box::pin(opener.open(target))),
+            Some(Request::Ask(message)) => asking = Some(Box::pin(opener.ask(message))),
+            _ => {}
         }
         if std::mem::take(&mut ws.greeting.refilter) {
-            finding = Some(Box::pin(opener.find(&ws.greeting.query)));
+            finding = Some(Box::pin(opener.find(&ws.greeting.filter.text)));
         }
         ws.apply_transition().await;
 
@@ -138,6 +141,17 @@ async fn run_loop<O: Opener>(
                 }
                 redraw = ws.active.is_none();
             }
+            reply = settled(&mut asking) => {
+                asking = None;
+                match reply {
+                    Ok(reply) => ws.greeting.answered(reply),
+                    Err(e) => {
+                        ws.greeting.asking = false;
+                        ws.greeting.error = Some(format!("{e:#}"));
+                    }
+                }
+                redraw = ws.active.is_none();
+            }
             result = settled(&mut opening) => {
                 opening = None;
                 ws.greeting.opening = None;
@@ -160,7 +174,8 @@ async fn run_loop<O: Opener>(
                 let spinner = match ws.active {
                     Some(i) => (!ws.pages[i].app.status.is_empty())
                         .then_some(&mut ws.pages[i].app.spinner_frame),
-                    None => ws.greeting.opening.is_some().then_some(&mut ws.greeting.spinner_frame),
+                    None => (ws.greeting.opening.is_some() || ws.greeting.asking)
+                        .then_some(&mut ws.greeting.spinner_frame),
                 };
                 match spinner {
                     Some(frame) => *frame = frame.wrapping_add(1),
@@ -320,9 +335,12 @@ mod tests {
         drain_ready(&mut input, &mut ws).await.unwrap();
         assert_eq!(
             ws.take_request(),
-            Some(super::super::workspace::OpenTarget::Fresh)
+            Some(Request::Open(super::super::workspace::OpenTarget::Fresh))
         );
-        assert_eq!(ws.greeting.query, "", "typing waits for the open to start");
+        assert_eq!(
+            ws.greeting.filter.text, "",
+            "typing waits for the open to start"
+        );
     }
 
     #[test]

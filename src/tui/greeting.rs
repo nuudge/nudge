@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
-use ratatui::layout::{Constraint, Layout, Position};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
@@ -8,18 +8,108 @@ use ratatui::widgets::{Block, BorderType, Paragraph};
 use super::SPINNER_FRAMES;
 use super::text::{sanitize_span_text, truncate_chars};
 use super::theme::Theme;
-use super::workspace::{Listing, OpenTarget};
+use super::workspace::{Listing, OpenTarget, Reply};
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Request {
     Open(OpenTarget),
+    Ask(String),
     Back,
     Quit,
 }
 
-// What plain `nudge` opens: Fresh preselected, then recent sessions, filtered by the text
-// box. Runs before any session exists and leaves nothing behind.
+// Typing goes to the focused pane; Tab moves between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Focus {
+    Catalog,
+    Agent,
+}
+
+// Fixed text with a char cursor: the filter and the message box.
+#[derive(Default)]
+pub(super) struct Field {
+    pub(super) text: String,
+    cursor: usize,
+}
+
+impl Field {
+    fn byte(&self, at: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(at)
+            .map_or(self.text.len(), |(b, _)| b)
+    }
+
+    // Returns whether the text changed.
+    fn edit(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Char('u') if ctrl => self.clear(),
+            KeyCode::Char('w') if ctrl => {
+                let before: String = self.text.chars().take(self.cursor).collect();
+                let kept = before
+                    .trim_end()
+                    .rfind(char::is_whitespace)
+                    .map_or(0, |i| before[..=i].chars().count());
+                let (from, to) = (self.byte(kept), self.byte(self.cursor));
+                self.text.replace_range(from..to, "");
+                self.cursor = kept;
+            }
+            KeyCode::Char('a') if ctrl => self.cursor = 0,
+            KeyCode::Char('e') if ctrl => self.cursor = self.text.chars().count(),
+            KeyCode::Char(c) if !ctrl && !alt => self.insert(&c.to_string()),
+            KeyCode::Backspace if self.cursor > 0 => {
+                self.cursor -= 1;
+                let at = self.byte(self.cursor);
+                self.text.remove(at);
+            }
+            KeyCode::Left => {
+                self.cursor = self.cursor.saturating_sub(1);
+                return false;
+            }
+            KeyCode::Right => {
+                self.cursor = (self.cursor + 1).min(self.text.chars().count());
+                return false;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn insert(&mut self, s: &str) {
+        let at = self.byte(self.cursor);
+        self.text.insert_str(at, s);
+        self.cursor += s.chars().count();
+    }
+
+    fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+    }
+
+    fn take(&mut self) -> String {
+        self.cursor = 0;
+        std::mem::take(&mut self.text)
+    }
+
+    // The visible slice of a one-line box `width` wide, and the cursor's column in it.
+    fn view(&self, width: usize) -> (String, u16) {
+        let skip = (self.cursor + 1).saturating_sub(width);
+        let shown = self.text.chars().skip(skip).take(width).collect();
+        (shown, (self.cursor - skip) as u16)
+    }
+}
+
+// What plain `nudge` opens: an agent pane above a catalog pane, which has focus with Fresh
+// preselected. Runs before any session exists and leaves nothing behind.
 pub(super) struct Greeting {
-    pub(super) query: String,
+    pub(super) focus: Focus,
+    pub(super) filter: Field,
+    pub(super) message: Field,
+    // The agent's latest reply.
+    pub(super) reply: Option<String>,
+    pub(super) asking: bool,
     rows: Vec<Listing>,
     total: usize,
     // 0 is Fresh; i + 1 is rows[i].
@@ -31,7 +121,7 @@ pub(super) struct Greeting {
     // What is being opened, while it is.
     pub(super) opening: Option<String>,
     pub(super) error: Option<String>,
-    // Set on a query edit; the run loop refilters once per input batch.
+    // Set on a filter edit; the run loop refilters once per input batch.
     pub(super) refilter: bool,
     pub(super) request: Option<Request>,
     pub(super) spinner_frame: usize,
@@ -41,7 +131,11 @@ pub(super) struct Greeting {
 impl Greeting {
     pub(super) fn new(cwd: String, theme: Theme) -> Self {
         Self {
-            query: String::new(),
+            focus: Focus::Catalog,
+            filter: Field::default(),
+            message: Field::default(),
+            reply: None,
+            asking: false,
             rows: Vec::new(),
             total: 0,
             selected: 0,
@@ -57,19 +151,28 @@ impl Greeting {
         }
     }
 
-    // Each showing starts unfiltered and reloads, so liveness and new sessions are current.
+    // Each showing starts over in the catalog, unfiltered and reloaded, so liveness and new
+    // sessions are current.
     pub(super) fn reset(&mut self) {
-        self.query.clear();
+        self.focus = Focus::Catalog;
+        self.filter.clear();
+        self.message.clear();
+        self.reply = None;
         self.error = None;
         self.refilter = true;
     }
 
     // A query preselects its best match; with none, Fresh stays selected.
     pub(super) fn set_rows(&mut self, rows: Vec<Listing>, total: usize) {
-        self.selected = usize::from(!self.query.trim().is_empty() && !rows.is_empty());
+        self.selected = usize::from(!self.filter.text.trim().is_empty() && !rows.is_empty());
         self.rows = rows;
         self.total = total;
         self.top = 0;
+    }
+
+    pub(super) fn answered(&mut self, reply: Reply) {
+        self.asking = false;
+        self.reply = Some(reply.message);
     }
 
     pub(super) fn selected_target(&self) -> OpenTarget {
@@ -88,6 +191,13 @@ impl Greeting {
         }
     }
 
+    fn focused(&mut self) -> &mut Field {
+        match self.focus {
+            Focus::Catalog => &mut self.filter,
+            Focus::Agent => &mut self.message,
+        }
+    }
+
     pub(super) fn handle_input(&mut self, ev: Event) -> bool {
         match ev {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -95,9 +205,9 @@ impl Greeting {
                 true
             }
             Event::Paste(text) => {
-                self.query
-                    .push_str(&sanitize_span_text(text.lines().next().unwrap_or("")));
-                self.refilter = true;
+                self.focused()
+                    .insert(&sanitize_span_text(text.lines().next().unwrap_or("")));
+                self.refilter |= self.focus == Focus::Catalog;
                 true
             }
             Event::Mouse(m) => match m.kind {
@@ -120,22 +230,30 @@ impl Greeting {
 
     fn handle_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Char('c') if ctrl => self.request = Some(Request::Quit),
-            KeyCode::Char('d') if ctrl && self.query.is_empty() => {
+            KeyCode::Char('d') if ctrl && self.focused().text.is_empty() => {
                 self.request = Some(Request::Quit)
             }
             KeyCode::Char('t') if ctrl => self.request = Some(Request::Back),
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.focus = match self.focus {
+                    Focus::Catalog => Focus::Agent,
+                    Focus::Agent => Focus::Catalog,
+                };
+            }
+            _ => match self.focus {
+                Focus::Catalog => self.catalog_key(key),
+                Focus::Agent => self.agent_key(key),
+            },
+        }
+    }
+
+    fn catalog_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
             KeyCode::Char('p') if ctrl => _ = self.step(-1),
             KeyCode::Char('n') if ctrl => _ = self.step(1),
-            KeyCode::Char('u') if ctrl => self.edit(String::clear),
-            KeyCode::Char('w') if ctrl => self.edit(|q| {
-                let kept = q.trim_end().rfind(char::is_whitespace).map_or(0, |i| i + 1);
-                q.truncate(kept);
-            }),
-            KeyCode::Char(c) if !ctrl && !alt => self.edit(|q| q.push(c)),
-            KeyCode::Backspace => self.edit(|q| _ = q.pop()),
             KeyCode::Up => _ = self.step(-1),
             KeyCode::Down => _ = self.step(1),
             KeyCode::PageUp => _ = self.step(-5),
@@ -145,22 +263,43 @@ impl Greeting {
                 self.opening = Some(self.label());
                 self.request = Some(Request::Open(self.selected_target()));
             }
-            KeyCode::Esc if !self.query.is_empty() => self.edit(String::clear),
+            KeyCode::Esc if !self.filter.text.is_empty() => {
+                self.filter.clear();
+                self.refilter = true;
+            }
             KeyCode::Esc => self.request = Some(Request::Back),
-            _ => {}
+            _ => self.refilter |= self.filter.edit(key),
         }
     }
 
-    fn edit(&mut self, f: impl FnOnce(&mut String)) {
-        f(&mut self.query);
-        self.refilter = true;
+    fn agent_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Enter if !self.asking && !self.message.text.trim().is_empty() => {
+                self.asking = true;
+                self.request = Some(Request::Ask(self.message.take()));
+            }
+            KeyCode::Esc => self.message.clear(),
+            _ => _ = self.message.edit(key),
+        }
+    }
+
+    fn pane(&self, title: &'static str, focus: Focus) -> Block<'static> {
+        let style = if self.focus == focus {
+            self.theme.accent
+        } else {
+            self.theme.border
+        };
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(style)
+            .title(Span::styled(format!(" {title} "), style))
     }
 
     pub(super) fn render(&mut self, f: &mut ratatui::Frame, open: &[String]) {
-        let [title, input, list, footer] = Layout::vertical([
+        let [title, agent, catalog, footer] = Layout::vertical([
             Constraint::Length(1),
-            Constraint::Length(3),
-            Constraint::Min(0),
+            Constraint::Length(4),
+            Constraint::Min(4),
             Constraint::Length(1),
         ])
         .areas(f.area());
@@ -176,33 +315,108 @@ impl Greeting {
             title,
         );
 
-        let box_width = input.width.saturating_sub(2) as usize;
-        let shown = if self.query.is_empty() {
-            Span::styled(
+        let block = self.pane("Ask", Focus::Agent);
+        let inner = block.inner(agent);
+        f.render_widget(block, agent);
+        let [said, typed] =
+            Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
+        let said_line = if self.asking {
+            let spin = SPINNER_FRAMES[self.spinner_frame % SPINNER_FRAMES.len()];
+            Line::styled(format!("{spin} …"), theme.muted)
+        } else if let Some(reply) = &self.reply {
+            Line::raw(truncate_chars(
+                &sanitize_span_text(reply),
+                inner.width as usize,
+            ))
+        } else {
+            Line::styled(
                 truncate_chars(
-                    "type to filter by name, branch, summary or message",
-                    box_width,
+                    "Describe a session to find it, e.g. \"the relay reconnect fix\"",
+                    inner.width as usize,
                 ),
                 theme.hint,
             )
-        } else {
-            // Keep the tail, where the cursor is.
-            let n = self.query.chars().count();
-            Span::raw(
-                self.query
-                    .chars()
-                    .skip((n + 1).saturating_sub(box_width))
-                    .collect::<String>(),
-            )
         };
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(theme.border)
-            .title(Span::styled(" find a session ", theme.muted));
-        f.render_widget(Paragraph::new(Line::from(shown)).block(block), input);
-        let typed = self.query.chars().count().min(box_width.saturating_sub(1)) as u16;
-        f.set_cursor_position(Position::new(input.x + 1 + typed, input.y + 1));
+        f.render_widget(Paragraph::new(said_line), said);
+        let message_cursor = self.input_line(f, typed, "> ", Focus::Agent);
 
+        let block = self.pane("Sessions", Focus::Catalog);
+        let inner = block.inner(catalog);
+        f.render_widget(block, catalog);
+        let [list, filter] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+        self.render_list(f, list, open);
+        let filter_cursor = self.input_line(f, filter, "/ ", Focus::Catalog);
+        f.set_cursor_position(match self.focus {
+            Focus::Agent => message_cursor,
+            Focus::Catalog => filter_cursor,
+        });
+
+        let theme = &self.theme;
+        let status = if let Some(label) = &self.opening {
+            let spin = SPINNER_FRAMES[self.spinner_frame % SPINNER_FRAMES.len()];
+            Line::styled(
+                truncate_chars(&format!(" {spin} opening {label}…"), width),
+                theme.muted,
+            )
+        } else if let Some(e) = &self.error {
+            Line::styled(
+                truncate_chars(&format!(" {}", sanitize_span_text(e)), width),
+                theme.error,
+            )
+        } else {
+            let count = if self.total > self.rows.len() {
+                format!("{} of {} ", self.rows.len(), self.total)
+            } else {
+                String::new()
+            };
+            let hint = match self.focus {
+                Focus::Catalog => " ↑↓ select · Enter open · Tab ask · Esc back · Ctrl-C quit",
+                Focus::Agent => " Enter send · Tab sessions · Esc clear · Ctrl-C quit",
+            };
+            let room = width.saturating_sub(count.chars().count());
+            let hint = truncate_chars(hint, room);
+            let pad = room.saturating_sub(hint.chars().count());
+            Line::from(vec![
+                Span::styled(hint, theme.keys),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(count, theme.muted),
+            ])
+        };
+        f.render_widget(Paragraph::new(status), footer);
+    }
+
+    // Draws a prompt and its field; returns where the cursor goes when the pane has focus.
+    fn input_line(
+        &self,
+        f: &mut ratatui::Frame,
+        area: Rect,
+        prompt: &'static str,
+        pane: Focus,
+    ) -> Position {
+        let field = match pane {
+            Focus::Catalog => &self.filter,
+            Focus::Agent => &self.message,
+        };
+        let room = (area.width as usize).saturating_sub(prompt.len());
+        let (shown, col) = field.view(room);
+        let style = if self.focus == pane {
+            self.theme.accent
+        } else {
+            self.theme.muted
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(prompt, style),
+                Span::raw(shown),
+            ])),
+            area,
+        );
+        Position::new(area.x + prompt.len() as u16 + col, area.y)
+    }
+
+    fn render_list(&mut self, f: &mut ratatui::Frame, list: Rect, open: &[String]) {
+        let width = list.width as usize;
         let visible = (list.height as usize / 2).max(1);
         if self.selected < self.top {
             self.top = self.selected;
@@ -225,7 +439,7 @@ impl Greeting {
                         width,
                         now,
                         self.home.as_deref(),
-                        theme,
+                        &self.theme,
                     )
                 }
             };
@@ -234,42 +448,13 @@ impl Greeting {
                 break;
             }
         }
-        if self.rows.is_empty() && !self.query.trim().is_empty() {
+        if self.rows.is_empty() && !self.filter.text.trim().is_empty() {
             lines.push(Line::styled(
                 truncate_chars("  no session matches; Enter starts a new one", width),
-                theme.muted,
+                self.theme.muted,
             ));
         }
         f.render_widget(Paragraph::new(lines), list);
-
-        let status = if let Some(label) = &self.opening {
-            let spin = SPINNER_FRAMES[self.spinner_frame % SPINNER_FRAMES.len()];
-            Line::styled(
-                truncate_chars(&format!(" {spin} opening {label}…"), width),
-                theme.muted,
-            )
-        } else if let Some(e) = &self.error {
-            Line::styled(
-                truncate_chars(&format!(" {}", sanitize_span_text(e)), width),
-                theme.error,
-            )
-        } else {
-            let count = if self.total > self.rows.len() {
-                format!("{} of {} ", self.rows.len(), self.total)
-            } else {
-                String::new()
-            };
-            let hint = " ↑↓ select · Enter open · Esc back · Ctrl-C quit";
-            let room = width.saturating_sub(count.chars().count());
-            let hint = truncate_chars(hint, room);
-            let pad = room.saturating_sub(hint.chars().count());
-            Line::from(vec![
-                Span::styled(hint, theme.keys),
-                Span::raw(" ".repeat(pad)),
-                Span::styled(count, theme.muted),
-            ])
-        };
-        f.render_widget(Paragraph::new(status), footer);
     }
 
     fn fresh_lines(&self, selected: bool, width: usize) -> [Line<'static>; 2] {
@@ -494,16 +679,72 @@ mod tests {
             press(&mut g, KeyCode::Char(c));
         }
         assert!(g.refilter);
-        assert_eq!(g.query, "relay");
+        assert_eq!(g.filter.text, "relay");
         g.set_rows(vec![listing("0e1b8a08-aaaa", Some("relay-fix"), true)], 1);
         assert_eq!(g.selected, 1, "the top match, not Fresh");
         g.set_rows(Vec::new(), 0);
         assert_eq!(g.selected, 0, "nothing matched: Fresh");
         press(&mut g, KeyCode::Esc);
-        assert_eq!(g.query, "", "Esc clears the filter first");
+        assert_eq!(g.filter.text, "", "Esc clears the filter first");
         assert!(g.request.is_none());
         press(&mut g, KeyCode::Esc);
         assert!(matches!(g.request, Some(Request::Back)));
+    }
+
+    fn typed(g: &mut Greeting, text: &str) {
+        for c in text.chars() {
+            press(g, KeyCode::Char(c));
+        }
+    }
+
+    #[test]
+    fn the_catalog_has_focus_first_and_tab_moves_typing_to_the_agent() {
+        let mut g = greeting();
+        assert_eq!(g.focus, Focus::Catalog);
+        press(&mut g, KeyCode::Tab);
+        assert_eq!(g.focus, Focus::Agent);
+        g.refilter = false;
+        typed(&mut g, "the relay fix");
+        assert_eq!(g.message.text, "the relay fix");
+        assert!(
+            g.filter.text.is_empty() && !g.refilter,
+            "the agent's text doesn't filter"
+        );
+        press(&mut g, KeyCode::Left);
+        press(&mut g, KeyCode::Backspace);
+        assert_eq!(g.message.text, "the relay fx");
+        press(&mut g, KeyCode::Tab);
+        assert_eq!(g.focus, Focus::Catalog);
+        typed(&mut g, "x");
+        assert_eq!(g.filter.text, "x");
+        assert_eq!(g.message.text, "the relay fx", "the draft survives a Tab");
+    }
+
+    #[test]
+    fn enter_in_the_agent_pane_sends_the_message_and_shows_the_reply() {
+        let mut g = greeting();
+        press(&mut g, KeyCode::Tab);
+        press(&mut g, KeyCode::Enter);
+        assert_eq!(g.request, None, "nothing to send");
+        typed(&mut g, "find it");
+        press(&mut g, KeyCode::Enter);
+        assert_eq!(g.request, Some(Request::Ask("find it".into())));
+        assert!(g.message.text.is_empty() && g.asking);
+        g.answered(Reply {
+            message: "not yet".into(),
+        });
+        assert_eq!(g.reply.as_deref(), Some("not yet"));
+        assert!(!g.asking);
+    }
+
+    #[test]
+    fn esc_clears_the_message_in_the_agent_pane() {
+        let mut g = greeting();
+        press(&mut g, KeyCode::Tab);
+        typed(&mut g, "draft");
+        press(&mut g, KeyCode::Esc);
+        assert!(g.message.text.is_empty());
+        assert_eq!(g.request, None, "Esc in the agent pane never leaves");
     }
 
     #[test]
@@ -528,7 +769,16 @@ mod tests {
             );
             assert!(text.contains("5m ago · open"), "{text}");
             assert!(text.contains("2 of 9"), "{text}");
+            assert!(text.contains("Ask") && text.contains("Sessions"), "{text}");
+            assert!(text.contains("> ") && text.contains("/ "), "{text}");
             if width == 80 {
+                assert!(rows[2].starts_with("│Describe a session"), "{text}");
+                assert!(rows[3].starts_with("│> "), "the message line:\n{text}");
+                assert!(
+                    rows[21].starts_with("│/ "),
+                    "the filter closes the pane:\n{text}"
+                );
+                assert!(rows[23].contains("Ctrl-C quit"), "{text}");
                 assert!(text.contains("● relay-fix"), "{text}");
                 assert!(text.contains("○ 77777777"), "{text}");
                 assert!(

@@ -16,7 +16,7 @@ mod workspace;
 pub use app::UiConfig;
 pub use run::run;
 pub use theme::Theme;
-pub use workspace::{Listing, OpenTarget, Opened, Opener};
+pub use workspace::{Listing, OpenTarget, Opened, Opener, Reply};
 
 const EXPANDED_MAX_LINES: usize = 200;
 const MAX_INPUT_LINES: usize = 8;

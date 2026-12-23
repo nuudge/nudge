@@ -14,11 +14,13 @@ use crate::core::{ClientIdentity, Controller, SessionHandle, is_listening};
 use crate::transport::client::{Lease, OwnerHandle};
 use crate::transport::spawner::{HostMode, ThinkingMode};
 use crate::transport::{Pairing, PairingCodes, RelayClient, SocketClient};
-use crate::tui::{self, Listing, OpenTarget, Opened, Opener};
+use crate::tui::{self, Listing, OpenTarget, Opened, Opener, Reply};
 
 // Covers the host's shutdown after the lease closes, so a prompt `--resume` finds it gone.
 const EXIT_WAIT: Duration = Duration::from_secs(10);
 const GREETING_ROWS: usize = 50;
+// Until phase 5's describe-to-find agent (#183).
+const AGENT_STUB: &str = "The greeting agent is not available yet.";
 
 // Plain `nudge` opens the greeting; a flag that names what to open skips it. Each session
 // this TUI starts it owns: the spawner runs its host, and holding the lease keeps it up. A
@@ -315,6 +317,12 @@ impl Opener for ClientOpener {
     fn open(&self, target: OpenTarget) -> impl Future<Output = Result<Opened<Link>>> {
         let options = StartOptions::default();
         async move { self.open_with(target, &options).await }
+    }
+
+    fn ask(&self, _message: String) -> impl Future<Output = Result<Reply>> {
+        std::future::ready(Ok(Reply {
+            message: AGENT_STUB.into(),
+        }))
     }
 
     // Off the UI thread: a transcript search over a large store takes a noticeable while.

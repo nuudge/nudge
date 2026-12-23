@@ -1280,7 +1280,7 @@ const KEYS: [(&str, &str); 10] = [
     ("Tab", "focus the next subagent panel"),
     (
         "Ctrl-T",
-        "the session list, as /sessions; Esc there comes back",
+        "the greeting, as /sessions: Tab moves between its Ask and Sessions panes, Esc comes back",
     ),
     ("Ctrl-C", "quit"),
     ("Ctrl-D", "quit, when the message box is empty"),
