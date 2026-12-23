@@ -1,4 +1,3 @@
-pub mod attach;
 pub mod client;
 mod daemon;
 mod local_peer;

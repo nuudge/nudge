@@ -473,6 +473,7 @@ impl App {
             }
             Some("/view") => self.view_requested = true,
             Some("/help") => self.help_open = true,
+            Some("/sessions") => self.show_greeting = true,
             Some("/vim") => self.toggle_vim(),
             _ => {
                 self.auto_scroll = true;
@@ -651,8 +652,12 @@ pub(super) mod tests {
     use super::*;
 
     pub(in crate::tui) fn test_app() -> App {
-        App::new(UiConfig {
-            session_id: "s".into(),
+        App::new(test_cfg("s"))
+    }
+
+    pub(in crate::tui) fn test_cfg(session_id: &str) -> UiConfig {
+        UiConfig {
+            session_id: session_id.into(),
             session_name: None,
             auto: false,
             yolo: false,
@@ -671,7 +676,7 @@ pub(super) mod tests {
             save_input_mode: |_| Ok(()),
             splash: false,
             theme: super::super::theme::Theme::builtin(true),
-        })
+        }
     }
 
     fn press(code: KeyCode) -> KeyEvent {
@@ -1021,12 +1026,13 @@ pub(super) mod tests {
         assert!(app.help_open);
         assert!(rx.try_recv().is_err(), "/help is local");
 
-        let text = render_rows(&mut app, 50).join("\n");
+        let text = render_rows(&mut app, 60).join("\n");
         for command in app.commands.iter().map(|c| c.name.as_str()).chain([
             "/model",
             "/background, /bg",
             "/view",
             "/vim",
+            "/sessions",
             "/help",
         ]) {
             assert!(text.contains(command), "{command} missing:\n{text}");
@@ -1037,6 +1043,7 @@ pub(super) mod tests {
             "Ctrl-O",
             "Ctrl-G",
             "Ctrl-S",
+            "Ctrl-T",
             "Alt-↑ / Alt-↓",
             "PgUp / PgDn",
             "Esc close",
@@ -1478,7 +1485,7 @@ pub(super) mod tests {
         assert_eq!(app.scroll, 5);
 
         let (tx, _rx) = mpsc::channel(4);
-        submit(&mut app, "/sessions", &tx);
+        submit(&mut app, "/peers", &tx);
         assert!(app.auto_scroll);
     }
 

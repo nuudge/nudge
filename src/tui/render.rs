@@ -1245,7 +1245,7 @@ const TIPS: [(&str, &str); 6] = [
 ];
 
 // Handled by the TUI itself; everything else in /help comes from the daemon's catalog.
-const LOCAL_COMMANDS: [(&str, &str); 6] = [
+const LOCAL_COMMANDS: [(&str, &str); 7] = [
     (
         "/model",
         "pick a model from a list; /model <id> switches directly",
@@ -1256,11 +1256,15 @@ const LOCAL_COMMANDS: [(&str, &str); 6] = [
     ),
     ("/view", "open the conversation in your editor"),
     ("/vim", "switch between vim and standard input (remembered)"),
+    (
+        "/sessions",
+        "the session list: start or open another session, this one stays open",
+    ),
     ("/help", "this list"),
     ("exit", "quit"),
 ];
 
-const KEYS: [(&str, &str); 9] = [
+const KEYS: [(&str, &str); 10] = [
     ("Ctrl-O", "expand or collapse tool output and thinking"),
     ("Ctrl-G", "open the conversation in your editor"),
     ("Ctrl-S", "show or hide the session card"),
@@ -1274,6 +1278,10 @@ const KEYS: [(&str, &str); 9] = [
     ),
     ("Ctrl-P", "show or hide the subagent activity panels"),
     ("Tab", "focus the next subagent panel"),
+    (
+        "Ctrl-T",
+        "the session list, as /sessions; Esc there comes back",
+    ),
     ("Ctrl-C", "quit"),
     ("Ctrl-D", "quit, when the message box is empty"),
 ];

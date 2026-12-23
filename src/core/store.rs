@@ -43,6 +43,24 @@ impl SessionState {
     }
 }
 
+// A catalog listing of one top-level session (`coding::catalog`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionCard {
+    pub id: String,
+    pub name: Option<String>,
+    /// The last branch the session's cwd was seen on.
+    pub branch: Option<String>,
+    pub cwd: String,
+    pub last_activity: String,
+    pub turns: i64,
+    pub state: SessionState,
+    pub live: bool,
+    pub summary: Option<String>,
+    pub first_prompt: Option<String>,
+    // Every session spawned beneath this one, at any depth.
+    pub children: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
     Standard,

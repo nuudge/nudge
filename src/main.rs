@@ -53,11 +53,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
         return sessions::print_log(reference);
     }
 
-    if let Some(target) = &cli.attach {
-        return run::attach::run(target, &cli).await;
-    }
-
-    // The interactive TUI is a client: the spawner starts its host, started on first use.
+    // The interactive TUI is a client: the spawner starts its hosts, started on first use.
     if !cli.daemon && !cli.owned && !cli.print_prompt {
         return run::client::run(cli).await;
     }

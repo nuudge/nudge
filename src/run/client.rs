@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use std::cell::RefCell;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -7,124 +8,341 @@ use tracing::warn;
 use super::{local_identity, peer_name, spawner};
 use crate::cli::{Cli, Thinking};
 use crate::coding;
-use crate::core::store::SessionRow;
-use crate::core::{ClientIdentity, Controller, is_listening};
-use crate::transport::SocketClient;
-use crate::transport::client::Lease;
+use crate::coding::catalog;
+use crate::core::store::{SessionRow, SessionStore};
+use crate::core::{ClientIdentity, Controller, SessionHandle, is_listening};
+use crate::transport::client::{Lease, OwnerHandle};
 use crate::transport::spawner::{HostMode, ThinkingMode};
-use crate::tui;
+use crate::transport::{Pairing, PairingCodes, RelayClient, SocketClient};
+use crate::tui::{self, Listing, OpenTarget, Opened, Opener};
 
 // Covers the host's shutdown after the lease closes, so a prompt `--resume` finds it gone.
 const EXIT_WAIT: Duration = Duration::from_secs(10);
+const GREETING_ROWS: usize = 50;
 
-// Plain `nudge`: the spawner starts the session's host in this cwd with this env, and
-// this process is its owner. Holding the lease is what keeps the session up. A session
-// that is already running is joined as a guest instead. A resumed session from another
+// Plain `nudge` opens the greeting; a flag that names what to open skips it. Each session
+// this TUI starts it owns: the spawner runs its host, and holding the lease keeps it up. A
+// session that is already running is joined as a guest instead. A session from another
 // directory is started there, with the environment the user's login shell gives it.
 pub async fn run(cli: Cli) -> Result<()> {
-    let cwd = std::env::current_dir().context("could not determine cwd")?;
-    let resumed = cli
-        .resume
-        .as_deref()
-        .map(coding::resume_target)
-        .transpose()?;
-    let elsewhere = resumed.as_ref().and_then(|row| other_dir(row, &cwd));
-    if elsewhere.is_none() {
-        // The host reads this same environment. Everything that can fail runs before a
-        // new session's row exists, so a failed start leaves none behind.
-        crate::config::Config::from_env()?;
-    }
-    let spawner = spawner::connect().await?;
-    let row = match resumed {
-        Some(row) => row,
-        None => coding::create_session()?,
-    };
-    let socket = coding::session_socket_path(&row.id)?;
-    let mut args = vec!["--owned".to_string(), "--resume".into(), row.id.clone()];
-    if let Some(thinking) = &cli.thinking {
-        args.extend(["--thinking".into(), thinking.as_display()]);
-    }
-    if let Some(target) = &cli.connect {
-        args.extend(["--connect".into(), target.clone()]);
-    }
-    let host = HostMode::Owned {
-        thinking: cli.thinking.as_ref().map(|t| match t {
-            Thinking::Summarized => ThinkingMode::Summarized,
-            Thinking::Omitted => ThinkingMode::Omitted,
+    let opener = ClientOpener::new()?;
+    let direct = match (&cli.attach, &cli.resume) {
+        (Some(code), _) => Some(OpenTarget::Pairing(code.clone())),
+        (None, Some(reference)) => Some(OpenTarget::Resume {
+            id: reference.clone(),
         }),
-        connect: cli.connect.clone(),
+        (None, None) if cli.thinking.is_some() || cli.connect.is_some() => Some(OpenTarget::Fresh),
+        (None, None) => None,
     };
-    let start_options: Vec<&str> = [
-        cli.thinking.is_some().then_some("--thinking"),
-        cli.connect.is_some().then_some("--connect"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    let label = super::local_peer::label(&row);
-    let client = SocketClient::new(socket.clone());
-    let who = local_identity();
-    let mut first_conn = Some(spawner);
-    let (seat, controller) = take_seat(&client, &who, &label, &start_options, || {
-        let conn = first_conn.take();
-        let (args, host) = (args.clone(), host.clone());
-        let (cwd, socket, label, elsewhere) = (&cwd, &socket, &label, &elsewhere);
-        let id = &row.id;
-        async move {
-            let conn = match conn {
-                Some(conn) => conn,
-                None => spawner::connect().await?,
-            };
-            let ensured = match elsewhere {
-                None => spawner::ensure_session(conn, args, cwd, socket).await,
-                Some(dir) => spawner::ensure_in_dir(conn, id, dir, host).await,
-            }
-            .with_context(|| format!("starting session {label}"))?;
-            Ok((ensured.started, ensured))
+    let first = match direct {
+        // Before the TUI owns the screen, so a failure prints its cause.
+        Some(target) => Some(opener.open_with(target, &StartOptions::from(&cli)).await?),
+        None => {
+            // Warm the spawner while the user picks, so Fresh costs what it does without
+            // the greeting. A failure resurfaces from the open, which reports it.
+            tokio::spawn(async {
+                let _ = spawner::connect().await;
+            });
+            None
         }
-    })
-    .await?;
-    let codes = match &seat {
-        Seat::Owner(lease) => lease.codes.clone(),
-        Seat::Guest => None,
     };
-    // Placeholders: the host's SessionInfo and Capabilities, replayed first on attach,
-    // fill in the model, modes and model list.
-    let ui_cfg = tui::UiConfig {
-        session_id: row.id.clone(),
-        session_name: row.name.clone(),
-        auto: false,
-        yolo: false,
-        model: crate::config::default_model(),
-        thinking_display: crate::config::resolve_thinking(cli.thinking.as_ref())?,
-        pairing_qr: codes.as_ref().map(|c| c.qr.clone()),
-        pairing_code: codes.as_ref().map(|c| c.code.clone()),
-        pairing_qr_watch: codes.as_ref().map(|c| c.qr_watch.clone()),
-        pairing_code_watch: codes.as_ref().map(|c| c.code_watch.clone()),
-        pairing_qr_agent: codes.as_ref().map(|c| c.qr_agent.clone()),
-        pairing_code_agent: codes.as_ref().map(|c| c.code_agent.clone()),
-        is_owner: matches!(seat, Seat::Owner(_)),
-        user_name: who.name.clone(),
-        models: Vec::new(),
-        input_mode: coding::input_mode()?,
-        save_input_mode: coding::set_input_mode,
-        splash: cli.resume.is_none(),
-        theme: tui::Theme::load(crate::config::theme_mode()?)?,
-    };
-    let result = match seat {
-        Seat::Owner(lease) => {
-            let result = tui::run(&lease.handle, ui_cfg, who, controller, Some(lease.status)).await;
-            drop(lease.handle);
-            let deadline = tokio::time::Instant::now() + EXIT_WAIT;
-            while is_listening(&socket) && tokio::time::Instant::now() < deadline {
+    let cwd = opener.cwd.display().to_string();
+    let theme = tui::Theme::load(crate::config::theme_mode()?)?;
+    let result = tui::run(&opener, opener.who.clone(), first, cwd, theme).await;
+    opener.leave().await;
+    result
+}
+
+// What a CLI flag asks of the session it starts; the greeting starts sessions plainly.
+#[derive(Default)]
+struct StartOptions {
+    thinking: Option<Thinking>,
+    connect: Option<String>,
+}
+
+impl From<&Cli> for StartOptions {
+    fn from(cli: &Cli) -> Self {
+        Self {
+            thinking: cli.thinking.clone(),
+            connect: cli.connect.clone(),
+        }
+    }
+}
+
+// How a page reaches its session.
+pub enum Link {
+    // Dropping it closes the lease, which ends the session.
+    Owner(OwnerHandle),
+    // Holds no lease: leaving detaches, and the session keeps running under whoever owns
+    // or supervises it.
+    Guest(SocketClient),
+    Relay(RelayClient),
+}
+
+impl SessionHandle for Link {
+    async fn attach(&self, who: ClientIdentity) -> Option<Controller> {
+        match self {
+            Link::Owner(h) => h.attach(who).await,
+            Link::Guest(c) => c.attach(who).await,
+            Link::Relay(c) => c.attach(who).await,
+        }
+    }
+
+    fn detach(&self) {
+        match self {
+            Link::Owner(h) => h.detach(),
+            Link::Guest(c) => c.detach(),
+            Link::Relay(c) => c.detach(),
+        }
+    }
+}
+
+struct Visit {
+    id: String,
+    socket: PathBuf,
+    owner: bool,
+    elsewhere: bool,
+}
+
+pub struct ClientOpener {
+    cwd: PathBuf,
+    who: ClientIdentity,
+    // For the exit hints, in open order.
+    visits: RefCell<Vec<Visit>>,
+}
+
+impl ClientOpener {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            cwd: std::env::current_dir().context("could not determine cwd")?,
+            who: local_identity(),
+            visits: RefCell::new(Vec::new()),
+        })
+    }
+
+    async fn open_with(&self, target: OpenTarget, options: &StartOptions) -> Result<Opened<Link>> {
+        match target {
+            OpenTarget::Pairing(code) => self.open_relay(&code, options).await,
+            OpenTarget::Fresh => self.open_local(None, options).await,
+            OpenTarget::Resume { id } => {
+                let row = coding::resume_target(&id)?;
+                self.open_local(Some(row), options).await
+            }
+        }
+    }
+
+    async fn open_local(
+        &self,
+        resumed: Option<SessionRow>,
+        options: &StartOptions,
+    ) -> Result<Opened<Link>> {
+        let cwd = &self.cwd;
+        let elsewhere = resumed.as_ref().and_then(|row| other_dir(row, cwd));
+        if elsewhere.is_none() {
+            // The host reads this same environment. Everything that can fail runs before a
+            // new session's row exists, so a failed start leaves none behind.
+            crate::config::Config::from_env()?;
+        }
+        let spawner = spawner::connect().await?;
+        let fresh = resumed.is_none();
+        let row = match resumed {
+            Some(row) => row,
+            None => coding::create_session()?,
+        };
+        let socket = coding::session_socket_path(&row.id)?;
+        let mut args = vec!["--owned".to_string(), "--resume".into(), row.id.clone()];
+        if let Some(thinking) = &options.thinking {
+            args.extend(["--thinking".into(), thinking.as_display()]);
+        }
+        if let Some(target) = &options.connect {
+            args.extend(["--connect".into(), target.clone()]);
+        }
+        let host = HostMode::Owned {
+            thinking: options.thinking.as_ref().map(|t| match t {
+                Thinking::Summarized => ThinkingMode::Summarized,
+                Thinking::Omitted => ThinkingMode::Omitted,
+            }),
+            connect: options.connect.clone(),
+        };
+        let start_options: Vec<&str> = [
+            options.thinking.is_some().then_some("--thinking"),
+            options.connect.is_some().then_some("--connect"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let label = super::local_peer::label(&row);
+        let client = SocketClient::new(socket.clone());
+        let mut first_conn = Some(spawner);
+        let (lease, controller) = take_seat(&client, &self.who, &label, &start_options, || {
+            let conn = first_conn.take();
+            let (args, host) = (args.clone(), host.clone());
+            let (socket, label, elsewhere) = (&socket, &label, &elsewhere);
+            let id = &row.id;
+            async move {
+                let conn = match conn {
+                    Some(conn) => conn,
+                    None => spawner::connect().await?,
+                };
+                let ensured = match elsewhere {
+                    None => spawner::ensure_session(conn, args, cwd, socket).await,
+                    Some(dir) => spawner::ensure_in_dir(conn, id, dir, host).await,
+                }
+                .with_context(|| format!("starting session {label}"))?;
+                Ok((ensured.started, ensured))
+            }
+        })
+        .await?;
+        let (link, codes, handoff) = match lease {
+            Some(Lease {
+                codes,
+                status,
+                handle,
+            }) => (Link::Owner(handle), codes, Some(status)),
+            None => (Link::Guest(client), None, None),
+        };
+        self.visits.borrow_mut().push(Visit {
+            id: row.id.clone(),
+            socket,
+            owner: matches!(link, Link::Owner(_)),
+            elsewhere: elsewhere.is_some(),
+        });
+        let mut cfg = self.ui_config(row.id.clone(), options, codes)?;
+        cfg.session_name = row.name.clone();
+        cfg.is_owner = matches!(link, Link::Owner(_));
+        cfg.splash = fresh;
+        Ok(Opened {
+            cfg,
+            link,
+            controller,
+            handoff,
+        })
+    }
+
+    // A guest TUI on a remote session, by the pairing code from its host's QR. A session on
+    // this machine opens with `--resume`, which also starts an ended one.
+    async fn open_relay(&self, code: &str, options: &StartOptions) -> Result<Opened<Link>> {
+        anyhow::ensure!(
+            Pairing::is_code(code),
+            "--attach takes a pairing code; open a session on this machine with nudge --resume {code}"
+        );
+        let pairing = Pairing::decode(code)?;
+        let client = RelayClient::new(pairing.client_dial_url(), pairing.cipher);
+        // `connect` rather than the silent `SessionHandle::attach`, so a connection failure
+        // surfaces its cause.
+        let controller = client
+            .connect(None, self.who.clone())
+            .await?
+            .context("could not attach: the relay session has ended")?;
+        // The host's SessionInfo, replayed first on attach, fills in the real session id.
+        let cfg = self.ui_config("(connecting…)".into(), options, None)?;
+        Ok(Opened {
+            cfg,
+            link: Link::Relay(client),
+            controller,
+            handoff: None,
+        })
+    }
+
+    // Placeholders: the host's SessionInfo and Capabilities, replayed first on attach, fill
+    // in the model, modes and model list.
+    fn ui_config(
+        &self,
+        session_id: String,
+        options: &StartOptions,
+        codes: Option<PairingCodes>,
+    ) -> Result<tui::UiConfig> {
+        Ok(tui::UiConfig {
+            session_id,
+            session_name: None,
+            auto: false,
+            yolo: false,
+            model: crate::config::default_model(),
+            thinking_display: crate::config::resolve_thinking(options.thinking.as_ref())?,
+            pairing_qr: codes.as_ref().map(|c| c.qr.clone()),
+            pairing_code: codes.as_ref().map(|c| c.code.clone()),
+            pairing_qr_watch: codes.as_ref().map(|c| c.qr_watch.clone()),
+            pairing_code_watch: codes.as_ref().map(|c| c.code_watch.clone()),
+            pairing_qr_agent: codes.as_ref().map(|c| c.qr_agent.clone()),
+            pairing_code_agent: codes.as_ref().map(|c| c.code_agent.clone()),
+            is_owner: false,
+            user_name: self.who.name.clone(),
+            models: Vec::new(),
+            input_mode: coding::input_mode()?,
+            save_input_mode: coding::set_input_mode,
+            splash: false,
+            theme: tui::Theme::load(crate::config::theme_mode()?)?,
+        })
+    }
+
+    // After the TUI has dropped every page: owned sessions are ending, so wait for them
+    // before saying how to resume each.
+    async fn leave(&self) {
+        let mut visits = self.visits.take();
+        let mut seen = std::collections::HashSet::new();
+        visits.reverse();
+        visits.retain(|v| seen.insert(v.id.clone()));
+        visits.reverse();
+        let deadline = tokio::time::Instant::now() + EXIT_WAIT;
+        for v in visits.iter().filter(|v| v.owner) {
+            while is_listening(&v.socket) && tokio::time::Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            result
         }
-        Seat::Guest => tui::run(&client, ui_cfg, who, controller, None).await,
-    };
-    print_resume_hint(&row.id, is_listening(&socket), elsewhere.is_some());
-    result
+        for v in &visits {
+            print_resume_hint(&v.id, is_listening(&v.socket), v.elsewhere);
+        }
+    }
+}
+
+impl Opener for ClientOpener {
+    type Link = Link;
+
+    fn open(&self, target: OpenTarget) -> impl Future<Output = Result<Opened<Link>>> {
+        let options = StartOptions::default();
+        async move { self.open_with(target, &options).await }
+    }
+
+    fn find(&self, query: &str) -> Result<(Vec<Listing>, usize)> {
+        listings(&coding::open_store()?, query, coding::is_live)
+    }
+}
+
+// Global, top-level sessions: recent ones for an empty query, else catalog matches.
+fn listings(
+    store: &SessionStore,
+    query: &str,
+    live: impl Fn(&str) -> bool,
+) -> Result<(Vec<Listing>, usize)> {
+    if query.trim().is_empty() {
+        let page = catalog::recent(store, None, GREETING_ROWS, live)?;
+        let rows = page
+            .items
+            .into_iter()
+            .map(|card| Listing { card, note: None })
+            .collect();
+        return Ok((rows, page.total));
+    }
+    let page = catalog::search(store, query, None, GREETING_ROWS, live)?;
+    let rows = page
+        .items
+        .into_iter()
+        .map(|hit| {
+            let via = hit
+                .via
+                .map(|c| format!("via child {}: ", peer_name(c.name.as_deref(), &c.id)));
+            let note = match (via, hit.excerpt) {
+                (via, Some(e)) => Some(format!("{}{}", via.unwrap_or_default(), e.text)),
+                (Some(via), None) => Some(via.trim_end_matches(": ").to_string()),
+                (None, None) => None,
+            };
+            Listing {
+                card: hit.card,
+                note,
+            }
+        })
+        .collect();
+    Ok((rows, page.total))
 }
 
 // The session's own directory when it isn't `cwd`: this process's environment describes
@@ -136,15 +354,9 @@ fn other_dir(row: &SessionRow, cwd: &Path) -> Option<PathBuf> {
 const SEAT_TRIES: usize = 3;
 const SEAT_RETRY_DELAY: Duration = Duration::from_millis(200);
 
-enum Seat {
-    Owner(Lease),
-    // Holds no lease: leaving detaches, and the session keeps running under whoever
-    // owns or supervises it.
-    Guest,
-}
-
 // `ensure` has the session running and reports whether this call started it; its guard
-// holds the spawner slot until the seat is taken. A session that ends between the answer
+// holds the spawner slot until the seat is taken: the lease when this call started the
+// session, none as a guest. A session that ends between the answer
 // and the guest attach (a lingering subagent exiting) goes back through `ensure`, which
 // starts it again with this caller as owner. `start_options` configure a host as it
 // starts, so a running session given any is refused rather than joined.
@@ -154,7 +366,7 @@ async fn take_seat<G, F, Fut>(
     label: &str,
     start_options: &[&str],
     mut ensure: F,
-) -> Result<(Seat, Controller)>
+) -> Result<(Option<Lease>, Controller)>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<(bool, G)>>,
@@ -172,7 +384,7 @@ where
                 .connect(None, who.clone())
                 .await?
                 .with_context(|| format!("session {label} ended while starting"))?;
-            return Ok((Seat::Owner(lease), controller));
+            return Ok((Some(lease), controller));
         }
         if !start_options.is_empty() {
             let verb = if start_options.len() == 1 {
@@ -186,7 +398,7 @@ where
             );
         }
         match client.connect(None, who.clone()).await {
-            Ok(Some(controller)) => return Ok((Seat::Guest, controller)),
+            Ok(Some(controller)) => return Ok((None, controller)),
             Ok(None) => last_error = Some(anyhow::anyhow!("it refused the attach")),
             Err(e) => last_error = Some(e),
         }
@@ -303,7 +515,7 @@ mod tests {
         let (seat, guest) = take_seat(&client, &who, "s", &[], || ready(false))
             .await
             .unwrap();
-        assert!(matches!(seat, Seat::Guest));
+        assert!(seat.is_none(), "joined as a guest");
         assert!(
             host.claimed.try_recv().is_err(),
             "the guest claimed the lease"
@@ -338,7 +550,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(matches!(seat, Seat::Owner(_)));
+        assert!(seat.is_some(), "owned");
         tokio::time::timeout(Duration::from_secs(5), &mut host.claimed)
             .await
             .expect("the host never learned it was claimed")
@@ -365,7 +577,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(matches!(seat, Seat::Owner(_)));
+        assert!(seat.is_some(), "owned");
         assert_eq!(calls, 2, "one retry through ensure");
         drop(host);
         std::fs::remove_file(&path).ok();
@@ -438,6 +650,97 @@ mod tests {
         assert_eq!(
             other_dir(&row, Path::new("/elsewhere")),
             Some(PathBuf::from("/proj"))
+        );
+    }
+
+    // Closing an owner page drops its link: the lease closes and the host ends the
+    // session. A guest page's link holds no lease.
+    #[tokio::test]
+    async fn dropping_an_owner_link_closes_the_lease_and_a_guest_link_does_not() {
+        let path = temp_socket();
+        let mut host = host_at(&path);
+        let client = SocketClient::new(path.clone());
+        let who = ClientIdentity::human("me");
+
+        let (guest, _ctrl) = take_seat(&client, &who, "s", &[], || ready(false))
+            .await
+            .unwrap();
+        assert!(guest.is_none());
+        drop(Link::Guest(client.clone()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(host.claimed.try_recv().is_err(), "a guest took the lease");
+
+        let (lease, _ctrl) = take_seat(&client, &who, "s", &[], || ready(true))
+            .await
+            .unwrap();
+        let link = Link::Owner(lease.unwrap().handle);
+        tokio::time::timeout(Duration::from_secs(5), &mut host.claimed)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                host.handoff.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "the lease is open while the page is"
+        );
+        drop(link);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            matches!(
+                host.handoff.try_recv(),
+                Err(mpsc::error::TryRecvError::Disconnected)
+            ),
+            "closing the owner page closed the lease"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn the_greeting_lists_every_project_and_filters_through_catalog_search() {
+        let store = crate::core::store::SessionStore::open_in_memory().unwrap();
+        store.insert_session("a", "/one", None, None).unwrap();
+        store.insert_session("b", "/two", None, None).unwrap();
+        store.insert_session("c", "/two", Some("b"), None).unwrap();
+        store.set_name("a", "auth-fix", None).unwrap();
+        store.set_name("c", "relay-worker", None).unwrap();
+
+        let (rows, total) = listings(&store, "  ", |id| id == "b").unwrap();
+        assert_eq!(total, 2, "top-level sessions from both directories");
+        let b = rows.iter().find(|r| r.card.id == "b").unwrap();
+        assert!(b.card.live && b.card.children == 1 && b.note.is_none());
+
+        let (rows, total) = listings(&store, "RELAY", |_| false).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].card.id, "b", "a child's match surfaces its root");
+        assert_eq!(rows[0].note.as_deref(), Some("via child relay-worker"));
+
+        let (rows, _) = listings(&store, "auth", |_| false).unwrap();
+        assert_eq!(rows[0].card.id, "a");
+        assert!(
+            listings(&store, "nothing-like-it", |_| false)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+    }
+
+    // `--attach` opens through the same opener as every other page.
+    #[tokio::test]
+    async fn a_pairing_code_routes_to_the_relay_and_a_local_reference_is_refused() {
+        let opener = ClientOpener::new().unwrap();
+        let open = |code: &str| opener.open(OpenTarget::Pairing(code.into()));
+        let Err(err) = open("nudge:not*base64").await else {
+            panic!("decoded a bad code")
+        };
+        assert!(err.to_string().contains("base64"), "{err}");
+        let Err(err) = open("0e1b8a08").await else {
+            panic!("took a session id for a pairing code")
+        };
+        assert_eq!(
+            err.to_string(),
+            "--attach takes a pairing code; open a session on this machine with nudge --resume 0e1b8a08"
         );
     }
 
