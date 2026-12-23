@@ -35,6 +35,7 @@ pub struct SessionCard {
 #[serde(rename_all = "snake_case")]
 pub enum Field {
     Name,
+    Branch,
     Summary,
     FirstPrompt,
     Transcript,
@@ -89,8 +90,8 @@ pub fn recent(
     })
 }
 
-// Sessions whose name (with branch), summary, first prompt or one transcript message holds
-// every word, ranked in that order, newest first within a rank. A child's match surfaces
+// Sessions whose name, last-seen branch, summary, first prompt or one transcript message
+// holds every word, ranked in that order, newest first within a rank. A child's match surfaces
 // its root.
 pub fn search(
     store: &SessionStore,
@@ -125,7 +126,11 @@ pub fn search(
             .flatten()
             .collect::<Vec<_>>()
             .join(" ");
-        let found = if contains_all(Some(&label), &lowered) {
+        let found = if contains_all(row.row.name.as_deref(), &lowered) {
+            (Field::Name, None)
+        } else if contains_all(row.row.branch.as_deref(), &lowered) {
+            (Field::Branch, None)
+        } else if contains_all(Some(&label), &lowered) {
             (Field::Name, None)
         } else if contains_all(row.summary.as_deref(), &lowered) {
             (Field::Summary, None)
@@ -475,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn branch_matches_at_name_rank() {
+    fn branch_matches_just_below_the_name() {
         let mut s = SessionStore::open_in_memory().unwrap();
         session(&mut s, "on-branch", "/p", None, "unrelated");
         s.set_name("on-branch", "relay", None).unwrap();
@@ -484,9 +489,19 @@ mod tests {
 
         let hits = search(&s, "feature-x", None, 10, |_| false).unwrap();
         assert_eq!(ids(&hits, |h| &h.card.id), ["on-branch", "says-it"]);
-        assert_eq!(hits.items[0].field, Field::Name);
+        assert_eq!(hits.items[0].field, Field::Branch);
         assert_eq!(hits.items[0].card.branch.as_deref(), Some("feature-x"));
         assert_eq!(search_ids(&s, "relay feature-x"), ["on-branch"]);
+        let both = search(&s, "relay feature-x", None, 10, |_| false).unwrap();
+        assert_eq!(both.items[0].field, Field::Name);
+
+        session(&mut s, "named-it", "/p", None, "unrelated");
+        s.set_name("named-it", "feature-x-notes", None).unwrap();
+        let ranked = search(&s, "feature-x", None, 10, |_| false).unwrap();
+        assert_eq!(
+            ids(&ranked, |h| &h.card.id),
+            ["named-it", "on-branch", "says-it"]
+        );
     }
 
     #[test]
