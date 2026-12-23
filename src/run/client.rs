@@ -1,11 +1,13 @@
 use anyhow::{Context, Result};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::warn;
 
 use super::{local_identity, peer_name, spawner};
 use crate::cli::Cli;
 use crate::coding;
+use crate::core::store::SessionRow;
 use crate::core::{ClientIdentity, Controller, is_listening};
 use crate::transport::SocketClient;
 use crate::transport::client::Lease;
@@ -16,17 +18,27 @@ const EXIT_WAIT: Duration = Duration::from_secs(10);
 
 // Plain `nudge`: the spawner starts the session's host in this cwd with this env, and
 // this process is its owner. Holding the lease is what keeps the session up. A session
-// that is already running is joined as a guest instead.
+// that is already running is joined as a guest instead. A resumed session from another
+// directory is started there, with the environment the user's login shell gives it.
 pub async fn run(cli: Cli) -> Result<()> {
     let cwd = std::env::current_dir().context("could not determine cwd")?;
-    // The host reads this same environment. Everything that can fail runs before a new
-    // session's row exists, so a failed start leaves none behind.
-    crate::config::Config::from_env()?;
     let resumed = cli
         .resume
         .as_deref()
         .map(coding::resume_target)
         .transpose()?;
+    let elsewhere = resumed.as_ref().and_then(|row| other_dir(row, &cwd));
+    if let Some(dir) = &elsewhere {
+        anyhow::ensure!(
+            cli.thinking.is_none() && cli.connect.is_none(),
+            "--thinking and --connect need the session's own directory: cd {} first",
+            dir.display()
+        );
+    } else {
+        // The host reads this same environment. Everything that can fail runs before a
+        // new session's row exists, so a failed start leaves none behind.
+        crate::config::Config::from_env()?;
+    }
     let spawner = spawner::connect().await?;
     let row = match resumed {
         Some(row) => row,
@@ -47,15 +59,18 @@ pub async fn run(cli: Cli) -> Result<()> {
     let (seat, controller) = take_seat(&client, &who, &label, || {
         let conn = first_conn.take();
         let args = args.clone();
-        let (cwd, socket, label) = (&cwd, &socket, &label);
+        let (cwd, socket, label, elsewhere) = (&cwd, &socket, &label, &elsewhere);
+        let id = &row.id;
         async move {
             let conn = match conn {
                 Some(conn) => conn,
                 None => spawner::connect().await?,
             };
-            let ensured = spawner::ensure_session(conn, args, cwd, socket)
-                .await
-                .with_context(|| format!("starting session {label}"))?;
+            let ensured = match elsewhere {
+                None => spawner::ensure_session(conn, args, cwd, socket).await,
+                Some(dir) => spawner::ensure_in_dir(conn, id, dir).await,
+            }
+            .with_context(|| format!("starting session {label}"))?;
             Ok((ensured.started, ensured))
         }
     })
@@ -99,8 +114,14 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
         Seat::Guest => tui::run(&client, ui_cfg, who, controller, None).await,
     };
-    print_resume_hint(&row.id, is_listening(&socket));
+    print_resume_hint(&row.id, is_listening(&socket), elsewhere.is_some());
     result
+}
+
+// The session's own directory when it isn't `cwd`: this process's environment describes
+// `cwd`, so the session must get one captured there instead.
+fn other_dir(row: &SessionRow, cwd: &Path) -> Option<PathBuf> {
+    (Path::new(&row.cwd) != cwd).then(|| PathBuf::from(&row.cwd))
 }
 
 const SEAT_TRIES: usize = 3;
@@ -156,11 +177,13 @@ where
 
 // Read back from the store, not the startup copy, so a mid-session /rename is honoured.
 // Several sessions may share a name; --resume picks the most recently active, which is
-// the one just closed.
-fn print_resume_hint(session_id: &str, running: bool) {
+// the one just closed. A name resolves only in its own directory, so from elsewhere the
+// hint uses the short id.
+fn print_resume_hint(session_id: &str, running: bool, elsewhere: bool) {
     match coding::find_session(session_id) {
         Ok(row) => {
-            let reference = shell_quote(&peer_name(row.name.as_deref(), &row.id));
+            let name = if elsewhere { None } else { row.name.as_deref() };
+            let reference = shell_quote(&peer_name(name, &row.id));
             if running {
                 println!(
                     "Left session {reference} running. Rejoin it with: nudge --resume {reference}"
@@ -342,6 +365,18 @@ mod tests {
             err.to_string()
                 .starts_with("session worker ended while attaching"),
             "{err:#}"
+        );
+    }
+
+    #[test]
+    fn only_a_session_from_another_directory_is_started_in_its_own() {
+        let store = crate::core::store::SessionStore::open_in_memory().unwrap();
+        store.insert_session("abc", "/proj", None, None).unwrap();
+        let row = store.session("abc").unwrap().unwrap();
+        assert_eq!(other_dir(&row, Path::new("/proj")), None);
+        assert_eq!(
+            other_dir(&row, Path::new("/elsewhere")),
+            Some(PathBuf::from("/proj"))
         );
     }
 

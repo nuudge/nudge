@@ -13,7 +13,7 @@ use super::wire::{FrameReader, FrameWriter, LineReader, LineWriter};
 // replaces a spawner whose (version, protocol) is older than its own, so a same-version
 // build with new requests must still win. Changes must stay additive, since a newer spawner
 // keeps serving older clients. A Hello without the field is 0, from before it existed.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 // One request per connection, after a Hello each way that carries the versions.
 #[derive(Debug, Serialize, Deserialize)]
@@ -25,11 +25,12 @@ pub enum SpawnerRequest {
     },
     Ensure(EnsureRequest),
     Stop,
+    EnsureInDir(EnsureInDirRequest),
 }
 
 // Make the session at `socket` available: started with these if nothing listens there.
 // `env` is the caller's whole environment: the session gets exactly it, nothing of the
-// spawner's own.
+// spawner's own. It runs whatever the caller names, so it is for the local socket only.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EnsureRequest {
     pub exe: PathBuf,
@@ -38,6 +39,30 @@ pub struct EnsureRequest {
     pub env: Vec<(String, String)>,
     pub socket: PathBuf,
     pub log: PathBuf,
+}
+
+// Make `session` available, started in `cwd` if it isn't running. The spawner picks the
+// binary, args and environment itself (a login shell's in `cwd`), so this is the request
+// a caller with no shell of its own, such as a relayed one, may send.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EnsureInDirRequest {
+    pub session: String,
+    pub cwd: PathBuf,
+    pub host: HostMode,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum HostMode {
+    // `--owned`: the caller takes the owner lease once it runs.
+    Owned,
+}
+
+impl HostMode {
+    pub fn args(self, session: &str) -> Vec<String> {
+        match self {
+            HostMode::Owned => vec!["--owned".into(), "--resume".into(), session.into()],
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

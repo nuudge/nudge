@@ -276,20 +276,24 @@ pub fn parent_of(session_id: &str) -> Result<Option<SessionRow>> {
 pub fn open_resume(reference: &str) -> Result<Resumed> {
     let cwd = std::env::current_dir().context("could not determine cwd")?;
     let row = resume_target(reference)?;
+    check_resume_dir(&row, &cwd.display().to_string())?;
     Session::open(&row.id, cwd, open_store()?)
 }
 
-// The session `--resume <reference>` means from the cwd, refused if it belongs elsewhere.
+// The session `--resume <reference>` means from the cwd: an id from any project, a name
+// from this one.
 pub fn resume_target(reference: &str) -> Result<SessionRow> {
     let cwd = std::env::current_dir().context("could not determine cwd")?;
-    let store = open_store()?;
-    let row = resolve_session(&store, &cwd.display().to_string(), reference, |_| false)?;
-    check_resume_dir(&row, &cwd.display().to_string())?;
-    Ok(row)
+    resolve_session(
+        &open_store()?,
+        &cwd.display().to_string(),
+        reference,
+        |_| false,
+    )
 }
 
-// The tools are rooted at the cwd, so resuming elsewhere would point a session's history
-// at the wrong tree.
+// The tools are rooted at the cwd, so a host resuming elsewhere would point a session's
+// history at the wrong tree.
 fn check_resume_dir(row: &SessionRow, cwd: &str) -> Result<()> {
     if row.cwd != cwd {
         let label = row.name.as_deref().unwrap_or(&row.id);

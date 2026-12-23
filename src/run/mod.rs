@@ -2,6 +2,7 @@ pub mod attach;
 pub mod client;
 mod daemon;
 mod local_peer;
+mod login_env;
 mod owned;
 pub mod spawner;
 

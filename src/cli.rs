@@ -30,8 +30,9 @@ impl Thinking {
 #[derive(Parser)]
 #[command(name = "nudge", version)]
 pub struct Cli {
-    /// Resume a previous session by id, short id (its first 8 characters) or name. A name
-    /// (set via /session-rename) matches only this directory's sessions.
+    /// Resume a session by id, short id (its first 8 characters) or name, from any
+    /// directory: it runs in its own, and a running one is joined as a guest. A name (set
+    /// via /session-rename) matches only this directory's sessions.
     #[arg(long, value_name = "id-or-name")]
     pub resume: Option<String>,
 
