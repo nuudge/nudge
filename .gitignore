@@ -5,3 +5,5 @@
 .mcp.json
 # macOS finder metadata
 .DS_Store
+# Agents' local plan notes; designs and decisions live in GitHub issues.
+/PLAN-*.md
