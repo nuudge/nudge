@@ -98,6 +98,9 @@ impl<L: SessionHandle> Workspace<L> {
         if self.active.is_some() {
             self.last = self.active;
         }
+        if page.is_none() {
+            self.greeting.reset();
+        }
         self.active = page;
     }
 
@@ -441,8 +444,13 @@ pub(super) mod tests {
         ws.pages[0].app.auto_scroll = false;
         ws.pages[0].app.scroll = 7;
 
+        ws.greeting.query = "stale".into();
         ws.handle_input(ctrl('t'));
         assert_eq!(ws.active, None, "Ctrl-T shows the greeting");
+        assert!(
+            ws.greeting.query.is_empty() && ws.greeting.refilter,
+            "a fresh, reloaded list"
+        );
         let _b = open(&mut ws, "b");
         type_text(&mut ws, "draft b");
 

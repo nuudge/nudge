@@ -39,8 +39,14 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
     };
     let cwd = opener.cwd.display().to_string();
-    let theme = tui::Theme::load(crate::config::theme_mode()?)?;
-    let result = tui::run(&opener, opener.who.clone(), first, cwd, theme).await;
+    let result = tui::run(
+        &opener,
+        opener.who.clone(),
+        first,
+        cwd,
+        opener.theme.clone(),
+    )
+    .await;
     opener.leave().await;
     result
 }
@@ -112,6 +118,8 @@ struct Visit {
 pub struct ClientOpener {
     cwd: PathBuf,
     who: ClientIdentity,
+    // Loaded once, before the TUI owns the terminal: loading queries the terminal.
+    theme: tui::Theme,
     // For the exit hints, in open order.
     visits: RefCell<Vec<Visit>>,
 }
@@ -121,6 +129,7 @@ impl ClientOpener {
         Ok(Self {
             cwd: std::env::current_dir().context("could not determine cwd")?,
             who: local_identity(),
+            theme: tui::Theme::load(crate::config::theme_mode()?)?,
             visits: RefCell::new(Vec::new()),
         })
     }
@@ -276,7 +285,7 @@ impl ClientOpener {
             input_mode: coding::input_mode()?,
             save_input_mode: coding::set_input_mode,
             splash: false,
-            theme: tui::Theme::load(crate::config::theme_mode()?)?,
+            theme: self.theme.clone(),
         })
     }
 

@@ -57,6 +57,13 @@ impl Greeting {
         }
     }
 
+    // Each showing starts unfiltered and reloads, so liveness and new sessions are current.
+    pub(super) fn reset(&mut self) {
+        self.query.clear();
+        self.error = None;
+        self.refilter = true;
+    }
+
     // A query preselects its best match; with none, Fresh stays selected.
     pub(super) fn set_rows(&mut self, rows: Vec<Listing>, total: usize) {
         self.selected = usize::from(!self.query.trim().is_empty() && !rows.is_empty());
