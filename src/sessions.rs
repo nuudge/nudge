@@ -111,10 +111,6 @@ fn session_table(cards: &[catalog::SessionCard], width: usize) -> Result<Vec<Str
             card.turns,
             children_label(card.children),
         ));
-        if let Some(blurb) = card.summary.as_ref().or(card.first_prompt.as_ref()) {
-            let text = catalog::one_line(blurb);
-            lines.push(format!("  {}", clip(&text, width.saturating_sub(2))));
-        }
     }
     Ok(lines)
 }
@@ -169,12 +165,7 @@ mod tests {
     use super::*;
     use crate::core::store::SessionState;
 
-    fn card(
-        id: &str,
-        name: Option<&str>,
-        branch: Option<&str>,
-        summary: &str,
-    ) -> catalog::SessionCard {
+    fn card(id: &str, name: Option<&str>, branch: Option<&str>) -> catalog::SessionCard {
         catalog::SessionCard {
             id: id.into(),
             name: name.map(Into::into),
@@ -184,7 +175,7 @@ mod tests {
             turns: 3014,
             state: SessionState::Ended,
             live: false,
-            summary: Some(summary.into()),
+            summary: Some("a long summary that is not listed".into()),
             first_prompt: None,
             children: 12,
         }
@@ -197,13 +188,11 @@ mod tests {
                 "9ffcddaa-6bdb-4ac9-95c7-a2acd2623c9b",
                 None,
                 Some("feat/session-control-plane-and-more"),
-                &"a long summary that keeps going ".repeat(10),
             ),
             card(
                 "daefb189-b3f4-4d63-85f6-b472ca5a7732",
                 Some("a-session-name-well-past-the-name-cap"),
                 Some("main"),
-                "short",
             ),
         ];
         for width in [80, 120, 200] {
@@ -214,12 +203,12 @@ mod tests {
             let col = |line: &str, needle: &str| line[..line.find(needle).unwrap()].width();
             let id_col = col(&lines[0], "ID");
             assert_eq!(col(&lines[1], "9ffcddaa"), id_col, "{lines:#?}");
-            assert_eq!(col(&lines[3], "daefb189"), id_col, "{lines:#?}");
+            assert_eq!(col(&lines[2], "daefb189"), id_col, "{lines:#?}");
         }
         let wide = session_table(&cards, 200).unwrap();
         assert!(wide[1].contains("feat/session-contro…"), "{wide:#?}");
-        assert!(wide[3].contains("a-session-name-well-pas…"), "{wide:#?}");
-        assert_eq!(wide[4], "  short");
+        assert!(wide[2].contains("a-session-name-well-pas…"), "{wide:#?}");
+        assert_eq!(wide.len(), 3, "one row per session, no summary: {wide:#?}");
     }
 
     #[test]
