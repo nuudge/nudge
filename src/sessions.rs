@@ -45,7 +45,7 @@ pub fn print_sessions() -> Result<()> {
     }
     println!(
         "{:<28}  {:<36}  {:<16}  {:<7}  {:>8}  LAST USED",
-        "NAME", "ID", "BRANCH", "STATE", "TURNS"
+        "NAME", "ID", "LAST SEEN ON", "STATE", "TURNS"
     );
     for card in &page.items {
         let when = chrono::DateTime::parse_from_rfc3339(&card.last_activity)

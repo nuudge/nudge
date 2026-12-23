@@ -383,7 +383,7 @@ fn list(
 fn render_card(card: &SessionCard, with_cwd: bool) -> String {
     let mut out = format!("{}  {}", card.id, card.name.as_deref().unwrap_or("-"));
     if let Some(branch) = &card.branch {
-        out.push_str(&format!("  on {branch}"));
+        out.push_str(&format!("  last seen on {branch}"));
     }
     out.push_str(&format!(
         "  {}{}  {} turns  last {}",
@@ -702,13 +702,13 @@ mod tests {
         s.set_branch("here", "feature-x").unwrap();
         let branched = run(&json!({"mode": "list"}), &s, "/proj").unwrap();
         assert!(
-            branched.starts_with("here  -  on feature-x  running  "),
+            branched.starts_with("here  -  last seen on feature-x  running  "),
             "{branched}"
         );
 
         let live = super::run(&json!({"mode": "list"}), &s, "/proj", &|id| id == "here").unwrap();
         assert!(
-            live.starts_with("here  -  on feature-x  running (live)  "),
+            live.starts_with("here  -  last seen on feature-x  running (live)  "),
             "{live}"
         );
     }

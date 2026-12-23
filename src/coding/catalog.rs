@@ -17,7 +17,7 @@ const SNIPPET_CHARS: usize = 150;
 pub struct SessionCard {
     pub id: String,
     pub name: Option<String>,
-    // The last git branch the session saw.
+    /// The last branch the session's cwd was seen on.
     pub branch: Option<String>,
     pub cwd: String,
     pub last_activity: String,
