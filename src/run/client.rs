@@ -5,12 +5,13 @@ use std::time::Duration;
 use tracing::warn;
 
 use super::{local_identity, peer_name, spawner};
-use crate::cli::Cli;
+use crate::cli::{Cli, Thinking};
 use crate::coding;
 use crate::core::store::SessionRow;
 use crate::core::{ClientIdentity, Controller, is_listening};
 use crate::transport::SocketClient;
 use crate::transport::client::Lease;
+use crate::transport::spawner::{HostMode, ThinkingMode};
 use crate::tui;
 
 // Covers the host's shutdown after the lease closes, so a prompt `--resume` finds it gone.
@@ -28,13 +29,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         .map(coding::resume_target)
         .transpose()?;
     let elsewhere = resumed.as_ref().and_then(|row| other_dir(row, &cwd));
-    if let Some(dir) = &elsewhere {
-        anyhow::ensure!(
-            cli.thinking.is_none() && cli.connect.is_none(),
-            "--thinking and --connect need the session's own directory: cd {} first",
-            dir.display()
-        );
-    } else {
+    if elsewhere.is_none() {
         // The host reads this same environment. Everything that can fail runs before a
         // new session's row exists, so a failed start leaves none behind.
         crate::config::Config::from_env()?;
@@ -52,13 +47,27 @@ pub async fn run(cli: Cli) -> Result<()> {
     if let Some(target) = &cli.connect {
         args.extend(["--connect".into(), target.clone()]);
     }
+    let host = HostMode::Owned {
+        thinking: cli.thinking.as_ref().map(|t| match t {
+            Thinking::Summarized => ThinkingMode::Summarized,
+            Thinking::Omitted => ThinkingMode::Omitted,
+        }),
+        connect: cli.connect.clone(),
+    };
+    let start_options: Vec<&str> = [
+        cli.thinking.is_some().then_some("--thinking"),
+        cli.connect.is_some().then_some("--connect"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let label = super::local_peer::label(&row);
     let client = SocketClient::new(socket.clone());
     let who = local_identity();
     let mut first_conn = Some(spawner);
-    let (seat, controller) = take_seat(&client, &who, &label, || {
+    let (seat, controller) = take_seat(&client, &who, &label, &start_options, || {
         let conn = first_conn.take();
-        let args = args.clone();
+        let (args, host) = (args.clone(), host.clone());
         let (cwd, socket, label, elsewhere) = (&cwd, &socket, &label, &elsewhere);
         let id = &row.id;
         async move {
@@ -68,7 +77,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             };
             let ensured = match elsewhere {
                 None => spawner::ensure_session(conn, args, cwd, socket).await,
-                Some(dir) => spawner::ensure_in_dir(conn, id, dir).await,
+                Some(dir) => spawner::ensure_in_dir(conn, id, dir, host).await,
             }
             .with_context(|| format!("starting session {label}"))?;
             Ok((ensured.started, ensured))
@@ -137,11 +146,13 @@ enum Seat {
 // `ensure` has the session running and reports whether this call started it; its guard
 // holds the spawner slot until the seat is taken. A session that ends between the answer
 // and the guest attach (a lingering subagent exiting) goes back through `ensure`, which
-// starts it again with this caller as owner.
+// starts it again with this caller as owner. `start_options` configure a host as it
+// starts, so a running session given any is refused rather than joined.
 async fn take_seat<G, F, Fut>(
     client: &SocketClient,
     who: &ClientIdentity,
     label: &str,
+    start_options: &[&str],
     mut ensure: F,
 ) -> Result<(Seat, Controller)>
 where
@@ -162,6 +173,17 @@ where
                 .await?
                 .with_context(|| format!("session {label} ended while starting"))?;
             return Ok((Seat::Owner(lease), controller));
+        }
+        if !start_options.is_empty() {
+            let verb = if start_options.len() == 1 {
+                "applies"
+            } else {
+                "apply"
+            };
+            anyhow::bail!(
+                "session {label} is already running; {} only {verb} when starting it",
+                start_options.join(" and ")
+            );
         }
         match client.connect(None, who.clone()).await {
             Ok(Some(controller)) => return Ok((Seat::Guest, controller)),
@@ -278,7 +300,7 @@ mod tests {
         let client = SocketClient::new(path.clone());
         let who = ClientIdentity::human("me");
 
-        let (seat, guest) = take_seat(&client, &who, "s", || ready(false))
+        let (seat, guest) = take_seat(&client, &who, "s", &[], || ready(false))
             .await
             .unwrap();
         assert!(matches!(seat, Seat::Guest));
@@ -311,9 +333,11 @@ mod tests {
         let mut host = host_at(&path);
         let client = SocketClient::new(path.clone());
 
-        let (seat, _ctrl) = take_seat(&client, &ClientIdentity::human("me"), "s", || ready(true))
-            .await
-            .unwrap();
+        let (seat, _ctrl) = take_seat(&client, &ClientIdentity::human("me"), "s", &[], || {
+            ready(true)
+        })
+        .await
+        .unwrap();
         assert!(matches!(seat, Seat::Owner(_)));
         tokio::time::timeout(Duration::from_secs(5), &mut host.claimed)
             .await
@@ -331,7 +355,7 @@ mod tests {
         let client = SocketClient::new(path.clone());
         let mut calls = 0;
         let mut host = None;
-        let (seat, _ctrl) = take_seat(&client, &ClientIdentity::human("me"), "s", || {
+        let (seat, _ctrl) = take_seat(&client, &ClientIdentity::human("me"), "s", &[], || {
             calls += 1;
             let started = calls > 1;
             if started {
@@ -352,7 +376,7 @@ mod tests {
         let path = temp_socket();
         let client = SocketClient::new(path);
         let mut tries = 0;
-        let Err(err) = take_seat(&client, &ClientIdentity::human("me"), "worker", || {
+        let Err(err) = take_seat(&client, &ClientIdentity::human("me"), "worker", &[], || {
             tries += 1;
             ready(false)
         })
@@ -366,6 +390,43 @@ mod tests {
                 .starts_with("session worker ended while attaching"),
             "{err:#}"
         );
+    }
+
+    // Same and other directory alike: the check sits after either ensure answers.
+    #[tokio::test]
+    async fn a_running_session_given_start_options_is_refused_not_joined() {
+        let path = temp_socket();
+        let mut host = host_at(&path);
+        let client = SocketClient::new(path.clone());
+        let who = ClientIdentity::human("me");
+        for (options, want) in [
+            (
+                &["--thinking"][..],
+                "session s is already running; --thinking only applies when starting it",
+            ),
+            (
+                &["--thinking", "--connect"][..],
+                "session s is already running; --thinking and --connect only apply when starting it",
+            ),
+        ] {
+            let mut tries = 0;
+            let Err(err) = take_seat(&client, &who, "s", options, || {
+                tries += 1;
+                ready(false)
+            })
+            .await
+            else {
+                panic!("joined a running session despite {options:?}");
+            };
+            assert_eq!(err.to_string(), want);
+            assert_eq!(tries, 1, "no retry");
+        }
+        assert!(host.claimed.try_recv().is_err(), "the lease was claimed");
+        assert!(
+            client.own().await.unwrap().is_some(),
+            "the session is untouched, its lease still free"
+        );
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

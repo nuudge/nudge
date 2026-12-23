@@ -167,6 +167,12 @@ mod tests {
         );
         let cli = parse(&["--resume", "me", "--connect", "worker"]).unwrap();
         assert_eq!(cli.resume.as_deref(), Some("me"));
+        let cli = parse(&["--owned", "--resume", "me", "--connect=-x y"]).unwrap();
+        assert_eq!(
+            cli.connect.as_deref(),
+            Some("-x y"),
+            "the spawner's joined form"
+        );
         assert!(parse(&["--daemon", "--connect", "worker"]).unwrap().daemon);
         assert!(parse(&["--connect"]).is_err());
         assert!(parse(&["--connect", "w", "--attach", "x"]).is_err());

@@ -90,9 +90,12 @@ are installed, and hands the result to the session, with `NUDGE_HOME` kept. The 
 then loads its project `.env` and `~/.nudge/config.env` as usual, so the API key comes from
 your shell's rc files or `config.env`; a key exported only in the current terminal doesn't
 reach it. The login shell gets 10 s; if it fails, times out or prints no environment,
-`--resume` fails with the end of its stderr. `--thinking` and `--connect` need the
-session's own directory. Resuming in the same directory skips the login shell and passes
-your current environment, as a fresh `nudge` does.
+`--resume` fails with the end of its stderr. Resuming in the same directory skips the
+login shell and passes your current environment, as a fresh `nudge` does.
+
+`--thinking` and `--connect` set up a session as it starts, from any directory. Given for a
+session that is already running, they are an error and nothing attaches: resume it without
+them to join as a guest.
 
 The `--daemon` / `--attach` flags are about headless sessions and remote control — see
 [Remote control & relay](remote-and-relay.md). `--connect` is covered in

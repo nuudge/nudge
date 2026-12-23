@@ -207,6 +207,7 @@ async fn ensure_with_login_env(
         "not an absolute directory: {}",
         cwd.display()
     );
+    let args = host.args(&session)?;
     let socket = hosting.run_dir.join(format!("{session}.sock"));
     ensure(slots, &socket, || async {
         let login = hosting.login.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -215,7 +216,7 @@ async fn ensure_with_login_env(
             .await?;
         start(Launch {
             exe: hosting.exe.clone(),
-            args: host.args(&session),
+            args: args.clone(),
             cwd: cwd.clone(),
             env,
             socket: socket.clone(),
@@ -364,11 +365,16 @@ pub async fn ensure_session(
 
 // For a session from another directory, which this process's environment doesn't describe:
 // the spawner starts it in `cwd` with a login shell's environment there, as an owned host.
-pub async fn ensure_in_dir(conn: SpawnerConn, session: &str, cwd: &Path) -> Result<Ensured> {
+pub async fn ensure_in_dir(
+    conn: SpawnerConn,
+    session: &str,
+    cwd: &Path,
+    host: HostMode,
+) -> Result<Ensured> {
     let request = EnsureInDirRequest {
         session: session.into(),
         cwd: cwd.to_path_buf(),
-        host: HostMode::Owned,
+        host,
     };
     let bound = SLOT_WAIT + login_env::TIMEOUT + START_TIMEOUT + LAUNCH_TIMEOUT;
     ensured(conn, SpawnerRequest::EnsureInDir(request), bound).await
@@ -582,6 +588,7 @@ fn resolve_exe(arg0: Option<&Path>, path: Option<&OsStr>, cwd: &Path) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::spawner::ThinkingMode;
 
     fn temp_path(ext: &str) -> PathBuf {
         // Short: macOS caps socket paths at 104 bytes.
@@ -641,7 +648,10 @@ mod tests {
         let request = SpawnerRequest::EnsureInDir(EnsureInDirRequest {
             session: "s1".into(),
             cwd: cwd.clone(),
-            host: HostMode::Owned,
+            host: HostMode::Owned {
+                thinking: Some(ThinkingMode::Omitted),
+                connect: Some("worker".into()),
+            },
         });
         let reply = conn.request(request).await.unwrap();
         let SpawnerReply::Failed { error } = reply else {
@@ -650,7 +660,10 @@ mod tests {
         assert!(error.contains("boom"), "{error}");
         let read = |f: &str| std::fs::read_to_string(cwd.join(f)).unwrap();
         assert_eq!(read("where").trim(), cwd.to_str().unwrap());
-        assert_eq!(read("args").trim(), "--owned --resume s1");
+        assert_eq!(
+            read("args").trim(),
+            "--owned --resume s1 --thinking omitted --connect=worker"
+        );
         let env = read("env");
         assert!(env.lines().any(|l| l == "FROM_LOGIN=1"), "{env}");
         assert!(env.lines().any(|l| l == "NUDGE_HOME=/the-home"), "{env}");
@@ -679,7 +692,10 @@ mod tests {
         let request = |session: &str, cwd: &str| EnsureInDirRequest {
             session: session.into(),
             cwd: cwd.into(),
-            host: HostMode::Owned,
+            host: HostMode::Owned {
+                thinking: None,
+                connect: None,
+            },
         };
 
         let (started, _slot) =
@@ -705,10 +721,10 @@ mod tests {
         std::fs::remove_dir_all(&run_dir).ok();
     }
 
-    // A protocol-1 spawner can't serve `EnsureInDir`, so a client stops it to replace it.
+    // A protocol-2 spawner can't parse this `HostMode`, so a client stops it to replace it.
     #[tokio::test]
     async fn an_older_protocol_spawner_is_stopped() {
-        assert_eq!(PROTOCOL, 2);
+        assert_eq!(PROTOCOL, 3);
         let dir = temp_path("d");
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join(SOCKET);
@@ -721,7 +737,7 @@ mod tests {
                 serve_spawner_conn(
                     LineReader::new(BufReader::new(r)),
                     LineWriter(w),
-                    (VERSION, 1),
+                    (VERSION, 2),
                     SLOT_HOLD,
                     |request| {
                         stopped = matches!(request, SpawnerRequest::Stop);
@@ -740,7 +756,7 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(10), connect_in(&dir)).await;
         tokio::time::timeout(Duration::from_secs(2), old)
             .await
-            .expect("the protocol-1 spawner was never stopped")
+            .expect("the protocol-2 spawner was never stopped")
             .unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -194,10 +194,13 @@ waits for the slot, gets `started: false`, and dials second. The spawner holds n
 session state and no credentials, so sessions outlive it, and a restarted spawner finds
 them by their sockets.
 
-`EnsureInDir { session, cwd, host }` (protocol 2) is the request a caller with no shell of
+`EnsureInDir { session, cwd, host }` (protocol 3) is the request a caller with no shell of
 its own may send, and the one a relayed request will use; raw `Ensure` runs whatever the
 caller names, so it stays on the local socket. The caller names only the session, its
-directory and a `HostMode` (`Owned` → `--owned --resume <id>`). The spawner picks the rest:
+directory and a `HostMode`: `Owned { thinking, connect }` becomes `--owned --resume <id>`
+plus `--thinking <mode>` and `--connect=<ref>` (typed fields, never a command line; the
+reference only has to be non-empty with no NUL or newline, and the host resolves it in its
+own cwd). The spawner picks the rest:
 its own invoked path as the binary (the stable path its launching client resolved; a spawner
 is never older than its clients), the socket and log from the session id, and, only when the
 session must start, the environment of the user's **login shell** in that directory
@@ -217,7 +220,11 @@ Plain `nudge` is a client. It creates or resolves the session row. For a new ses
 one from its own cwd, it sends `Ensure` for `--owned --resume <id>` in its cwd with its
 environment, which is exact and costs no shell start. A `--resume` of a session from
 another directory sends `EnsureInDir` for the session's own directory instead (the host
-still refuses a cwd that isn't its session's). Then, still holding the slot, it opens
+still refuses a cwd that isn't its session's). `--thinking` and `--connect` reach the host
+either way, as args or as `HostMode` fields. They only configure a starting host, so if
+the spawner answers `started: false` with either given, the client fails ("session X is
+already running; … only apply when starting it") and attaches nothing, in any directory.
+Then, still holding the slot, it opens
 the **owner lease**: a
 second socket connection sending `Own`, answered with `Owned { codes }` (the pairing QRs and
 codes when `$NUDGE_RELAY` is set). It attaches over the socket like any client and runs
