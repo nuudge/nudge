@@ -64,16 +64,16 @@ senders named too, so it can tell you and your teammate apart and answer each by
 ## Attaching on the same machine, without a relay
 
 Every session, TUI or `--daemon`, listens on a local socket at
-`~/.nudge/run/<session-id>.sock` that only your OS user can open. Attach another terminal
-by session id or name:
+`~/.nudge/run/<session-id>.sock` that only your OS user can open. Open it from another
+terminal with `--resume`, which joins a running session as a guest:
 
 ```bash
 nudge --daemon --local         # headless, with no relay legs
-nudge --attach backend-api     # attach a TUI by name (this directory), id or short id
+nudge --resume backend-api     # join it by name (this directory), id or short id
 ```
 
-`--attach` doesn't start an ended session; resume it with `nudge --resume <name>`. Without
-a relay there's no phone or off-box handoff.
+`--attach` takes only pairing codes, for sessions on other machines. Without a relay
+there's no phone or off-box handoff.
 
 ## The relay
 

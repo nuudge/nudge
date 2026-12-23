@@ -33,11 +33,11 @@ shows whether it's live or ended, its turns and last activity, and whether it's 
 a peer. `↑`/`↓` to move, `Enter` to connect, `Esc` to cancel.
 
 Every session reference resolves the same way, in `/connect-peer`, `--connect`,
-`--attach`, `--resume`, `Spawn`'s `revive`, `InspectSession`, and the peer names an
+`--resume`, `Spawn`'s `revive`, `InspectSession`, and the peer names an
 agent passes to `MessagePeer` and `DismissPeer`. A full id always wins. A short id that
 matches two sessions, or that is also another session's name, is refused with the
 candidates listed: pass the full id. When several sessions share a name, the running one
-is picked for `/connect-peer`, `--connect` and `--attach`, otherwise the most recent.
+is picked for `/connect-peer` and `--connect`, otherwise the most recent.
 
 It connects over the target's local socket, `~/.nudge/run/<session-id>.sock`, which only
 your OS user can open. If the target's human is attached, the edge is an ordinary

@@ -136,7 +136,7 @@ graph TD
 
   sh --> inproc["SessionHost / BrokerHandle<br/>direct channels to broker"]
   sh --> owner["OwnerHandle<br/>(plain nudge)<br/>socket attach + owner lease"]
-  sh --> sock["SocketClient<br/>(--attach id|name)<br/>local session socket"]
+  sh --> sock["SocketClient<br/>(--resume of a running session)<br/>local session socket"]
   sh --> relayc["RelayClient<br/>(--attach pairing-code)<br/>E2E-encrypted WebSocket"]
 
   owner -. "newline-JSON frames" .-> daemon
@@ -229,7 +229,7 @@ session, while a backgrounded TUI keeps it up. A host nobody claims within 30 s 
 only one lease is granted.
 
 `started: false` means the session is already running, owned by another TUI or running
-headless. The client then attaches as a **guest**, as `--attach` does: no lease, `is_owner:
+headless. The client then attaches as a **guest**: no lease, `is_owner:
 false`, and quitting only detaches. If the attach fails because the session ended after the
 spawner answered, the client goes back through `Ensure` (up to three tries), so a session
 that is gone by then is started and owned.
@@ -296,7 +296,6 @@ sessions that aren't running.
 | `nudge --resume <ref>`                       | As `nudge`, for an existing session from any directory: one from this cwd is started with this environment, one from elsewhere with a login shell's environment in its own directory (`EnsureInDir`), and a running one is joined as a guest (`SocketClient`). |
 | `nudge --daemon`                             | Headless host on its session socket that also dials **out** to `$NUDGE_RELAY`, which it requires; mints a room + key and prints a QR. `--watch` / `--peer` mint and park the watch-only / agent-peer scopes too. |
 | `nudge --daemon --local`                     | Headless host on its session socket only, with no relay legs even if `$NUDGE_RELAY` is set.       |
-| `nudge --attach <id\|name>`                  | Front-end only (`SocketClient`) on a live local session's socket; an ended session is not started. |
 | `nudge --attach <pairing-code>`              | Front-end only (`RelayClient`) over the relay; the code carries relay + room + key.               |
 | `nudge [--resume <a>] --connect <target>`    | Modifier on a TUI or `--daemon` run: once the host starts, it issues `/connect-peer <target>` to its own broker, so the dial runs in the background and a failure is a Notice. |
 | `nudge --print-prompt`                       | Standalone one-shot action, then exit.                                                            |

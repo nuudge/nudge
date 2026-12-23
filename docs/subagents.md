@@ -75,7 +75,7 @@ revived; for any other session, use `/connect-peer`.
 - **Later**, the child has ended; reviving has the spawner start it again in the background
   from its session log, up to its last completed turn, with the parent's environment, and
   the parent supervises it.
-- **If someone else answers its prompts** (you `--attach`ed to it, `--resume`d it, or
+- **If someone else answers its prompts** (you `--resume`d it, or
   another agent supervises it), revive fails with an "already taken" error that points at
   `/connect-peer`.
 

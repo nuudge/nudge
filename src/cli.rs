@@ -25,7 +25,7 @@ impl Thinking {
 /// With no mode flag it runs an interactive TUI in-process; /background then dials
 /// the relay from $NUDGE_RELAY and shows a QR for a phone to attach. `--daemon` hosts
 /// the session headless on its local session socket and over that relay, or only on the
-/// socket with `--local`. `--attach` opens a TUI on a running session, local or remote.
+/// socket with `--local`. `--attach` opens a TUI on a remote session by pairing code.
 /// `--connect` makes another session a peer of this one at startup.
 #[derive(Parser)]
 #[command(name = "nudge", version)]
@@ -49,13 +49,13 @@ pub struct Cli {
     pub print_prompt: bool,
 
     /// Host the session headless on its local socket and over $NUDGE_RELAY, which must
-    /// be set unless --local is given. Runs until stopped; clients attach with --attach.
+    /// be set unless --local is given. Runs until stopped; join it with --resume.
     #[arg(long, group = "run_mode")]
     pub daemon: bool,
 
-    /// Attach a TUI to a running session: a session id or short id (any project) or name
-    /// (this directory) on this machine, or a pairing code from a remote host's QR.
-    #[arg(long, value_name = "id|name|pairing-code", group = "run_mode")]
+    /// Attach a TUI to a remote session by the pairing code from its host's QR. Sessions
+    /// on this machine open with --resume.
+    #[arg(long, value_name = "pairing-code", group = "run_mode")]
     pub attach: Option<String>,
 
     /// At startup, make another session a peer of this one, exactly as `/connect-peer`

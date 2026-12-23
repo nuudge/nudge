@@ -58,8 +58,8 @@ OPTIONS:
     --daemon             Run the session headless (no TUI) on its local socket and
                          over $NUDGE_RELAY, which must be set unless --local is given
     --local              (--daemon) Serve only the local socket; open no relay legs
-    --attach <target>    Attach a TUI to a running session: a session id, short id or
-                         name on this machine, or a pairing code from a remote host's QR
+    --attach <code>      Attach a TUI to a remote session by the pairing code from its
+                         host's QR
     --connect <target>   At startup, make another session a peer of this one (an id,
                          name, or pairing code, as with /connect-peer)
     --watch, --peer      (--daemon) Also mint a watch-only / agent-peer pairing code

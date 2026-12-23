@@ -357,7 +357,7 @@ fn subagent_role(has_parent: bool) -> Option<String> {
     has_parent.then(|| coding::prompt::SUBAGENT_ROLE.to_string())
 }
 
-// What /connect-peer, --connect and --attach accept. A pairing code is self-contained,
+// What /connect-peer and --connect accept. A pairing code is self-contained,
 // so the relay path works with no local relay configured; anything else is a local
 // session id (any project) or name (this cwd).
 enum Target {
