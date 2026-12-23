@@ -409,3 +409,138 @@ fn ago(rfc3339: &str, now: DateTime<Utc>) -> String {
         _ => at.format("%Y-%m-%d").to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::store::{SessionCard, SessionState};
+
+    fn listing(id: &str, name: Option<&str>, live: bool) -> Listing {
+        Listing {
+            card: SessionCard {
+                id: id.into(),
+                name: name.map(String::from),
+                branch: Some("feat/a-rather-long-branch-name".into()),
+                cwd: "/Users/someone/projects/a/very/deep/directory/tree/nudge".into(),
+                last_activity: (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339(),
+                turns: 3,
+                state: if live {
+                    SessionState::Running
+                } else {
+                    SessionState::Ended
+                },
+                live,
+                summary: Some("Fixing the relay reconnect after a laptop sleeps ".repeat(4)),
+                first_prompt: None,
+                children: 2,
+            },
+            note: None,
+        }
+    }
+
+    fn greeting() -> Greeting {
+        let mut g = Greeting::new("/proj".into(), Theme::builtin(true));
+        g.set_rows(
+            vec![
+                listing("0e1b8a08-aaaa", Some("relay-fix"), true),
+                listing("77777777-bbbb", None, false),
+            ],
+            9,
+        );
+        g
+    }
+
+    fn press(g: &mut Greeting, code: KeyCode) {
+        g.handle_input(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn fresh_is_preselected_and_an_empty_enter_starts_it() {
+        let mut g = greeting();
+        assert_eq!(g.selected_target(), OpenTarget::Fresh);
+        press(&mut g, KeyCode::Enter);
+        assert!(matches!(g.request, Some(Request::Open(OpenTarget::Fresh))));
+        assert_eq!(g.opening.as_deref(), Some("a new session"));
+    }
+
+    #[test]
+    fn arrows_move_through_the_list_and_stop_at_its_ends() {
+        let mut g = greeting();
+        press(&mut g, KeyCode::Up);
+        assert_eq!(g.selected, 0);
+        for _ in 0..5 {
+            press(&mut g, KeyCode::Down);
+        }
+        assert_eq!(g.selected, 2);
+        press(&mut g, KeyCode::Up);
+        press(&mut g, KeyCode::Enter);
+        assert!(matches!(
+            &g.request,
+            Some(Request::Open(OpenTarget::Resume { id })) if id == "0e1b8a08-aaaa"
+        ));
+    }
+
+    #[test]
+    fn typing_asks_for_a_refilter_and_a_query_preselects_its_best_match() {
+        let mut g = greeting();
+        for c in "relay".chars() {
+            press(&mut g, KeyCode::Char(c));
+        }
+        assert!(g.refilter);
+        assert_eq!(g.query, "relay");
+        g.set_rows(vec![listing("0e1b8a08-aaaa", Some("relay-fix"), true)], 1);
+        assert_eq!(g.selected, 1, "the top match, not Fresh");
+        g.set_rows(Vec::new(), 0);
+        assert_eq!(g.selected, 0, "nothing matched: Fresh");
+        press(&mut g, KeyCode::Esc);
+        assert_eq!(g.query, "", "Esc clears the filter first");
+        assert!(g.request.is_none());
+        press(&mut g, KeyCode::Esc);
+        assert!(matches!(g.request, Some(Request::Back)));
+    }
+
+    #[test]
+    fn rows_fit_narrow_terminals() {
+        for width in [80u16, 40] {
+            let mut g = greeting();
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
+            terminal
+                .draw(|f| g.render(f, &["77777777-bbbb".into()]))
+                .unwrap();
+            let buf = terminal.backend().buffer().clone();
+            let rows: Vec<String> = (0..24)
+                .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect())
+                .collect();
+            let text = rows.join("\n");
+            assert!(text.contains("+ New session"), "{text}");
+            assert!(text.contains("relay-fix"), "{text}");
+            assert!(
+                text.contains("77777777"),
+                "short id for an unnamed session:\n{text}"
+            );
+            assert!(text.contains("5m ago · open"), "{text}");
+            assert!(text.contains("2 of 9"), "{text}");
+            if width == 80 {
+                assert!(text.contains("● relay-fix"), "{text}");
+                assert!(text.contains("○ 77777777"), "{text}");
+                assert!(
+                    text.contains("…"),
+                    "the directory or summary is cut:\n{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn last_activity_reads_as_a_relative_age() {
+        let now = Utc::now();
+        let at = |mins: i64| (now - chrono::Duration::minutes(mins)).to_rfc3339();
+        assert_eq!(ago(&at(0), now), "just now");
+        assert_eq!(ago(&at(90), now), "1h ago");
+        assert_eq!(ago(&at(60 * 24 * 3), now), "3d ago");
+        assert_eq!(ago(&at(60 * 24 * 30), now).len(), "2026-01-01".len());
+        assert_eq!(tilde("/home/me/x", Some("/home/me")), "~/x");
+        assert_eq!(tilde("/home/meow", Some("/home/me")), "/home/meow");
+    }
+}

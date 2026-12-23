@@ -74,6 +74,24 @@ it ran in your shell. Quitting the TUI or closing its terminal still ends the se
 the spawner can't be reached, `nudge` exits with an error naming
 `~/.nudge/run/spawner.log`.
 
+## The greeting page
+
+Plain `nudge` opens a greeting page instead of a session. **New session** is selected, so
+`Enter` starts one in the current directory right away. Below it are your recent sessions
+from every project, newest first: name (or short id), `●` running or `○` ended, when it was
+last active, its directory, the branch it was last seen on, how many subagents it spawned,
+and its summary (or first prompt). Typing filters the list by name, branch, summary or
+message text and selects the best match; `↑` `↓` move, `Enter` opens, `Esc` clears the
+filter, `Ctrl-C` quits. Opening a session works as `--resume` does: an ended one is started
+in its own directory, and a running one is joined as a guest.
+
+One TUI can hold several sessions. `Ctrl-T` or `/sessions` shows the greeting again without
+leaving the current session, and `Esc` there goes back to it. A session opened from there is
+added beside the others, which keep running and stay current while hidden; picking one
+that is already open shows it. Quitting closes them all: sessions this TUI started end, and
+ones it joined as a guest keep running. `--resume`, `--attach`, `--connect` and `--thinking`
+skip the greeting and open their session directly.
+
 `--resume` of a session that is already running (open in another terminal, or a headless
 `--daemon`) joins it as a **guest**: the header shows a `guest` badge and the status row
 says leaving keeps the session running. Quitting a guest TUI only detaches; the session
@@ -136,8 +154,9 @@ uses vim's, and the rows below note the other differences.
 | — | `/yolo` | toggle yolo mode, for when you're present and want speed: your agent's own calls stop asking, and it's told to delegate larger work — see [Session modes](../README.md#session-modes) |
 | — | `/background` (alias `/bg`) | detach and run the agent headless; with `NUDGE_RELAY` set, also shows a pairing QR. While backgrounded: `Enter` returns to the foreground, `w` cycles full-access → watch-only → agent-peer, `Ctrl-C` quits |
 | — | `/vim` | switch the input box between vim and standard mode in this terminal; the choice is remembered for new and resumed sessions — see [Vim input mode](#vim-input-mode) |
+| `Ctrl-T` | `/sessions` | show the [greeting page](#the-greeting-page) to start or open another session; this one stays open, and `Esc` there returns to it |
 | — | `/help` | list the slash commands and keys in a popup; `Esc` closes it |
-| `Ctrl-C` (or `Ctrl-D` on empty input) | — | quit; `Ctrl-C` works from anywhere, including an open prompt or picker. Typing `exit` and `Enter` also quits |
+| `Ctrl-C` (or `Ctrl-D` on empty input) | — | quit (every open session); `Ctrl-C` works from anywhere, including an open prompt or picker. Typing `exit` and `Enter` also quits |
 
 > **Shift+Enter** needs a terminal that speaks the kitty keyboard protocol (kitty,
 > Ghostty, WezTerm, iTerm2, Alacritty 0.16+). Elsewhere, trailing `\` + `Enter`

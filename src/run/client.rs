@@ -26,15 +26,7 @@ const GREETING_ROWS: usize = 50;
 // directory is started there, with the environment the user's login shell gives it.
 pub async fn run(cli: Cli) -> Result<()> {
     let opener = ClientOpener::new()?;
-    let direct = match (&cli.attach, &cli.resume) {
-        (Some(code), _) => Some(OpenTarget::Pairing(code.clone())),
-        (None, Some(reference)) => Some(OpenTarget::Resume {
-            id: reference.clone(),
-        }),
-        (None, None) if cli.thinking.is_some() || cli.connect.is_some() => Some(OpenTarget::Fresh),
-        (None, None) => None,
-    };
-    let first = match direct {
+    let first = match direct_target(&cli) {
         // Before the TUI owns the screen, so a failure prints its cause.
         Some(target) => Some(opener.open_with(target, &StartOptions::from(&cli)).await?),
         None => {
@@ -51,6 +43,19 @@ pub async fn run(cli: Cli) -> Result<()> {
     let result = tui::run(&opener, opener.who.clone(), first, cwd, theme).await;
     opener.leave().await;
     result
+}
+
+// A flag that names the session to open skips the greeting. `--thinking` and `--connect`
+// configure the session they start, so they start a fresh one, as they always have.
+fn direct_target(cli: &Cli) -> Option<OpenTarget> {
+    match (&cli.attach, &cli.resume) {
+        (Some(code), _) => Some(OpenTarget::Pairing(code.clone())),
+        (None, Some(reference)) => Some(OpenTarget::Resume {
+            id: reference.clone(),
+        }),
+        (None, None) if cli.thinking.is_some() || cli.connect.is_some() => Some(OpenTarget::Fresh),
+        (None, None) => None,
+    }
 }
 
 // What a CLI flag asks of the session it starts; the greeting starts sessions plainly.
@@ -724,6 +729,27 @@ mod tests {
                 .0
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn only_plain_nudge_opens_the_greeting() {
+        use clap::Parser;
+        let target = |args: &[&str]| {
+            direct_target(&Cli::parse_from(
+                std::iter::once("nudge").chain(args.iter().copied()),
+            ))
+        };
+        assert_eq!(target(&[]), None);
+        assert_eq!(
+            target(&["--resume", "x"]),
+            Some(OpenTarget::Resume { id: "x".into() })
+        );
+        assert_eq!(
+            target(&["--attach", "nudge:c"]),
+            Some(OpenTarget::Pairing("nudge:c".into()))
+        );
+        assert_eq!(target(&["--thinking", "omitted"]), Some(OpenTarget::Fresh));
+        assert_eq!(target(&["--connect", "w"]), Some(OpenTarget::Fresh));
     }
 
     // `--attach` opens through the same opener as every other page.

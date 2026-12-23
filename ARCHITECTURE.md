@@ -126,7 +126,15 @@ graph LR
 ## How a front-end reaches the session: `SessionHandle`
 
 `tui::run` is generic over the `SessionHandle` trait, so the front-end code is
-byte-for-byte identical whether it drives the loop in-process or across a wire.
+byte-for-byte identical whether it drives the loop in-process or across a wire. It holds a
+**workspace** (`tui/workspace.rs`): session pages and the greeting page, one shown at a
+time. A page owns its `App`, its controller channels and a link to its session. Every page
+keeps draining its events, so a hidden page stays current, and only the shown page
+redraws. Pages come from an `Opener` (`open(OpenTarget)`, `find(query)` for the greeting's
+list), which `run/client.rs` implements, so the tui names no transport: its `Link` is
+`Owner(OwnerHandle)`, `Guest(SocketClient)` or `Relay(RelayClient)`. Dropping a page drops
+its link: an owner page's lease closes and its session ends, a guest page only detaches.
+A page whose session ends closes, and the TUI exits when the last one does.
 
 ```mermaid
 graph TD
@@ -299,7 +307,7 @@ sessions that aren't running.
 
 | Invocation                                   | Topology                                                                                          |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `nudge`                                      | TUI client (`OwnerHandle`) on an `--owned` host the spawner starts in this cwd with this environment; the session ends when the TUI does. `/background` has the host dial `$NUDGE_RELAY` and arm three scoped pairing legs — full-access, watch-only, agent-peer (`w` cycles the QR). |
+| `nudge`                                      | The greeting page (no session yet): recent sessions from every project, filtered through `coding::catalog`. Fresh, the default, opens a TUI client (`OwnerHandle`) on an `--owned` host the spawner starts in this cwd with this environment; the session ends when the TUI does. `/background` has the host dial `$NUDGE_RELAY` and arm three scoped pairing legs — full-access, watch-only, agent-peer (`w` cycles the QR). |
 | `nudge --resume <ref>`                       | As `nudge`, for an existing session from any directory: one from this cwd is started with this environment, one from elsewhere with a login shell's environment in its own directory (`EnsureInDir`), and a running one is joined as a guest (`SocketClient`). |
 | `nudge --daemon`                             | Headless host on its session socket that also dials **out** to `$NUDGE_RELAY`, which it requires; mints a room + key and prints a QR. `--watch` / `--peer` mint and park the watch-only / agent-peer scopes too. |
 | `nudge --daemon --local`                     | Headless host on its session socket only, with no relay legs even if `$NUDGE_RELAY` is set.       |
