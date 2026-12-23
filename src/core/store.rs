@@ -340,6 +340,17 @@ impl SessionStore {
         Ok(())
     }
 
+    // Leaves last_activity alone: noticing a checkout isn't activity.
+    pub fn set_branch(&self, id: &str, branch: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE sessions SET branch = ?2 WHERE id = ?1",
+                params![id, branch],
+            )
+            .with_context(|| format!("saving branch of session {id}"))?;
+        Ok(())
+    }
+
     pub fn mode(&self, id: &str) -> Result<SessionMode> {
         let (auto, yolo): (bool, bool) = self
             .conn

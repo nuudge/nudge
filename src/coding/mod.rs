@@ -361,7 +361,6 @@ pub fn run_dir() -> Result<PathBuf> {
 pub struct SessionListing {
     pub id: String,
     pub name: Option<String>,
-    pub branch: Option<String>,
     pub live: bool,
     pub last_activity: chrono::DateTime<chrono::Utc>,
     pub turns: i64,
@@ -381,7 +380,6 @@ pub fn list_sessions() -> Result<Vec<SessionListing>> {
                 live: crate::core::is_listening(&session_socket_path(&l.row.id)?),
                 id: l.row.id,
                 name: l.row.name,
-                branch: l.row.branch,
                 last_activity,
                 turns: l.turns,
             })

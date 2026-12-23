@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use std::time::{Duration, SystemTime};
 
-use crate::coding;
+use crate::coding::{self, catalog};
 use crate::logging;
 
 pub fn prune_logs(older_than: Duration) -> Result<()> {
@@ -31,8 +31,12 @@ pub fn print_log(reference: &str) -> Result<()> {
 }
 
 pub fn print_sessions() -> Result<()> {
-    let sessions = coding::list_sessions()?;
-    if sessions.is_empty() {
+    let cwd = std::env::current_dir().context("could not determine cwd")?;
+    let store = coding::open_store()?;
+    let page = catalog::recent(&store, Some(&cwd.display().to_string()), usize::MAX, |id| {
+        coding::session_socket_path(id).is_ok_and(|s| crate::core::is_listening(&s))
+    })?;
+    if page.items.is_empty() {
         println!("No saved sessions for this directory.");
         return Ok(());
     }
@@ -40,20 +44,26 @@ pub fn print_sessions() -> Result<()> {
         "{:<28}  {:<36}  {:<16}  {:<7}  {:>8}  LAST USED",
         "NAME", "ID", "BRANCH", "STATE", "TURNS"
     );
-    for s in &sessions {
-        let when = s
-            .last_activity
+    for card in &page.items {
+        let when = chrono::DateTime::parse_from_rfc3339(&card.last_activity)
+            .with_context(|| format!("invalid last_activity on session {}", card.id))?
             .with_timezone(&chrono::Local)
             .format("%Y-%m-%d %H:%M");
+        let children = match card.children {
+            0 => String::new(),
+            n => format!("  +{n}"),
+        };
         println!(
-            "{:<28}  {:<36}  {:<16}  {:<7}  {:>8}  {}",
-            s.name.as_deref().unwrap_or("(unnamed)"),
-            s.id,
-            s.branch.as_deref().unwrap_or("-"),
-            if s.live { "live" } else { "ended" },
-            s.turns,
-            when,
+            "{:<28}  {:<36}  {:<16}  {:<7}  {:>8}  {when}{children}",
+            card.name.as_deref().unwrap_or("(unnamed)"),
+            card.id,
+            card.branch.as_deref().unwrap_or("-"),
+            if card.live { "live" } else { "ended" },
+            card.turns,
         );
+        if let Some(blurb) = card.summary.as_ref().or(card.first_prompt.as_ref()) {
+            println!("  {}", catalog::truncate(&catalog::one_line(blurb), 120));
+        }
     }
     println!("\nResume with: nudge --resume <name-or-id>");
     Ok(())

@@ -17,6 +17,8 @@ const SNIPPET_CHARS: usize = 150;
 pub struct SessionCard {
     pub id: String,
     pub name: Option<String>,
+    // The last git branch the session saw.
+    pub branch: Option<String>,
     pub cwd: String,
     pub last_activity: String,
     pub turns: i64,
@@ -87,8 +89,9 @@ pub fn recent(
     })
 }
 
-// Sessions whose name, summary, first prompt or one transcript message holds every word,
-// ranked in that order, newest first within a rank. A child's match surfaces its root.
+// Sessions whose name (with branch), summary, first prompt or one transcript message holds
+// every word, ranked in that order, newest first within a rank. A child's match surfaces
+// its root.
 pub fn search(
     store: &SessionStore,
     query: &str,
@@ -97,6 +100,12 @@ pub fn search(
     live: impl Fn(&str) -> bool,
 ) -> Result<Page<Hit>> {
     let words: Vec<&str> = query.split_whitespace().collect();
+    if words.is_empty() {
+        return Ok(Page {
+            total: 0,
+            items: Vec::new(),
+        });
+    }
     let lowered: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
     let catalog = Catalog::load(store)?;
     let mut transcript: HashMap<String, _> = store
@@ -111,7 +120,12 @@ pub fn search(
         if !catalog.in_scope(root, scope) {
             continue;
         }
-        let found = if contains_all(row.row.name.as_deref(), &lowered) {
+        let label = [row.row.name.as_deref(), row.row.branch.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let found = if contains_all(Some(&label), &lowered) {
             (Field::Name, None)
         } else if contains_all(row.summary.as_deref(), &lowered) {
             (Field::Summary, None)
@@ -217,6 +231,7 @@ impl Catalog {
         Ok(SessionCard {
             id: row.id.clone(),
             name: row.name.clone(),
+            branch: row.branch.clone(),
             cwd: row.cwd.clone(),
             last_activity: row.last_activity.clone(),
             turns: store.turn_count(&row.id)?,
@@ -457,6 +472,43 @@ mod tests {
         let by_name = search(&s, "changelog", None, 10, |_| false).unwrap();
         assert_eq!(by_name.items[0].field, Field::Name);
         assert_eq!(by_name.items[0].via.as_ref().unwrap().id, "kid");
+    }
+
+    #[test]
+    fn branch_matches_at_name_rank() {
+        let mut s = SessionStore::open_in_memory().unwrap();
+        session(&mut s, "on-branch", "/p", None, "unrelated");
+        s.set_name("on-branch", "relay", None).unwrap();
+        s.set_branch("on-branch", "feature-x").unwrap();
+        session(&mut s, "says-it", "/p", None, "merge feature-x");
+
+        let hits = search(&s, "feature-x", None, 10, |_| false).unwrap();
+        assert_eq!(ids(&hits, |h| &h.card.id), ["on-branch", "says-it"]);
+        assert_eq!(hits.items[0].field, Field::Name);
+        assert_eq!(hits.items[0].card.branch.as_deref(), Some("feature-x"));
+        assert_eq!(search_ids(&s, "relay feature-x"), ["on-branch"]);
+    }
+
+    #[test]
+    fn a_child_whose_parent_is_gone_is_its_own_root() {
+        let dir = std::env::temp_dir().join(format!("catalog-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("nudge.db");
+        let mut s = SessionStore::open(&path).unwrap();
+        session(&mut s, "root", "/p", None, "plan");
+        // The store enforces the edge; only a raw writer with foreign keys off can orphan.
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.pragma_update(None, "foreign_keys", false).unwrap();
+        raw.execute(
+            "INSERT INTO sessions (id, cwd, created, last_activity, state, spawned_by)
+                 VALUES ('orphan', '/p', '2099-01-01', '2099-01-01', 'ended', 'gone')",
+            [],
+        )
+        .unwrap();
+
+        let page = recent(&s, None, 10, |_| false).unwrap();
+        assert_eq!(ids(&page, |c| &c.id), ["orphan", "root"]);
+        assert_eq!(page.items[1].children, 0);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
