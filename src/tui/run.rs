@@ -25,7 +25,7 @@ use super::greeting::Greeting;
 use super::theme::Theme;
 use super::view::{self, Edited};
 use super::vim;
-use super::workspace::{Opened, Opener, Workspace};
+use super::workspace::{Listing, Opened, Opener, Workspace};
 
 pub async fn run<O: Opener>(
     opener: &O,
@@ -45,11 +45,11 @@ pub async fn run<O: Opener>(
     result
 }
 
-type Opening<'a, L> = Pin<Box<dyn Future<Output = Result<Opened<L>>> + 'a>>;
+type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + 'a>>;
 
-// Never resolves while nothing is opening, so the select! branch stays inert.
-async fn opened<L>(opening: &mut Option<Opening<'_, L>>) -> Result<Opened<L>> {
-    match opening {
+// Never resolves while there is nothing to wait for, so the select! branch stays inert.
+async fn settled<T>(pending: &mut Option<Pending<'_, T>>) -> Result<T> {
+    match pending {
         Some(f) => f.await,
         None => std::future::pending().await,
     }
@@ -63,10 +63,9 @@ async fn run_loop<O: Opener>(
     let mut input_stream = EventStream::new();
     let mut tick = tokio::time::interval(SPINNER_TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut opening: Option<Opening<'_, O::Link>> = None;
-
-    // Before the catalog loads, so the first paint never waits on it.
-    terminal.draw(|f| ws.render(f))?;
+    let mut opening: Option<Pending<'_, Opened<O::Link>>> = None;
+    // A newer query replaces the search in flight.
+    let mut finding: Option<Pending<'_, (Vec<Listing>, usize)>> = None;
 
     let mut redraw = true;
     loop {
@@ -74,10 +73,7 @@ async fn run_loop<O: Opener>(
             opening = Some(Box::pin(opener.open(target)));
         }
         if std::mem::take(&mut ws.greeting.refilter) {
-            match opener.find(&ws.greeting.query) {
-                Ok((rows, total)) => ws.greeting.set_rows(rows, total),
-                Err(e) => ws.greeting.error = Some(format!("{e:#}")),
-            }
+            finding = Some(Box::pin(opener.find(&ws.greeting.query)));
         }
         ws.apply_transition().await;
 
@@ -134,7 +130,15 @@ async fn run_loop<O: Opener>(
         redraw = true;
         tokio::select! {
             event = std::future::poll_fn(|cx| ws.poll_pages(cx)) => redraw = ws.apply(event),
-            result = opened(&mut opening) => {
+            found = settled(&mut finding) => {
+                finding = None;
+                match found {
+                    Ok((rows, total)) => ws.greeting.set_rows(rows, total),
+                    Err(e) => ws.greeting.error = Some(format!("{e:#}")),
+                }
+                redraw = ws.active.is_none();
+            }
+            result = settled(&mut opening) => {
                 opening = None;
                 ws.greeting.opening = None;
                 match result {

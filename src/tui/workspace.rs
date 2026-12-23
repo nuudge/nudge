@@ -39,7 +39,7 @@ pub trait Opener {
     type Link: SessionHandle;
     fn open(&self, target: OpenTarget) -> impl Future<Output = Result<Opened<Self::Link>>>;
     // Recent sessions for an empty query, else the matches; with the total available.
-    fn find(&self, query: &str) -> Result<(Vec<Listing>, usize)>;
+    fn find(&self, query: &str) -> impl Future<Output = Result<(Vec<Listing>, usize)>> + 'static;
 }
 
 // Dropping a page drops its link, so an owner page's lease closes and its session ends,

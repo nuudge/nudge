@@ -317,8 +317,15 @@ impl Opener for ClientOpener {
         async move { self.open_with(target, &options).await }
     }
 
-    fn find(&self, query: &str) -> Result<(Vec<Listing>, usize)> {
-        listings(&coding::open_store()?, query, coding::is_live)
+    // Off the UI thread: a transcript search over a large store takes a noticeable while.
+    fn find(&self, query: &str) -> impl Future<Output = Result<(Vec<Listing>, usize)>> + 'static {
+        let query = query.to_string();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                listings(&coding::open_store()?, &query, coding::is_live)
+            })
+            .await?
+        }
     }
 }
 
