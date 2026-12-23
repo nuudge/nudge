@@ -74,6 +74,13 @@ it ran in your shell. Quitting the TUI or closing its terminal still ends the se
 the spawner can't be reached, `nudge` exits with an error naming
 `~/.nudge/run/spawner.log`.
 
+`--resume` of a session that is already running (open in another terminal, or a headless
+`--daemon`) joins it as a **guest**: the header shows a `guest` badge and the status row
+says leaving keeps the session running. Quitting a guest TUI only detaches; the session
+stays up under whoever owns or supervises it, and nudge prints how to rejoin it.
+`/background` in a guest TUI only pauses your view, since the phone handoff belongs to the
+owner.
+
 The `--daemon` / `--attach` flags are about detaching and remote control — see
 [Remote control & relay](remote-and-relay.md). `--connect` is covered in
 [Peer agents](peers.md).

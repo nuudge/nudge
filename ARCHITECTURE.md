@@ -195,9 +195,8 @@ session state and no credentials, so sessions outlive it, and a restarted spawne
 them by their sockets.
 
 Plain `nudge` is a client. It creates or resolves the session row, sends `Ensure` for
-`--owned --resume <id>` in its cwd with its environment (`started: false` means the session
-is already running, which it refuses), then, still holding the slot, opens the **owner
-lease**: a
+`--owned --resume <id>` in its cwd with its environment, then, still holding the slot, opens
+the **owner lease**: a
 second socket connection sending `Own`, answered with `Owned { codes }` (the pairing QRs and
 codes when `$NUDGE_RELAY` is set). It attaches over the socket like any client and runs
 `tui::run` with an `OwnerHandle`, whose `detach` (`/background`) sends `Handoff` on the
@@ -206,6 +205,12 @@ lease: the host dials its relay legs so a phone can attach, and streams `Handoff
 the lease closes for any reason, so quitting the TUI or closing its terminal ends the
 session, while a backgrounded TUI keeps it up. A host nobody claims within 30 s exits, and
 only one lease is granted.
+
+`started: false` means the session is already running, owned by another TUI or running
+headless. The client then attaches as a **guest**, as `--attach` does: no lease, `is_owner:
+false`, and quitting only detaches. If the attach fails because the session ended after the
+spawner answered, the client goes back through `Ensure` (up to three tries), so a session
+that is gone by then is started and owned.
 
 Every host also listens on a Unix socket at
 `~/.nudge/run/<session-id>.sock` (mode 0600, so the trust boundary is the OS user)

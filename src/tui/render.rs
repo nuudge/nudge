@@ -19,6 +19,7 @@ use super::{MAX_INPUT_LINES, SPINNER_FRAMES};
 
 const PANEL_SPLIT_MIN_WIDTH: u16 = 100;
 const MAX_PEER_STATUS_ROWS: usize = 3;
+const GUEST_PILL: &str = " guest: leaving keeps the session running ";
 
 // Follows the tail until the reader scrolls up, and resumes once they scroll back down.
 fn settle_scroll(scroll: &mut usize, follow: &mut bool, max: usize) {
@@ -968,6 +969,10 @@ impl App {
         if self.expanded {
             pills.push(Span::styled(" expanded ", self.theme.pill));
         }
+        // Last, so it is the pill dropped last.
+        if !self.is_owner {
+            pills.push(Span::styled(GUEST_PILL, self.theme.badge_guest));
+        }
         let left_width: usize = status.iter().map(Span::width).sum();
         let status_width = status_area.width as usize;
         let pills_width = |pills: &[Span]| pills.iter().map(|p| p.width() + 1).sum::<usize>() - 1;
@@ -1689,6 +1694,31 @@ mod tests {
         app.handle_agent_event(crate::core::ControllerEvent::ContextTokens { tokens: 84_000 });
         assert_eq!(app.context_tokens, 84_000);
         assert_eq!(app.log.len(), before, "no log line for a resume count");
+    }
+
+    #[test]
+    fn a_guest_status_row_says_leaving_keeps_the_session_running() {
+        let row = |app: &mut App, width: u16| {
+            let buf = draw(app, width, 10);
+            (0..width).map(|x| buf[(x, 6)].symbol()).collect::<String>()
+        };
+        let mut app = app(false);
+        app.thinking_display = "summarized".into();
+        assert!(
+            !row(&mut app, 100).contains("guest"),
+            "an owner is no guest"
+        );
+
+        app.is_owner = false;
+        let wide = row(&mut app, 100);
+        assert!(wide.ends_with(GUEST_PILL), "{wide}");
+        assert!(wide.contains("thinking: summarized"), "{wide}");
+        let narrow = row(&mut app, 70);
+        assert!(
+            narrow.contains(GUEST_PILL.trim()),
+            "kept over thinking: {narrow}"
+        );
+        assert!(!narrow.contains("thinking:"), "{narrow}");
     }
 
     #[test]
