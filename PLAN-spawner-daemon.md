@@ -73,8 +73,8 @@ The slot carries the supervisor guarantee. Callers close the connection only aft
 so whoever brought a session up dials it first, and the target broker grants supervision to
 the first dialer when nothing else answers its prompts. A racing caller waits on the slot,
 gets `started: false`, and dials second: a plain peer edge, so a revive by it fails as
-"already taken". Plain `nudge` treats `started: false` as "already running" and holds the
-slot until its owner lease is taken.
+"already taken". Plain `nudge` joins a `started: false` session as a guest, and otherwise
+holds the slot until its owner lease is taken.
 
 The client sends `exe`, its own *stable* path: `argv[0]` when it contains a `/`, made
 absolute, else looked up on `PATH`, else `current_exe()`. For Homebrew that is the
@@ -136,7 +136,8 @@ Plain `nudge [--resume r] [--connect t] [--thinking m]`:
    resolves `--resume` with the same cwd check as today, and connects to the spawner.
    Only then does it create a new session's row, so a failed start leaves none.
 2. Sends `Ensure` for `--owned --resume <id>`, with `--connect` and `--thinking` passed
-   through. `started: false` means the session is already running, which it refuses.
+   through. `started: false` means the session is already running: the client attaches as a
+   guest (no lease, `is_owner: false`), and steps 3–4 don't apply.
 3. Still holding the slot, takes the **owner lease**: a second connection to `<id>.sock` sending `ClientFrame::Own`.
    The host answers `ServerFrame::Owned { codes }`, the three pairing QRs and codes when
    `$NUDGE_RELAY` is set.
