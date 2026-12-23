@@ -2435,9 +2435,11 @@ fn logged_lines(dir: &std::path::Path) -> Vec<String> {
 
 fn logged_rows(dir: &std::path::Path) -> Vec<crate::core::store::MessageRow> {
     let store = SessionStore::open(&dir.join("nudge.db")).unwrap();
-    let listings = store.list_by_cwd(&dir.display().to_string()).unwrap();
-    match listings.first() {
-        Some(l) => store.load_transcript(&l.row.id).unwrap(),
+    let page =
+        crate::coding::catalog::recent(&store, Some(&dir.display().to_string()), 1, |_| false)
+            .unwrap();
+    match page.items.first() {
+        Some(card) => store.load_transcript(&card.id).unwrap(),
         None => Vec::new(),
     }
 }
@@ -5648,6 +5650,101 @@ async fn control_plane_commands_answer_while_a_turn_runs() {
     assert_eq!(row.name.as_deref(), Some("auth-fix"));
 
     gate.release(1);
+    host.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+struct BranchBackend(std::sync::Arc<std::sync::Mutex<Option<String>>>);
+impl Backend for BranchBackend {
+    fn system_blocks(&self) -> Vec<SystemBlock> {
+        Vec::new()
+    }
+    fn tool_schemas(&self) -> (Vec<Value>, Option<usize>) {
+        (Vec::new(), None)
+    }
+    fn tool_summary(&self, _name: &str, _input: &Value) -> String {
+        String::new()
+    }
+    fn requires_permission(&self, _name: &str) -> bool {
+        false
+    }
+    fn permission_summary(&self, _name: &str, _input: &Value) -> String {
+        String::new()
+    }
+    async fn execute(
+        &mut self,
+        _name: &str,
+        _input: &Value,
+        _notify: &mpsc::Sender<AgentEvent>,
+    ) -> Result<String> {
+        Ok(String::new())
+    }
+    fn git_branch(&self) -> Option<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn the_store_keeps_the_last_branch_seen() {
+    let (session, dir) = mk_session();
+    let id = session.id.clone();
+    let branch = std::sync::Arc::new(std::sync::Mutex::new(Some("main".to_string())));
+    let stored = || {
+        SessionStore::open(&dir.join("nudge.db"))
+            .unwrap()
+            .session(&id)
+            .unwrap()
+            .unwrap()
+            .branch
+    };
+    let mut init = mk_control(&dir, SessionMode::Normal);
+    init.state.branch = Some("main".into());
+    let host = SessionHost::spawn(
+        mk_cfg(),
+        FakeProvider,
+        BranchBackend(branch.clone()),
+        session,
+        Vec::new(),
+        init,
+        Default::default(),
+    );
+    let mut ctrl = host.attach(ClientIdentity::human("h")).await.unwrap();
+    assert_eq!(stored().as_deref(), Some("main"), "the starting branch");
+
+    *branch.lock().unwrap() = Some("feature-x".into());
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    next_event(&mut ctrl, |ev| {
+        matches!(ev, ControllerEvent::SessionInfo { git_branch: Some(b), .. } if b == "feature-x")
+    })
+    .await;
+    assert_eq!(stored().as_deref(), Some("feature-x"));
+
+    *branch.lock().unwrap() = None;
+    ctrl.ui_tx
+        .send(UiEvent::UserMessage {
+            text: "again".into(),
+        })
+        .await
+        .unwrap();
+    next_event(&mut ctrl, |ev| {
+        matches!(
+            ev,
+            ControllerEvent::SessionInfo {
+                git_branch: None,
+                ..
+            }
+        )
+    })
+    .await;
+    assert_eq!(
+        stored().as_deref(),
+        Some("feature-x"),
+        "kept when git has none"
+    );
+
     host.shutdown().await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -20,8 +20,8 @@ this repo"* — and the agent calls its `Spawn` tool (gated: you approve every s
 subagent spends tokens autonomously). The child it creates is not a stripped-down task
 runner; it is **a full nudge session in its own process**, with the same capabilities as
 its parent: the same tools, the project's `.mcp.json` servers and skills, and its own
-conversation and session log (it shows up in `nudge --list` and the `/connect-peer`
-picker, live while it runs). It runs in the same directory under a role prompt that
+conversation and session log. `nudge --list` counts it under its parent, and
+`/connect-peer <name>` reaches it. It runs in the same directory under a role prompt that
 tells it who spawned it and that its one obligation is to deliver its result back. The
 only differences from a normal session are that its parent supervises it and that it
 cannot spawn subagents of its own. It follows the project's `AGENTS.md`, with one

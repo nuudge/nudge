@@ -193,6 +193,7 @@ impl ControlPlane {
             summarizing: false,
             outcomes,
         };
+        plane.save_branch();
         (plane, outcomes_rx)
     }
 
@@ -330,7 +331,22 @@ impl ControlPlane {
     }
 
     pub(crate) fn set_branch(&self, branch: Option<String>) -> Option<AgentEvent> {
-        self.update(|s| s.branch = branch)
+        let changed = self.update(|s| s.branch = branch);
+        if changed.is_some() {
+            self.save_branch();
+        }
+        changed
+    }
+
+    // The row keeps the last branch seen, so listings stay current without a rename. A
+    // lost write only costs a listing its freshness.
+    fn save_branch(&self) {
+        let Some(branch) = self.state.borrow().branch.clone() else {
+            return;
+        };
+        if let Err(e) = self.store.set_branch(&self.session_id, &branch) {
+            tracing::warn!(error = %format!("{e:#}"), "could not save the session branch");
+        }
     }
 
     // Called on a timer, so requests are rate-limited by its period. Failures aren't
