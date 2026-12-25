@@ -701,6 +701,31 @@ impl SessionStore {
             .with_context(|| format!("reading the first message of session {session_id}"))
     }
 
+    // Every session's first live user message, in one query.
+    pub fn first_user_messages(&self) -> Result<Vec<MessageMatch>> {
+        // SQLite fills bare columns from the row that holds the MIN.
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT session_id, MIN(ordinal), content FROM messages
+                 WHERE role = 'user' AND superseded = 0
+                 GROUP BY session_id",
+            )
+            .context("preparing first messages query")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(MessageMatch {
+                    session_id: r.get(0)?,
+                    ordinal: r.get(1)?,
+                    content: r.get(2)?,
+                })
+            })
+            .context("querying first messages")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("reading first messages")?;
+        Ok(rows)
+    }
+
     // Per session, its first live message containing every word (case-insensitive for
     // ASCII, like all LIKE matching here).
     pub fn first_message_matching(&self, words: &[&str]) -> Result<Vec<MessageMatch>> {

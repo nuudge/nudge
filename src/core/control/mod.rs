@@ -24,7 +24,8 @@ mod summary;
 pub use command::command_catalog;
 pub(crate) use command::pre_approves_permissions;
 use command::{Command, McpCommand};
-use naming::{fallback_name, short_id, title_from_response, title_prompt};
+pub(crate) use naming::short_id;
+use naming::{fallback_name, title_from_response, title_prompt};
 use summary::{conversation_text, summary_from_response, summary_model, summary_prompt};
 
 // What a session is, apart from its conversation (its lifecycle is `store::SessionState`).
