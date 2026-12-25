@@ -175,7 +175,9 @@ exclusive flock on `spawner.lock` keeps it single. Each connection opens with a 
 each way carrying the crate version and `PROTOCOL` (bumped on any change to the spawner's
 requests or replies; a Hello without it reads as 0). A client replaces a spawner whose
 `(version, protocol)` is lexicographically older than its own and keeps an equal or newer
-one, so spawner requests only ever grow: a newer spawner keeps serving older clients.
+one, so spawner requests only ever grow: a newer spawner keeps serving older clients. The
+spawner's Hello also says whether its own binary is gone (a removed worktree, `cargo
+clean`); a client replaces such a spawner too, since it can no longer start hosts.
 
 Every per-user path (`~/.nudge` in this document) comes from `core::nudge_home()`:
 `$NUDGE_HOME` when set, else `~/.nudge`. A different `NUDGE_HOME` is a separate instance with
