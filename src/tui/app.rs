@@ -132,6 +132,8 @@ pub(super) struct App {
     // Applied by the run loop, which owns the terminal the editor needs.
     pub(super) view_requested: bool,
     pub(super) draft_requested: bool,
+    // Applied by the workspace, which holds the greeting.
+    pub(super) show_greeting: bool,
     // Present only on the owner TUI with NUDGE_RELAY set.
     pub(super) pairing_qr: Option<String>,
     pub(super) pairing_code: Option<String>,
@@ -239,6 +241,7 @@ impl App {
             pending_transition: None,
             view_requested: false,
             draft_requested: false,
+            show_greeting: false,
             pairing_qr: cfg.pairing_qr,
             pairing_code: cfg.pairing_code,
             pairing_qr_watch: cfg.pairing_qr_watch,

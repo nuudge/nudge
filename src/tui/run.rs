@@ -1,7 +1,7 @@
 use anyhow::Result;
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyEventKind,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::style::Print;
@@ -11,170 +11,88 @@ use crossterm::terminal::{
 use futures::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use std::future::Future;
 use std::io::{self, Stdout, Write};
+use std::pin::Pin;
 use std::task::Poll;
-use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
-use crate::core::{
-    ClientIdentity, Controller, ControllerEvent, HandoffStatus, SessionHandle, UiEvent,
-};
+use crate::core::{ClientIdentity, SessionHandle};
 
 use super::SPINNER_TICK;
-use super::app::{App, LogEntry, Mode, UiConfig};
+use super::app::{App, LogEntry};
+use super::greeting::{Greeting, Request};
+use super::theme::Theme;
 use super::view::{self, Edited};
 use super::vim;
+use super::workspace::{Listing, Opened, Opener, Reply, Workspace};
 
-pub async fn run<H: SessionHandle>(
-    host: &H,
-    cfg: UiConfig,
+pub async fn run<O: Opener>(
+    opener: &O,
     who: ClientIdentity,
-    initial: Controller,
-    handoff_rx: Option<mpsc::Receiver<HandoffStatus>>,
+    first: Option<Opened<O::Link>>,
+    cwd: String,
+    theme: Theme,
 ) -> Result<()> {
     let mut terminal = setup_terminal()?;
-    let result = run_loop(&mut terminal, host, cfg, who, initial, handoff_rx).await;
+    let mut ws = Workspace::new(Greeting::new(cwd, theme), who);
+    match first {
+        Some(opened) => ws.add(opened),
+        None => ws.greeting.refilter = true,
+    }
+    let result = run_loop(&mut terminal, opener, &mut ws).await;
     restore_terminal(&mut terminal)?;
     result
 }
 
-// Never resolves while detached (None), so the select! branch stays inert.
-async fn recv_events(
-    events: &mut Option<mpsc::UnboundedReceiver<ControllerEvent>>,
-) -> Option<ControllerEvent> {
-    match events {
-        Some(rx) => rx.recv().await,
+type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + 'a>>;
+
+// Never resolves while there is nothing to wait for, so the select! branch stays inert.
+async fn settled<T>(pending: &mut Option<Pending<'_, T>>) -> Result<T> {
+    match pending {
+        Some(f) => f.await,
         None => std::future::pending().await,
     }
 }
 
-// Inert when no relay is configured.
-async fn recv_handoff(rx: &mut Option<mpsc::Receiver<HandoffStatus>>) -> Option<HandoffStatus> {
-    match rx {
-        Some(r) => r.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn run_loop<H: SessionHandle>(
+async fn run_loop<O: Opener>(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    host: &H,
-    cfg: UiConfig,
-    who: ClientIdentity,
-    initial: Controller,
-    mut handoff_rx: Option<mpsc::Receiver<HandoffStatus>>,
+    opener: &O,
+    ws: &mut Workspace<O::Link>,
 ) -> Result<()> {
-    let mut app = App::new(cfg);
-
-    // Some while Foreground, None while Background; swapped at the transitions below.
-    let mut events: Option<mpsc::UnboundedReceiver<ControllerEvent>> = Some(initial.events);
-    let mut ui_tx: Option<mpsc::Sender<UiEvent>> = Some(initial.ui_tx);
-
     let mut input_stream = EventStream::new();
     let mut tick = tokio::time::interval(SPINNER_TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut opening: Option<Pending<'_, Opened<O::Link>>> = None;
+    // A newer query replaces the search in flight.
+    let mut finding: Option<Pending<'_, (Vec<Listing>, usize)>> = None;
+    let mut asking: Option<Pending<'_, Reply>> = None;
 
-    terminal.draw(|f| app.render(f))?;
-
+    let mut redraw = true;
     loop {
-        let mut redraw = true;
-        tokio::select! {
-            maybe_event = recv_events(&mut events) => {
-                match maybe_event {
-                    Some(event) => {
-                        app.handle_agent_event(event);
-                        // Drain the queue before redrawing: a bulk replay floods the
-                        // channel, and this collapses N re-renders into ~1.
-                        if let Some(rx) = events.as_mut() {
-                            while let Ok(event) = rx.try_recv() {
-                                app.handle_agent_event(event);
-                            }
-                        }
-                    }
-                    None => break, // stream closed (session ended)
-                }
-            }
-            maybe_status = recv_handoff(&mut handoff_rx) => {
-                match maybe_status {
-                    Some(status) => app.handoff_status = Some(status),
-                    // Channel closed — stop polling so the branch doesn't spin.
-                    None => {
-                        handoff_rx = None;
-                        redraw = false;
-                    }
-                }
-            }
-            maybe_input = input_stream.next() => {
-                match maybe_input {
-                    Some(Ok(ev)) => {
-                        redraw = handle_input(&mut app, ev, ui_tx.as_ref());
-                        redraw |= drain_ready(&mut input_stream, &mut app, ui_tx.as_ref()).await?;
-                    }
-                    Some(Err(e)) => return Err(e.into()),
-                    None => break,
-                }
-            }
-            _ = tick.tick() => {
-                if app.status.is_empty() {
-                    redraw = false; // idle — no spinner to animate
-                } else {
-                    app.spinner_frame = app.spinner_frame.wrapping_add(1);
-                }
-            }
+        match ws.take_request() {
+            Some(Request::Open(target)) => opening = Some(Box::pin(opener.open(target))),
+            Some(Request::Ask(message)) => asking = Some(Box::pin(opener.ask(message))),
+            _ => {}
         }
-
-        if let Some(target) = app.pending_transition.take() {
-            match target {
-                Mode::Background => {
-                    // detach() fires the host's handoff hook (bind socket / dial relay).
-                    host.detach();
-                    events = None;
-                    ui_tx = None;
-                    app.enter_background();
-                }
-                Mode::Foreground => {
-                    // No reclaim: the broker is multi-attach, so this controller rejoins
-                    // alongside any others (e.g. a paired phone).
-                    match host.attach_force(who.clone()).await {
-                        Some(c) => {
-                            app.enter_foreground();
-                            events = Some(c.events);
-                            ui_tx = Some(c.ui_tx);
-                        }
-                        // attach fails only if the broker is gone (session ended).
-                        None => app.push(LogEntry::Warn(
-                            "could not foreground — session has ended".into(),
-                        )),
-                    }
-                }
-            }
+        if std::mem::take(&mut ws.greeting.refilter) {
+            finding = Some(Box::pin(opener.find(&ws.greeting.filter.text)));
         }
+        ws.apply_transition().await;
 
-        if let Some(text) = app.vim.as_mut().and_then(|v| v.take_clipboard()) {
+        if let Some(text) = ws
+            .active_app()
+            .and_then(|app| app.vim.as_mut())
+            .and_then(|v| v.take_clipboard())
+        {
             let out = terminal.backend_mut();
             out.write_all(vim::osc52(&text).as_bytes())?;
             out.flush()?;
         }
 
-        let editor_job = if std::mem::take(&mut app.view_requested) {
-            match view::conversation_markdown(&app.log, &app.self_name) {
-                None => {
-                    app.push(LogEntry::Info("nothing to view yet".into()));
-                    app.auto_scroll = true;
-                    None
-                }
-                Some((text, line)) => Some((false, text, line)),
-            }
-        } else if std::mem::take(&mut app.draft_requested) {
-            app.vim.as_ref().map(|v| {
-                let draft = v.text();
-                let last_line = draft.split('\n').count();
-                (true, format!("{draft}\n"), last_line)
-            })
-        } else {
-            None
-        };
-        if let Some((is_draft, text, line)) = editor_job {
+        if let Some(app) = ws.active_app()
+            && let Some((is_draft, text, line)) = editor_job(app)
+        {
             // EventStream's reader thread would steal the editor's keystrokes;
             // dropping the stream stops it.
             drop(input_stream);
@@ -205,39 +123,89 @@ async fn run_loop<H: SessionHandle>(
             }
         }
 
-        if app.quit {
+        if ws.quitting() {
             break;
         }
         if redraw {
-            terminal.draw(|f| app.render(f))?;
+            terminal.draw(|f| ws.render(f))?;
+        }
+
+        redraw = true;
+        tokio::select! {
+            event = std::future::poll_fn(|cx| ws.poll_pages(cx)) => redraw = ws.apply(event),
+            found = settled(&mut finding) => {
+                finding = None;
+                match found {
+                    Ok((rows, total)) => ws.greeting.set_rows(rows, total),
+                    Err(e) => ws.greeting.error = Some(format!("{e:#}")),
+                }
+                redraw = ws.active.is_none();
+            }
+            reply = settled(&mut asking) => {
+                asking = None;
+                match reply {
+                    Ok(reply) => ws.greeting.answered(reply),
+                    Err(e) => {
+                        ws.greeting.asking = false;
+                        ws.greeting.error = Some(format!("{e:#}"));
+                    }
+                }
+                redraw = ws.active.is_none();
+            }
+            result = settled(&mut opening) => {
+                opening = None;
+                ws.greeting.opening = None;
+                match result {
+                    Ok(page) => ws.add(page),
+                    Err(e) => ws.greeting.error = Some(format!("{e:#}")),
+                }
+            }
+            maybe_input = input_stream.next() => {
+                match maybe_input {
+                    Some(Ok(ev)) => {
+                        redraw = ws.handle_input(ev);
+                        redraw |= drain_ready(&mut input_stream, ws).await?;
+                    }
+                    Some(Err(e)) => return Err(e.into()),
+                    None => break,
+                }
+            }
+            _ = tick.tick() => {
+                let spinner = match ws.active {
+                    Some(i) => (!ws.pages[i].app.status.is_empty())
+                        .then_some(&mut ws.pages[i].app.spinner_frame),
+                    None => (ws.greeting.opening.is_some() || ws.greeting.asking)
+                        .then_some(&mut ws.greeting.spinner_frame),
+                };
+                match spinner {
+                    Some(frame) => *frame = frame.wrapping_add(1),
+                    None => redraw = false, // idle — no spinner to animate
+                }
+            }
         }
     }
 
     Ok(())
 }
 
-// Returns whether the event changed anything worth a redraw.
-fn handle_input(app: &mut App, ev: Event, ui_tx: Option<&mpsc::Sender<UiEvent>>) -> bool {
-    match ev {
-        Event::Key(key) if key.kind == KeyEventKind::Press => {
-            match app.mode {
-                Mode::Foreground => {
-                    if let Some(tx) = ui_tx {
-                        app.handle_key(key, tx);
-                    }
-                }
-                Mode::Background => app.handle_background_key(key),
+fn editor_job(app: &mut App) -> Option<(bool, String, usize)> {
+    if std::mem::take(&mut app.view_requested) {
+        match view::conversation_markdown(&app.log, &app.self_name) {
+            None => {
+                app.push(LogEntry::Info("nothing to view yet".into()));
+                app.auto_scroll = true;
+                None
             }
-            true
+            Some((text, line)) => Some((false, text, line)),
         }
-        Event::Paste(text) if app.mode == Mode::Foreground => {
-            app.handle_paste(text);
-            true
-        }
-        // False for a motion or button report nudge doesn't act on.
-        Event::Mouse(ev) if app.mode == Mode::Foreground => app.handle_mouse(ev),
-        Event::Resize(..) => true,
-        _ => false,
+    } else if std::mem::take(&mut app.draft_requested) {
+        app.vim.as_ref().map(|v| {
+            let draft = v.text();
+            let last_line = draft.split('\n').count();
+            (true, format!("{draft}\n"), last_line)
+        })
+    } else {
+        None
     }
 }
 
@@ -245,22 +213,14 @@ fn handle_input(app: &mut App, ev: Event, ui_tx: Option<&mpsc::Sender<UiEvent>>)
 // costs one redraw. Stops at anything the run loop must act on before more input.
 // `poll!` registers this task's waker: a no-op waker would park crossterm's wake thread
 // on it and stall input.
-async fn drain_ready<S>(
-    input: &mut S,
-    app: &mut App,
-    ui_tx: Option<&mpsc::Sender<UiEvent>>,
-) -> io::Result<bool>
+async fn drain_ready<S, L: SessionHandle>(input: &mut S, ws: &mut Workspace<L>) -> io::Result<bool>
 where
     S: futures::Stream<Item = io::Result<Event>> + Unpin,
 {
     let mut redraw = false;
-    while app.pending_transition.is_none()
-        && !app.quit
-        && !app.view_requested
-        && !app.draft_requested
-    {
+    while !ws.must_act() {
         match futures::poll!(input.next()) {
-            Poll::Ready(Some(ev)) => redraw |= handle_input(app, ev?, ui_tx),
+            Poll::Ready(Some(ev)) => redraw |= ws.handle_input(ev?),
             Poll::Ready(None) | Poll::Pending => break,
         }
     }
@@ -340,22 +300,47 @@ mod tests {
 
     #[tokio::test]
     async fn queued_input_is_handled_in_one_pass_and_stops_where_the_loop_must_act() {
-        let (tx, _rx) = mpsc::channel(4);
-        let mut app = super::super::input::tests::test_app();
+        let mut ws = super::super::workspace::tests::workspace();
+        let _remote = super::super::workspace::tests::open(&mut ws, "s");
         let typed = ['a', 'b', 'c'].map(|c| key(KeyCode::Char(c), KeyModifiers::NONE));
         let mut input = futures::stream::iter(typed).chain(futures::stream::pending());
-        assert!(drain_ready(&mut input, &mut app, Some(&tx)).await.unwrap());
-        assert_eq!(app.input, "abc", "drained up to the first pending poll");
+        assert!(drain_ready(&mut input, &mut ws).await.unwrap());
+        assert_eq!(
+            ws.pages[0].app.input, "abc",
+            "drained up to the first pending poll"
+        );
 
         let burst = [
             key(KeyCode::Char('g'), KeyModifiers::CONTROL),
             key(KeyCode::Char('x'), KeyModifiers::NONE),
         ];
         let mut input = futures::stream::iter(burst);
-        drain_ready(&mut input, &mut app, Some(&tx)).await.unwrap();
-        assert!(app.view_requested);
-        assert_eq!(app.input, "abc", "keys after an editor request wait for it");
+        drain_ready(&mut input, &mut ws).await.unwrap();
+        assert!(ws.pages[0].app.view_requested);
+        assert_eq!(
+            ws.pages[0].app.input, "abc",
+            "keys after an editor request wait for it"
+        );
         assert!(input.next().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_open_request_from_the_greeting_stops_the_drain() {
+        let mut ws = super::super::workspace::tests::workspace();
+        let burst = [
+            key(KeyCode::Enter, KeyModifiers::NONE),
+            key(KeyCode::Char('x'), KeyModifiers::NONE),
+        ];
+        let mut input = futures::stream::iter(burst);
+        drain_ready(&mut input, &mut ws).await.unwrap();
+        assert_eq!(
+            ws.take_request(),
+            Some(Request::Open(super::super::workspace::OpenTarget::Fresh))
+        );
+        assert_eq!(
+            ws.greeting.filter.text, "",
+            "typing waits for the open to start"
+        );
     }
 
     #[test]

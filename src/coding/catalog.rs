@@ -4,7 +4,8 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::core::store::{CatalogRow, SessionState, SessionStore};
+pub use crate::core::store::SessionCard;
+use crate::core::store::{CatalogRow, SessionStore};
 use crate::llm::{
     CODE_EXECUTION_NOTICE, ContentBlock, Message, WEB_FETCH_TOOL, WEB_SEARCH_TOOL,
     web_fetch_result, web_fetch_url, web_search_query, web_search_results,
@@ -12,23 +13,6 @@ use crate::llm::{
 
 const FIRST_PROMPT_CHARS: usize = 200;
 const SNIPPET_CHARS: usize = 150;
-
-#[derive(Debug, Clone, Serialize)]
-pub struct SessionCard {
-    pub id: String,
-    pub name: Option<String>,
-    /// The last branch the session's cwd was seen on.
-    pub branch: Option<String>,
-    pub cwd: String,
-    pub last_activity: String,
-    pub turns: i64,
-    pub state: SessionState,
-    pub live: bool,
-    pub summary: Option<String>,
-    pub first_prompt: Option<String>,
-    // Every session spawned beneath this one, at any depth.
-    pub children: usize,
-}
 
 // Declared in rank order: the derived `Ord` ranks hits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
