@@ -13,7 +13,7 @@ use super::wire::{FrameReader, FrameWriter, LineReader, LineWriter};
 // replaces a spawner whose (version, protocol) is older than its own, so a same-version
 // build with new requests must still win. Changes must stay additive, since a newer spawner
 // keeps serving older clients. A Hello without the field is 0, from before it existed.
-pub const PROTOCOL: u32 = 3;
+pub const PROTOCOL: u32 = 4;
 
 // One request per connection, after a Hello each way that carries the versions.
 #[derive(Debug, Serialize, Deserialize)]
@@ -95,10 +95,14 @@ impl HostMode {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum SpawnerReply {
+    // `exe_missing`: the binary this spawner starts hosts with is gone (a removed worktree,
+    // `cargo clean`), so a client replaces it as if it were older.
     Hello {
         version: String,
         #[serde(default)]
         protocol: u32,
+        #[serde(default)]
+        exe_missing: bool,
     },
     // The session listens. `started` = this request started it. The session's slot stays
     // held for this caller until it closes the connection.
@@ -116,6 +120,7 @@ pub struct SpawnerConn {
     writer: LineWriter<OwnedWriteHalf>,
     pub version: String,
     pub protocol: u32,
+    pub exe_missing: bool,
 }
 
 impl SpawnerConn {
@@ -129,6 +134,7 @@ impl SpawnerConn {
             writer: LineWriter(write_half),
             version: String::new(),
             protocol: 0,
+            exe_missing: false,
         };
         conn.writer
             .send(&SpawnerRequest::Hello {
@@ -137,9 +143,14 @@ impl SpawnerConn {
             })
             .await?;
         match conn.reader.recv().await? {
-            Some(SpawnerReply::Hello { version, protocol }) => {
+            Some(SpawnerReply::Hello {
+                version,
+                protocol,
+                exe_missing,
+            }) => {
                 conn.version = version;
                 conn.protocol = protocol;
+                conn.exe_missing = exe_missing;
             }
             other => anyhow::bail!("unexpected spawner handshake: {other:?}"),
         }
@@ -161,7 +172,7 @@ impl SpawnerConn {
 pub async fn serve_spawner_conn<R, W, F, Fut, S>(
     mut reader: R,
     mut writer: W,
-    (version, protocol): (&str, u32),
+    hello: SpawnerReply,
     hold: Duration,
     handle: F,
 ) -> Result<()>
@@ -177,12 +188,7 @@ where
         None => return Ok(()),
         Some(other) => anyhow::bail!("expected Hello, got {other:?}"),
     }
-    writer
-        .send(&SpawnerReply::Hello {
-            version: version.into(),
-            protocol,
-        })
-        .await?;
+    writer.send(&hello).await?;
     let Some(request) = reader.recv().await? else {
         return Ok(());
     };
@@ -203,7 +209,14 @@ mod tests {
     #[test]
     fn a_hello_without_a_protocol_is_protocol_zero() {
         let old: SpawnerReply = serde_json::from_str(r#"{"Hello":{"version":"0.9.0"}}"#).unwrap();
-        assert!(matches!(old, SpawnerReply::Hello { protocol: 0, .. }));
+        assert!(matches!(
+            old,
+            SpawnerReply::Hello {
+                protocol: 0,
+                exe_missing: false,
+                ..
+            }
+        ));
         let new = serde_json::to_string(&SpawnerRequest::Hello {
             version: "0.9.0".into(),
             protocol: PROTOCOL,
@@ -213,6 +226,19 @@ mod tests {
             new,
             format!(r#"{{"Hello":{{"version":"0.9.0","protocol":{PROTOCOL}}}}}"#)
         );
+        let reply = serde_json::to_string(&SpawnerReply::Hello {
+            version: "0.9.0".into(),
+            protocol: PROTOCOL,
+            exe_missing: true,
+        })
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_str(&reply).unwrap(),
+            SpawnerReply::Hello {
+                exe_missing: true,
+                ..
+            }
+        ));
     }
 
     // What a relayed caller could send: names and typed options, never a command line.
