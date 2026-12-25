@@ -25,6 +25,7 @@ const ASK_HEIGHT: u16 = 4;
 // Session list items, New session included; each is two rows.
 const MAX_ITEMS: usize = 6;
 const MIN_ITEMS: usize = 3;
+const MAX_ERROR_LINES: usize = 4;
 
 // Where the greeting's column goes: bounded, centered both ways. A short terminal gives up
 // spacing first, then list items, then the full badge; the inputs always get their rows.
@@ -36,10 +37,11 @@ pub(super) struct Plan {
     pub(super) items: usize,
 }
 
-pub(super) fn plan(area: Rect) -> Plan {
-    let width = area.width.min(COLUMN_MAX);
+// `footer` is the status rows under Sessions: one, or a wrapped error's.
+pub(super) fn plan(area: Rect, footer: u16) -> Plan {
+    let width = column_width(area);
     let height = |full: bool, gap: u16, items: usize| {
-        (if full { BADGE_HEIGHT } else { 1 }) + ASK_HEIGHT + 3 + 2 * items as u16 + 1 + 3 * gap
+        (if full { BADGE_HEIGHT } else { 1 }) + ASK_HEIGHT + 3 + 2 * items as u16 + footer + 3 * gap
     };
     let badges: &[bool] = if width as usize >= LOGO[0].chars().count() {
         &[true, false]
@@ -72,6 +74,49 @@ pub(super) fn plan(area: Rect) -> Plan {
         gap,
         items,
     }
+}
+
+fn column_width(area: Rect) -> u16 {
+    area.width.min(COLUMN_MAX)
+}
+
+// Word-wraps an error into at most `max` lines of `width`, ending in … if it runs over.
+fn wrap_error(text: &str, width: usize, max: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.lines() {
+        let mut line = String::new();
+        for word in sanitize_span_text(paragraph).split_whitespace() {
+            let mut word: Vec<char> = word.chars().collect();
+            loop {
+                let used = line.chars().count();
+                let sep = usize::from(used > 0);
+                if used + sep + word.len() <= width {
+                    if sep == 1 {
+                        line.push(' ');
+                    }
+                    line.extend(word);
+                    break;
+                }
+                if used > 0 {
+                    lines.push(std::mem::take(&mut line));
+                } else {
+                    let rest = word.split_off(width);
+                    lines.push(word.into_iter().collect());
+                    word = rest;
+                }
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    if lines.len() > max {
+        lines.truncate(max);
+        let last = &mut lines[max - 1];
+        *last = truncate_chars(&format!("{last} …"), width);
+    }
+    lines
 }
 
 // Typing goes to the focused pane; Tab moves between them.
@@ -285,6 +330,7 @@ impl Greeting {
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
+        self.error = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c') if ctrl => self.request = Some(Request::Quit),
@@ -353,7 +399,12 @@ impl Greeting {
     }
 
     pub(super) fn render(&mut self, f: &mut ratatui::Frame, open: &[String]) {
-        let plan = plan(f.area());
+        // Inside the footer's one-column indent.
+        let error_lines = match (&self.opening, &self.error) {
+            (None, Some(e)) => wrap_error(e, column_width(f.area()) as usize - 1, MAX_ERROR_LINES),
+            _ => Vec::new(),
+        };
+        let plan = plan(f.area(), error_lines.len().max(1) as u16);
         let gap = Constraint::Length(plan.gap);
         let [badge, _, agent, _, catalog, _, footer] = Layout::vertical([
             Constraint::Length(if plan.full_badge { BADGE_HEIGHT } else { 1 }),
@@ -362,7 +413,7 @@ impl Greeting {
             gap,
             Constraint::Length(3 + 2 * plan.items as u16),
             gap,
-            Constraint::Length(1),
+            Constraint::Length(error_lines.len().max(1) as u16),
         ])
         .areas(plan.column);
         let width = plan.column.width as usize;
@@ -424,16 +475,19 @@ impl Greeting {
         });
 
         let theme = &self.theme;
+        if !error_lines.is_empty() {
+            let lines: Vec<Line> = error_lines
+                .into_iter()
+                .map(|l| Line::styled(format!(" {l}"), theme.error))
+                .collect();
+            f.render_widget(Paragraph::new(lines), footer);
+            return;
+        }
         let status = if let Some(label) = &self.opening {
             let spin = SPINNER_FRAMES[self.spinner_frame % SPINNER_FRAMES.len()];
             Line::styled(
                 truncate_chars(&format!(" {spin} opening {label}…"), width),
                 theme.muted,
-            )
-        } else if let Some(e) = &self.error {
-            Line::styled(
-                truncate_chars(&format!(" {}", sanitize_span_text(e)), width),
-                theme.error,
             )
         } else {
             let count = if self.total > self.rows.len() {
@@ -838,7 +892,7 @@ mod tests {
 
     #[test]
     fn short_terminals_give_up_spacing_then_items_then_the_full_badge() {
-        let at = |w, h| plan(Rect::new(0, 0, w, h));
+        let at = |w, h| plan(Rect::new(0, 0, w, h), 1);
         let roomy = at(120, 40);
         assert_eq!(
             (roomy.full_badge, roomy.gap, roomy.items),
@@ -871,7 +925,7 @@ mod tests {
             assert!(text.contains("Ask") && text.contains("Sessions"), "{text}");
             assert!(row_of(&rows, "│ > ") < row_of(&rows, "│ / "), "{text}");
             assert!(text.contains("New session"), "{text}");
-            let full = plan(Rect::new(0, 0, w, h)).full_badge;
+            let full = plan(Rect::new(0, 0, w, h), 1).full_badge;
             assert_eq!(text.contains(LOGO[1]), full, "{w}×{h}:\n{text}");
             if !full {
                 assert!(text.contains("nudge v"), "the one-line badge:\n{text}");
@@ -934,6 +988,58 @@ mod tests {
         );
     }
 
+    const LONG_ERROR: &str = "starting session b9b431da-1111-2222-3333-444444444444: running \
+        /Users/someone/knowledge_base/projects/nudge/target/release/nudge: No such file or \
+        directory (os error 2)";
+
+    #[test]
+    fn a_long_error_is_shown_in_full_over_several_lines_and_the_inputs_stay() {
+        for (w, h) in [(80, 24), (120, 40)] {
+            let mut g = greeting();
+            g.error = Some(LONG_ERROR.into());
+            let rows = screen(&mut g, w, h);
+            let text = rows.join("\n");
+            let shown: String = rows
+                .iter()
+                .filter(|r| !r.contains('│') && !r.contains('╰') && !r.contains('╭'))
+                .flat_map(|r| r.split_whitespace())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(shown.contains(LONG_ERROR), "{w}×{h}:\n{text}");
+            assert!(text.contains("│ > ") && text.contains("│ / "), "{text}");
+            assert!(
+                !text.contains("Ctrl-C quit"),
+                "the error replaces the hints"
+            );
+            if (w, h) == (80, 24) {
+                let p = plan(Rect::new(0, 0, w, h), 3);
+                assert_eq!(
+                    (p.full_badge, p.items),
+                    (true, 4),
+                    "the list gave up a row pair"
+                );
+            }
+            press(&mut g, KeyCode::Down);
+            assert!(g.error.is_none(), "a keypress clears it");
+        }
+    }
+
+    #[test]
+    fn an_error_past_four_lines_ends_in_an_ellipsis_and_long_words_break() {
+        let lines = wrap_error(&"word ".repeat(40), 20, 4);
+        assert_eq!(lines.len(), 4);
+        assert!(
+            lines[3].ends_with('…') && lines[3].chars().count() <= 20,
+            "{lines:?}"
+        );
+        assert_eq!(
+            wrap_error("abcdefghij", 4, 4),
+            ["abcd", "efgh", "ij"],
+            "a word wider than the line breaks"
+        );
+        assert_eq!(wrap_error("a\nb", 10, 4), ["a", "b"], "newlines are kept");
+    }
+
     // `cargo test greeting_snapshot -- --ignored --nocapture` prints the screens.
     #[test]
     #[ignore]
@@ -941,6 +1047,9 @@ mod tests {
         for (w, h) in [(120, 40), (80, 24)] {
             println!("{w}×{h}\n{}\n", screen(&mut greeting(), w, h).join("\n"));
         }
+        let mut g = greeting();
+        g.error = Some(LONG_ERROR.into());
+        println!("80×24, an error\n{}", screen(&mut g, 80, 24).join("\n"));
     }
 
     #[test]
