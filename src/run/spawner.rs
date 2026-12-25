@@ -139,10 +139,16 @@ async fn handle_conn(
     hosting: Arc<Hosting>,
 ) {
     let (read_half, write_half) = stream.into_split();
+    let exe_missing = !hosting.exe.is_file();
+    let hello = move || SpawnerReply::Hello {
+        version: VERSION.into(),
+        protocol: PROTOCOL,
+        exe_missing,
+    };
     let served = serve_spawner_conn(
         LineReader::new(BufReader::new(read_half)),
         LineWriter(write_half),
-        (VERSION, PROTOCOL),
+        hello(),
         SLOT_HOLD,
         |request| async move {
             match request {
@@ -157,13 +163,7 @@ async fn handle_conn(
                     let _ = stop.try_send(());
                     (SpawnerReply::Stopping, None)
                 }
-                SpawnerRequest::Hello { .. } => (
-                    SpawnerReply::Hello {
-                        version: VERSION.into(),
-                        protocol: PROTOCOL,
-                    },
-                    None,
-                ),
+                SpawnerRequest::Hello { .. } => (hello(), None),
             }
         },
     )
@@ -210,6 +210,11 @@ async fn ensure_with_login_env(
     let args = host.args(&session)?;
     let socket = hosting.run_dir.join(format!("{session}.sock"));
     ensure(slots, &socket, || async {
+        anyhow::ensure!(
+            hosting.exe.is_file(),
+            "the spawner's nudge binary at {} is gone; run `nudge --spawner-stop` and retry",
+            hosting.exe.display()
+        );
         let login = hosting.login.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
         let env = login
             .env(&cwd, &hosting.nudge_home, login_env::TIMEOUT)
@@ -419,9 +424,9 @@ fn caller_env() -> Vec<(String, String)> {
     env
 }
 
-// Starts the spawner if none answers, and replaces one older than this binary. A newer
-// one is kept: requests are additive, and a pre-upgrade session must not downgrade it.
-// Fails within seconds, never hangs: every wait is bounded.
+// Starts the spawner if none answers, and replaces one older than this binary or whose
+// binary is gone. A newer one is kept: requests are additive, and a pre-upgrade session
+// must not downgrade it. Fails within seconds, never hangs: every wait is bounded.
 pub async fn connect() -> Result<SpawnerConn> {
     let dir = coding::run_dir()?;
     let log = dir.join(LOG);
@@ -437,11 +442,11 @@ pub async fn connect() -> Result<SpawnerConn> {
 async fn connect_in(dir: &Path) -> Result<SpawnerConn> {
     let socket = dir.join(SOCKET);
     if let Ok(mut conn) = handshake(&socket).await {
-        if !is_older((&conn.version, conn.protocol), (VERSION, PROTOCOL)) {
+        if !conn.exe_missing && !is_older((&conn.version, conn.protocol), (VERSION, PROTOCOL)) {
             return Ok(conn);
         }
         let old = format!("{} protocol {}", conn.version, conn.protocol);
-        tracing::info!(%old, new = VERSION, protocol = PROTOCOL, "replacing an older spawner");
+        tracing::info!(%old, new = VERSION, protocol = PROTOCOL, exe_missing = conn.exe_missing, "replacing the spawner");
         // A racing client may have stopped it first.
         let _ = conn.request(SpawnerRequest::Stop).await;
         anyhow::ensure!(
@@ -724,7 +729,7 @@ mod tests {
     // A protocol-2 spawner can't parse this `HostMode`, so a client stops it to replace it.
     #[tokio::test]
     async fn an_older_protocol_spawner_is_stopped() {
-        assert_eq!(PROTOCOL, 3);
+        assert_eq!(PROTOCOL, 4);
         let dir = temp_path("d");
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join(SOCKET);
@@ -737,7 +742,11 @@ mod tests {
                 serve_spawner_conn(
                     LineReader::new(BufReader::new(r)),
                     LineWriter(w),
-                    (VERSION, 2),
+                    SpawnerReply::Hello {
+                        version: VERSION.into(),
+                        protocol: 2,
+                        exe_missing: false,
+                    },
                     SLOT_HOLD,
                     |request| {
                         stopped = matches!(request, SpawnerRequest::Stop);
@@ -758,6 +767,56 @@ mod tests {
             .await
             .expect("the protocol-2 spawner was never stopped")
             .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Its binary went with a removed worktree: it can't start hosts in other directories,
+    // so even a same-version client replaces it.
+    #[tokio::test]
+    async fn a_spawner_whose_binary_is_gone_is_replaced() {
+        let dir = temp_path("d");
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join(SOCKET);
+        let hosting = Arc::new(Hosting {
+            exe: dir.join("removed/nudge"),
+            login: Err("tests never capture a login shell here".into()),
+            nudge_home: "/nudge-home".into(),
+            run_dir: dir.clone(),
+        });
+        let serving = tokio::spawn(accept_loop(
+            transport::bind_listener(&socket).unwrap(),
+            hosting,
+        ));
+
+        let mut conn = SpawnerConn::open(&socket, VERSION, PROTOCOL).await.unwrap();
+        assert!(conn.exe_missing);
+        let reply = conn
+            .request(SpawnerRequest::EnsureInDir(EnsureInDirRequest {
+                session: "s1".into(),
+                cwd: "/".into(),
+                host: HostMode::Owned {
+                    thinking: None,
+                    connect: None,
+                },
+            }))
+            .await
+            .unwrap();
+        let SpawnerReply::Failed { error } = reply else {
+            panic!("expected Failed, got {reply:?}");
+        };
+        assert!(
+            error.contains("removed/nudge is gone") && error.contains("--spawner-stop"),
+            "{error}"
+        );
+        drop(conn);
+
+        // The relaunch then fails (the test binary isn't nudge); only the Stop matters.
+        let _ = tokio::time::timeout(Duration::from_secs(10), connect_in(&dir)).await;
+        let reason = tokio::time::timeout(Duration::from_secs(2), serving)
+            .await
+            .expect("the spawner with a missing binary was never stopped")
+            .unwrap();
+        assert_eq!(reason, "asked to stop");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -832,7 +891,13 @@ mod tests {
                 .is_none()
         );
         drop(held);
-        assert!(take_lock(&path, Duration::ZERO).await.unwrap().is_some());
+        // A concurrent test's `launch` fork shares the lock until its child execs.
+        assert!(
+            take_lock(&path, Duration::from_secs(2))
+                .await
+                .unwrap()
+                .is_some()
+        );
         std::fs::remove_file(&path).ok();
     }
 
@@ -917,6 +982,7 @@ mod tests {
         let mut conn = SpawnerConn::open(&socket, "0.0.1", 0).await.unwrap();
         assert_eq!(conn.version, VERSION);
         assert_eq!(conn.protocol, PROTOCOL);
+        assert!(!conn.exe_missing);
         assert!(matches!(
             conn.request(SpawnerRequest::Stop).await.unwrap(),
             SpawnerReply::Stopping
