@@ -1,11 +1,15 @@
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use anyhow::Result;
+use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::core::control::short_id;
 pub use crate::core::store::SessionCard;
-use crate::core::store::{CatalogRow, SessionStore};
+use crate::core::store::{CatalogRow, MessageMatch, SessionStore};
 use crate::llm::{
     CODE_EXECUTION_NOTICE, ContentBlock, Message, WEB_FETCH_TOOL, WEB_SEARCH_TOOL,
     web_fetch_result, web_fetch_url, web_search_query, web_search_results,
@@ -14,12 +18,13 @@ use crate::llm::{
 const FIRST_PROMPT_CHARS: usize = 200;
 const SNIPPET_CHARS: usize = 150;
 
-// Declared in rank order: the derived `Ord` ranks hits.
+// Declaration order breaks ties between equal match scores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Field {
     Name,
     Branch,
+    Id,
     Summary,
     FirstPrompt,
     Transcript,
@@ -74,9 +79,11 @@ pub fn recent(
     })
 }
 
-// Sessions whose name, last-seen branch, summary, first prompt or one transcript message
-// holds every word, ranked in that order, newest first within a rank. A child's match surfaces
-// its root.
+// Matches the query (fzf syntax) against each session's metadata as one bag: every positive
+// atom must match some field, no negated atom any (`Term` says how each field matches).
+// Sessions without a metadata hit fall back to a transcript message holding every positive
+// atom's text. Metadata hits rank first by score, then field, then recency, and a child's
+// match surfaces its root.
 pub fn search(
     store: &SessionStore,
     query: &str,
@@ -84,83 +91,207 @@ pub fn search(
     limit: usize,
     live: impl Fn(&str) -> bool,
 ) -> Result<Page<Hit>> {
-    let words: Vec<&str> = query.split_whitespace().collect();
-    if words.is_empty() {
+    let (negative, positive): (Vec<Term>, Vec<Term>) =
+        Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart)
+            .atoms
+            .into_iter()
+            .map(Term::new)
+            .partition(|t| t.fuzzy.negative);
+    if positive.is_empty() {
         return Ok(Page {
             total: 0,
             items: Vec::new(),
         });
     }
-    let lowered: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+    let needles: Vec<String> = positive
+        .iter()
+        .map(|t| t.fuzzy.needle_text().to_string())
+        .collect();
+    let words: Vec<&str> = needles.iter().map(String::as_str).collect();
     let catalog = Catalog::load(store)?;
-    let mut transcript: HashMap<String, _> = store
+    let prompts: HashMap<String, MessageMatch> = store
+        .first_user_messages()?
+        .into_iter()
+        .map(|m| (m.session_id.clone(), m))
+        .collect();
+    let mut transcript: HashMap<String, MessageMatch> = store
         .first_message_matching(&words)?
         .into_iter()
         .map(|m| (m.session_id.clone(), m))
         .collect();
 
-    let mut best: HashMap<usize, (Field, usize, Option<Excerpt>)> = HashMap::new();
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let mut buf = Vec::new();
+    let mut best: HashMap<usize, Found> = HashMap::new();
     for (i, row) in catalog.rows.iter().enumerate() {
         let root = catalog.roots[i];
         if !catalog.in_scope(root, scope) {
             continue;
         }
-        let label = [row.row.name.as_deref(), row.row.branch.as_deref()]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let found = if contains_all(row.row.name.as_deref(), &lowered) {
-            (Field::Name, None)
-        } else if contains_all(row.row.branch.as_deref(), &lowered) {
-            (Field::Branch, None)
-        } else if contains_all(Some(&label), &lowered) {
-            (Field::Name, None)
-        } else if contains_all(row.summary.as_deref(), &lowered) {
-            (Field::Summary, None)
-        } else if let Some(m) = transcript.remove(&row.row.id) {
-            let first = store.first_user_message(&row.row.id)?;
-            let field = if contains_all(first.as_deref().map(prompt_text).as_deref(), &lowered) {
-                Field::FirstPrompt
-            } else {
-                Field::Transcript
-            };
-            let excerpt = Excerpt {
-                ordinal: m.ordinal,
-                text: snippet(&m.content, &words),
-            };
-            (field, Some(excerpt))
-        } else {
+        let prompt = prompts.get(&row.row.id);
+        let first_prompt = prompt.map(|m| prompt_text(&m.content));
+        let fields = [
+            (Field::Name, row.row.name.as_deref()),
+            (Field::Branch, row.row.branch.as_deref()),
+            (Field::Id, Some(row.row.id.as_str())),
+            (Field::Id, Some(short_id(&row.row.id))),
+            (Field::Summary, row.summary.as_deref()),
+            (Field::FirstPrompt, first_prompt.as_deref()),
+        ];
+        // A negated atom scores `None` on a field it matches.
+        let excluded = negative.iter().any(|term| {
+            fields.iter().any(|&(field, text)| {
+                text.is_some_and(|t| {
+                    term.atom(field)
+                        .score(Utf32Str::new(t, &mut buf), &mut matcher)
+                        .is_none()
+                })
+            })
+        });
+        if excluded {
             continue;
+        }
+        let scores: Option<Vec<(u16, Field)>> = positive
+            .iter()
+            .map(|term| best_field(term, &fields, &mut matcher, &mut buf))
+            .collect();
+        let found = match scores {
+            Some(scores) => {
+                let field = scores
+                    .iter()
+                    .min_by_key(|&&(s, f)| (Reverse(s), f))
+                    .unwrap()
+                    .1;
+                let excerpt = (field == Field::FirstPrompt).then(|| {
+                    let m = prompt.unwrap();
+                    Excerpt {
+                        ordinal: m.ordinal,
+                        text: snippet(&m.content, &words),
+                    }
+                });
+                Found {
+                    rank: (
+                        false,
+                        Reverse(scores.iter().map(|(s, _)| *s as u32).sum()),
+                        field,
+                    ),
+                    at: i,
+                    field,
+                    excerpt,
+                }
+            }
+            None => match transcript.remove(&row.row.id) {
+                Some(m) => Found {
+                    rank: (true, Reverse(0), Field::Transcript),
+                    at: i,
+                    field: Field::Transcript,
+                    excerpt: Some(Excerpt {
+                        ordinal: m.ordinal,
+                        text: snippet(&m.content, &words),
+                    }),
+                },
+                None => continue,
+            },
         };
         let better = best
             .get(&root)
-            .is_none_or(|(field, at, _)| (found.0, i != root) < (*field, *at != root));
+            .is_none_or(|b| (found.rank, i != root) < (b.rank, b.at != root));
         if better {
-            best.insert(root, (found.0, i, found.1));
+            best.insert(root, found);
         }
     }
 
     let mut ranked: Vec<_> = best.into_iter().collect();
-    ranked.sort_by_key(|(root, (field, ..))| (*field, *root));
+    ranked.sort_by_key(|(root, found)| (found.rank, *root));
     let total = ranked.len();
     let items = ranked
         .into_iter()
         .take(limit)
-        .map(|(root, (field, at, excerpt))| {
-            let via = (at != root).then(|| ChildRef {
-                id: catalog.rows[at].row.id.clone(),
-                name: catalog.rows[at].row.name.clone(),
+        .map(|(root, found)| {
+            let via = (found.at != root).then(|| ChildRef {
+                id: catalog.rows[found.at].row.id.clone(),
+                name: catalog.rows[found.at].row.name.clone(),
             });
             Ok(Hit {
                 card: catalog.card(store, root, &live)?,
-                field,
+                field: found.field,
                 via,
-                excerpt,
+                excerpt: found.excerpt,
             })
         })
         .collect::<Result<_>>()?;
     Ok(Page { total, items })
+}
+
+struct Found {
+    // Metadata before transcript, then score descending, then field order.
+    rank: (bool, Reverse<u32>, Field),
+    at: usize,
+    field: Field,
+    excerpt: Option<Excerpt>,
+}
+
+// One query atom, in the kind each field matches it with: fuzzy on the short name and branch;
+// substring on summary and first prompt, where a fuzzy subsequence matches most sessions; prefix
+// on the hex ids, which most short words subsequence-match. An explicit fzf kind is kept except
+// on ids, which allow only prefix or exact.
+struct Term {
+    fuzzy: Atom,
+    long: Atom,
+    id: Atom,
+}
+
+impl Term {
+    fn new(fuzzy: Atom) -> Self {
+        let with_kind = |kind| {
+            let mut atom = Atom::new(
+                &fuzzy.needle_text().to_string(),
+                CaseMatching::Ignore,
+                Normalization::Smart,
+                kind,
+                false,
+            );
+            atom.negative = fuzzy.negative;
+            atom
+        };
+        let long = with_kind(match fuzzy.kind {
+            AtomKind::Fuzzy => AtomKind::Substring,
+            kind => kind,
+        });
+        let id = with_kind(match fuzzy.kind {
+            AtomKind::Exact => AtomKind::Exact,
+            _ => AtomKind::Prefix,
+        });
+        Self { fuzzy, long, id }
+    }
+
+    fn atom(&self, field: Field) -> &Atom {
+        match field {
+            Field::Name | Field::Branch => &self.fuzzy,
+            Field::Id => &self.id,
+            Field::Summary | Field::FirstPrompt | Field::Transcript => &self.long,
+        }
+    }
+}
+
+// Fields are scored separately so a fuzzy atom can't stitch letters across their boundaries.
+// Ties go to the earlier field.
+fn best_field(
+    term: &Term,
+    fields: &[(Field, Option<&str>)],
+    matcher: &mut Matcher,
+    buf: &mut Vec<char>,
+) -> Option<(u16, Field)> {
+    let mut top: Option<(u16, Field)> = None;
+    for &(field, text) in fields {
+        let Some(text) = text else { continue };
+        if let Some(score) = term.atom(field).score(Utf32Str::new(text, buf), matcher)
+            && top.is_none_or(|(s, _)| score > s)
+        {
+            top = Some((score, field));
+        }
+    }
+    top
 }
 
 struct Catalog {
@@ -231,13 +362,6 @@ impl Catalog {
             children: self.children.get(&i).copied().unwrap_or(0),
         })
     }
-}
-
-fn contains_all(text: Option<&str>, lowered_words: &[String]) -> bool {
-    text.is_some_and(|text| {
-        let text = text.to_lowercase();
-        lowered_words.iter().all(|w| text.contains(w.as_str()))
-    })
 }
 
 fn prompt_text(content: &str) -> String {
@@ -372,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn search_ranks_name_then_summary_then_first_prompt_then_transcript() {
+    fn search_ranks_metadata_by_score_then_recency_above_transcript() {
         let mut s = SessionStore::open_in_memory().unwrap();
         session(&mut s, "by-name", "/p", None, "unrelated");
         s.set_name("by-name", "relay-fix", None).unwrap();
@@ -387,11 +511,21 @@ mod tests {
         session(&mut s, "by-prompt", "/p", None, "fix the relay please");
         session(&mut s, "by-summary", "/p", None, "unrelated");
         s.set_summary("by-summary", "Debugging the relay.").unwrap();
+        session(&mut s, "scattered", "/p", None, "unrelated");
+        s.set_name("scattered", "r-e-l-a-y", None).unwrap();
         session(&mut s, "miss", "/p", None, "nothing here");
 
+        // Equal clean matches fall to field order; the newer scattered name match scores
+        // lower, so it ranks below even a first-prompt match.
         assert_eq!(
             search_ids(&s, "relay"),
-            ["by-name", "by-summary", "by-prompt", "in-transcript"]
+            [
+                "by-name",
+                "by-summary",
+                "by-prompt",
+                "scattered",
+                "in-transcript"
+            ]
         );
         let hits = search(&s, "relay", None, 10, |_| false).unwrap();
         let fields: Vec<Field> = hits.items.iter().map(|h| h.field).collect();
@@ -401,12 +535,109 @@ mod tests {
                 Field::Name,
                 Field::Summary,
                 Field::FirstPrompt,
+                Field::Name,
                 Field::Transcript
             ]
         );
-        let excerpt = hits.items[3].excerpt.as_ref().unwrap();
+        let prompt = hits.items[2].excerpt.as_ref().unwrap();
+        assert_eq!(
+            (prompt.ordinal, prompt.text.as_str()),
+            (0, "fix the relay please")
+        );
+        assert!(hits.items[0].excerpt.is_none());
+        let excerpt = hits.items[4].excerpt.as_ref().unwrap();
         assert_eq!(excerpt.ordinal, 1);
         assert_eq!(excerpt.text, "the Relay keeps dropping");
+    }
+
+    #[test]
+    fn words_match_across_fields_and_a_dropped_letter_still_finds_the_name() {
+        let mut s = SessionStore::open_in_memory().unwrap();
+        session(&mut s, "spread", "/p", None, "deploy the worker");
+        s.set_name("spread", "relay", None).unwrap();
+        s.set_branch("spread", "cef-service").unwrap();
+        session(&mut s, "half", "/p", None, "unrelated");
+        s.set_name("half", "relay", None).unwrap();
+
+        assert_eq!(search_ids(&s, "relay cef-service"), ["spread"]);
+        assert_eq!(search_ids(&s, "worker relay"), ["spread"]);
+        let hit = &search(&s, "relay cef-service", None, 10, |_| false)
+            .unwrap()
+            .items[0];
+        assert_eq!(hit.field, Field::Branch);
+
+        let typo = search(&s, "rlay", None, 10, |_| false).unwrap();
+        assert_eq!(ids(&typo, |h| &h.card.id), ["half", "spread"]);
+        assert_eq!(typo.items[0].field, Field::Name);
+    }
+
+    #[test]
+    fn long_fields_match_substrings_not_scattered_letters() {
+        let mut s = SessionStore::open_in_memory().unwrap();
+        session(&mut s, "scattered", "/p", None, "read the large yaml");
+        s.set_summary("scattered", "Read every large yaml file.")
+            .unwrap();
+        assert!(search_ids(&s, "relay").is_empty());
+        assert_eq!(search_ids(&s, "yaml"), ["scattered"]);
+    }
+
+    #[test]
+    fn ids_match_by_prefix_only() {
+        let mut s = SessionStore::open_in_memory().unwrap();
+        session(&mut s, "0e1b8a08-aaaa-bbbb", "/p", None, "unrelated");
+        session(&mut s, "ffff0000-cccc-dddd", "/p", None, "unrelated");
+
+        for query in ["0e1b8a08", "0E1B", "0e1b8a08-aaaa-bbbb", "^0e1b8a08$"] {
+            let hits = search(&s, query, None, 10, |_| false).unwrap();
+            assert_eq!(
+                ids(&hits, |h| &h.card.id),
+                ["0e1b8a08-aaaa-bbbb"],
+                "{query}"
+            );
+            assert_eq!(hits.items[0].field, Field::Id);
+        }
+        // Subsequences and inner substrings of the hex id don't match.
+        assert!(search_ids(&s, "eba").is_empty());
+        assert!(search_ids(&s, "8a08").is_empty());
+    }
+
+    #[test]
+    fn fzf_syntax_exact_prefix_and_negation() {
+        let mut s = SessionStore::open_in_memory().unwrap();
+        session(&mut s, "fix-relay", "/p", None, "other");
+        s.set_name("fix-relay", "fix-relay", None).unwrap();
+        session(&mut s, "relay-fix", "/p", None, "other");
+        s.set_name("relay-fix", "relay-fix", None).unwrap();
+        session(&mut s, "said-it", "/p", None, "other");
+        s.set_name("said-it", "fix notes", None).unwrap();
+        s.append_message(
+            "said-it",
+            "assistant",
+            &text("assistant", "relay down"),
+            None,
+        )
+        .unwrap();
+        // The transcript fallback matches the atoms' bare text, so look at metadata hits.
+        let meta = |query: &str| -> Vec<String> {
+            let page = search(&s, query, None, 10, |_| false).unwrap();
+            page.items
+                .into_iter()
+                .filter(|h| h.field != Field::Transcript)
+                .map(|h| h.card.id)
+                .collect()
+        };
+
+        assert_eq!(meta("rlay").len(), 2);
+        assert!(meta("'rlay").is_empty());
+        assert_eq!(meta("^rel"), ["relay-fix"]);
+        assert_eq!(meta("relay !^relay"), ["fix-relay"]);
+        // A negated atom excludes the session from transcript matches too.
+        assert_eq!(
+            search_ids(&s, "relay"),
+            ["relay-fix", "fix-relay", "said-it"]
+        );
+        assert_eq!(search_ids(&s, "relay !notes"), ["relay-fix", "fix-relay"]);
+        assert!(search_ids(&s, "!relay").is_empty());
     }
 
     #[test]
@@ -461,31 +692,6 @@ mod tests {
         let by_name = search(&s, "changelog", None, 10, |_| false).unwrap();
         assert_eq!(by_name.items[0].field, Field::Name);
         assert_eq!(by_name.items[0].via.as_ref().unwrap().id, "kid");
-    }
-
-    #[test]
-    fn branch_matches_just_below_the_name() {
-        let mut s = SessionStore::open_in_memory().unwrap();
-        session(&mut s, "on-branch", "/p", None, "unrelated");
-        s.set_name("on-branch", "relay", None).unwrap();
-        s.set_branch("on-branch", "feature-x").unwrap();
-        session(&mut s, "says-it", "/p", None, "merge feature-x");
-
-        let hits = search(&s, "feature-x", None, 10, |_| false).unwrap();
-        assert_eq!(ids(&hits, |h| &h.card.id), ["on-branch", "says-it"]);
-        assert_eq!(hits.items[0].field, Field::Branch);
-        assert_eq!(hits.items[0].card.branch.as_deref(), Some("feature-x"));
-        assert_eq!(search_ids(&s, "relay feature-x"), ["on-branch"]);
-        let both = search(&s, "relay feature-x", None, 10, |_| false).unwrap();
-        assert_eq!(both.items[0].field, Field::Name);
-
-        session(&mut s, "named-it", "/p", None, "unrelated");
-        s.set_name("named-it", "feature-x-notes", None).unwrap();
-        let ranked = search(&s, "feature-x", None, 10, |_| false).unwrap();
-        assert_eq!(
-            ids(&ranked, |h| &h.card.id),
-            ["named-it", "on-branch", "says-it"]
-        );
     }
 
     #[test]
