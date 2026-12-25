@@ -360,23 +360,7 @@ impl App {
     }
 
     fn logo_lines(&self) -> Vec<Vec<Span<'static>>> {
-        let logo_width = LOGO[0].chars().count();
-        LOGO.iter()
-            .map(|row| {
-                if *TRUECOLOR {
-                    row.chars()
-                        .enumerate()
-                        .map(|(i, c)| {
-                            let t = i as f32 / (logo_width - 1) as f32;
-                            let color = gradient(&self.theme.gradient, t);
-                            Span::styled(c.to_string(), Style::default().fg(color))
-                        })
-                        .collect()
-                } else {
-                    vec![Span::styled(*row, self.theme.logo)]
-                }
-            })
-            .collect()
+        logo_lines(&self.theme)
     }
 
     fn context_window(&self) -> Option<u64> {
@@ -1223,7 +1207,28 @@ fn ago(secs: i64) -> String {
     }
 }
 
-const LOGO: [&str; 5] = [
+// The splash logo, one span list per row; the greeting draws the same art.
+pub(super) fn logo_lines(theme: &super::theme::Theme) -> Vec<Vec<Span<'static>>> {
+    let logo_width = LOGO[0].chars().count();
+    LOGO.iter()
+        .map(|row| {
+            if *TRUECOLOR {
+                row.chars()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let t = i as f32 / (logo_width - 1) as f32;
+                        let color = gradient(&theme.gradient, t);
+                        Span::styled(c.to_string(), Style::default().fg(color))
+                    })
+                    .collect()
+            } else {
+                vec![Span::styled(*row, theme.logo)]
+            }
+        })
+        .collect()
+}
+
+pub(super) const LOGO: [&str; 5] = [
     "                    ██                ",
     "██▀▀█▄  ██  ██  ▄█▀▀██  ▄█▀▀██  ▄█▀▀█▄",
     "██  ██  ██  ██  ██  ██  ██  ██  ██▀▀▀▀",

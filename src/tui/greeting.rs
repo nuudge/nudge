@@ -3,9 +3,10 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Mou
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph};
+use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 
 use super::SPINNER_FRAMES;
+use super::render::{LOGO, logo_lines};
 use super::text::{sanitize_span_text, truncate_chars};
 use super::theme::Theme;
 use super::workspace::{Listing, OpenTarget, Reply};
@@ -16,6 +17,61 @@ pub(super) enum Request {
     Ask(String),
     Back,
     Quit,
+}
+
+const COLUMN_MAX: u16 = 86;
+const BADGE_HEIGHT: u16 = LOGO.len() as u16 + 1;
+const ASK_HEIGHT: u16 = 4;
+// Session list items, New session included; each is two rows.
+const MAX_ITEMS: usize = 6;
+const MIN_ITEMS: usize = 3;
+
+// Where the greeting's column goes: bounded, centered both ways. A short terminal gives up
+// spacing first, then list items, then the full badge; the inputs always get their rows.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Plan {
+    pub(super) column: Rect,
+    pub(super) full_badge: bool,
+    pub(super) gap: u16,
+    pub(super) items: usize,
+}
+
+pub(super) fn plan(area: Rect) -> Plan {
+    let width = area.width.min(COLUMN_MAX);
+    let height = |full: bool, gap: u16, items: usize| {
+        (if full { BADGE_HEIGHT } else { 1 }) + ASK_HEIGHT + 3 + 2 * items as u16 + 1 + 3 * gap
+    };
+    let badges: &[bool] = if width as usize >= LOGO[0].chars().count() {
+        &[true, false]
+    } else {
+        &[false]
+    };
+    let (full_badge, gap, items) = badges
+        .iter()
+        .flat_map(|&full| {
+            std::iter::once((full, 1, MAX_ITEMS)).chain(
+                (MIN_ITEMS..=MAX_ITEMS)
+                    .rev()
+                    .map(move |items| (full, 0, items)),
+            )
+        })
+        .find(|&(full, gap, items)| height(full, gap, items) <= area.height)
+        .unwrap_or_else(|| {
+            let spare = area.height.saturating_sub(height(false, 0, 0)) / 2;
+            (false, 0, spare as usize)
+        });
+    let used = height(full_badge, gap, items).min(area.height);
+    Plan {
+        column: Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + (area.height - used) / 2,
+            width,
+            used,
+        ),
+        full_badge,
+        gap,
+        items,
+    }
 }
 
 // Typing goes to the focused pane; Tab moves between them.
@@ -292,28 +348,43 @@ impl Greeting {
         Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(style)
+            .padding(Padding::horizontal(1))
             .title(Span::styled(format!(" {title} "), style))
     }
 
     pub(super) fn render(&mut self, f: &mut ratatui::Frame, open: &[String]) {
-        let [title, agent, catalog, footer] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(4),
-            Constraint::Min(4),
+        let plan = plan(f.area());
+        let gap = Constraint::Length(plan.gap);
+        let [badge, _, agent, _, catalog, _, footer] = Layout::vertical([
+            Constraint::Length(if plan.full_badge { BADGE_HEIGHT } else { 1 }),
+            gap,
+            Constraint::Length(ASK_HEIGHT),
+            gap,
+            Constraint::Length(3 + 2 * plan.items as u16),
+            gap,
             Constraint::Length(1),
         ])
-        .areas(f.area());
-        let width = f.area().width as usize;
+        .areas(plan.column);
+        let width = plan.column.width as usize;
         let theme = &self.theme;
+        let version = concat!("v", env!("CARGO_PKG_VERSION"));
 
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(" nudge", theme.accent),
-                Span::styled(concat!(" v", env!("CARGO_PKG_VERSION")), theme.muted),
-                Span::styled("  pick a session or start fresh", theme.hint),
-            ])),
-            title,
-        );
+        let badge_lines: Vec<Line> = if plan.full_badge {
+            logo_lines(theme)
+                .into_iter()
+                .map(|row| Line::from(row).centered())
+                .chain([Line::styled(version, theme.accent).centered()])
+                .collect()
+        } else {
+            vec![
+                Line::from(vec![
+                    Span::styled("nudge ", theme.accent),
+                    Span::styled(version, theme.muted),
+                ])
+                .centered(),
+            ]
+        };
+        f.render_widget(Paragraph::new(badge_lines), badge);
 
         let block = self.pane("Ask", Focus::Agent);
         let inner = block.inner(agent);
@@ -747,45 +818,128 @@ mod tests {
         assert_eq!(g.request, None, "Esc in the agent pane never leaves");
     }
 
+    fn screen(g: &mut Greeting, width: u16, height: u16) -> Vec<String> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|f| g.render(f, &["77777777-bbbb".into()]))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        (0..height)
+            .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    fn row_of(rows: &[String], needle: &str) -> usize {
+        rows.iter()
+            .position(|r| r.contains(needle))
+            .unwrap_or_else(|| panic!("{needle:?} missing:\n{}", rows.join("\n")))
+    }
+
     #[test]
-    fn rows_fit_narrow_terminals() {
-        for width in [80u16, 40] {
+    fn short_terminals_give_up_spacing_then_items_then_the_full_badge() {
+        let at = |w, h| plan(Rect::new(0, 0, w, h));
+        let roomy = at(120, 40);
+        assert_eq!(
+            (roomy.full_badge, roomy.gap, roomy.items),
+            (true, 1, MAX_ITEMS)
+        );
+        assert_eq!(
+            roomy.column,
+            Rect::new(17, 5, 86, 29),
+            "bounded and centered"
+        );
+        let standard = at(80, 24);
+        assert_eq!(
+            (standard.full_badge, standard.gap, standard.items),
+            (true, 0, 5)
+        );
+        assert_eq!(standard.column, Rect::new(0, 0, 80, 24));
+        let short = at(80, 18);
+        assert_eq!((short.full_badge, short.gap, short.items), (false, 0, 4));
+        let tiny = at(80, 12);
+        assert_eq!((tiny.full_badge, tiny.items), (false, 1));
+        assert!(!at(30, 40).full_badge, "the art is wider than the terminal");
+    }
+
+    #[test]
+    fn the_badge_and_both_panes_fit_from_roomy_to_short_terminals() {
+        for (w, h) in [(120, 40), (80, 24), (80, 18), (40, 24), (80, 12)] {
             let mut g = greeting();
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
-            terminal
-                .draw(|f| g.render(f, &["77777777-bbbb".into()]))
-                .unwrap();
-            let buf = terminal.backend().buffer().clone();
-            let rows: Vec<String> = (0..24)
-                .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect())
-                .collect();
+            let rows = screen(&mut g, w, h);
             let text = rows.join("\n");
-            assert!(text.contains("+ New session"), "{text}");
-            assert!(text.contains("relay-fix"), "{text}");
-            assert!(
-                text.contains("77777777"),
-                "short id for an unnamed session:\n{text}"
-            );
-            assert!(text.contains("5m ago · open"), "{text}");
-            assert!(text.contains("2 of 9"), "{text}");
             assert!(text.contains("Ask") && text.contains("Sessions"), "{text}");
-            assert!(text.contains("> ") && text.contains("/ "), "{text}");
-            if width == 80 {
-                assert!(rows[2].starts_with("│Describe a session"), "{text}");
-                assert!(rows[3].starts_with("│> "), "the message line:\n{text}");
-                assert!(
-                    rows[21].starts_with("│/ "),
-                    "the filter closes the pane:\n{text}"
-                );
-                assert!(rows[23].contains("Ctrl-C quit"), "{text}");
-                assert!(text.contains("● relay-fix"), "{text}");
-                assert!(text.contains("○ 77777777"), "{text}");
-                assert!(
-                    text.contains("…"),
-                    "the directory or summary is cut:\n{text}"
-                );
+            assert!(row_of(&rows, "│ > ") < row_of(&rows, "│ / "), "{text}");
+            assert!(text.contains("New session"), "{text}");
+            let full = plan(Rect::new(0, 0, w, h)).full_badge;
+            assert_eq!(text.contains(LOGO[1]), full, "{w}×{h}:\n{text}");
+            if !full {
+                assert!(text.contains("nudge v"), "the one-line badge:\n{text}");
             }
+            if h >= 18 {
+                assert!(text.contains("relay-fix"), "{text}");
+            }
+            if w >= 80 {
+                assert!(text.contains("Ctrl-C quit"), "{text}");
+            }
+        }
+        let rows = screen(&mut greeting(), 80, 24);
+        let text = rows.join("\n");
+        assert!(
+            text.contains("● relay-fix") && text.contains("○ 77777777"),
+            "{text}"
+        );
+        assert!(
+            text.contains("5m ago · open") && text.contains("2 of 9"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_wide_terminal_keeps_the_column_bounded_and_centered() {
+        let rows = screen(&mut greeting(), 200, 50);
+        let (left, right) = (57, 57 + 86);
+        for row in &rows {
+            let cells: Vec<char> = row.chars().collect();
+            assert!(
+                cells[..left]
+                    .iter()
+                    .chain(&cells[right..])
+                    .all(|c| *c == ' '),
+                "outside the column: {row:?}"
+            );
+        }
+        let border = &rows[row_of(&rows, "╭ Sessions")];
+        assert_eq!(border.chars().position(|c| c == '╭'), Some(left));
+    }
+
+    #[test]
+    fn the_list_shows_a_handful_and_scrolls_to_the_selection() {
+        let mut g = greeting();
+        let many = (0..20)
+            .map(|i| listing(&format!("{i:08}-x"), Some(&format!("s{i}")), false))
+            .collect();
+        g.set_rows(many, 20);
+        let rows = screen(&mut g, 120, 40);
+        let shown = rows.iter().filter(|r| r.contains("○ s")).count();
+        assert_eq!(shown, MAX_ITEMS - 1, "New session takes the first item");
+        for _ in 0..12 {
+            press(&mut g, KeyCode::Down);
+        }
+        let rows = screen(&mut g, 120, 40);
+        assert!(
+            rows.iter().any(|r| r.contains("▸ ○ s11")),
+            "{}",
+            rows.join("\n")
+        );
+    }
+
+    // `cargo test greeting_snapshot -- --ignored --nocapture` prints the screens.
+    #[test]
+    #[ignore]
+    fn greeting_snapshot() {
+        for (w, h) in [(120, 40), (80, 24)] {
+            println!("{w}×{h}\n{}\n", screen(&mut greeting(), w, h).join("\n"));
         }
     }
 
