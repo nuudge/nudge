@@ -81,9 +81,9 @@ pub fn recent(
 
 // Matches the query (fzf syntax) against each session's metadata as one bag: every positive
 // atom must match some field, no negated atom any (`Term` says how each field matches).
-// Sessions without a metadata hit fall back to a transcript message holding every positive
-// atom's text. Metadata hits rank first by score, then field, then recency, and a child's
-// match surfaces its root.
+// Sessions without a metadata hit fall back to their best transcript message by bm25
+// (`transcript_query`). Metadata hits rank first by score, then field, then recency;
+// transcript hits follow by bm25. A child's match surfaces its root.
 pub fn search(
     store: &SessionStore,
     query: &str,
@@ -114,11 +114,19 @@ pub fn search(
         .into_iter()
         .map(|m| (m.session_id.clone(), m))
         .collect();
-    let mut transcript: HashMap<String, MessageMatch> = store
-        .first_message_matching(&words)?
-        .into_iter()
-        .map(|m| (m.session_id.clone(), m))
-        .collect();
+    // Best first, so the position stands in for the bm25 score.
+    let mut transcript: HashMap<String, (u32, MessageMatch)> = match transcript_query(query) {
+        Some((fts, _)) => {
+            store.index_messages(index_text)?;
+            store
+                .best_message_matches(&fts)?
+                .into_iter()
+                .enumerate()
+                .map(|(pos, m)| (m.session_id.clone(), (u32::MAX - pos as u32, m)))
+                .collect()
+        }
+        None => HashMap::new(),
+    };
 
     let mut matcher = Matcher::new(Config::DEFAULT);
     let mut buf = Vec::new();
@@ -181,8 +189,8 @@ pub fn search(
                 }
             }
             None => match transcript.remove(&row.row.id) {
-                Some(m) => Found {
-                    rank: (true, Reverse(0), Field::Transcript),
+                Some((score, m)) => Found {
+                    rank: (true, Reverse(score), Field::Transcript),
                     at: i,
                     field: Field::Transcript,
                     excerpt: Some(Excerpt {
@@ -292,6 +300,67 @@ fn best_field(
         }
     }
     top
+}
+
+// The query's FTS5 expression and its positive atoms' text, or None without a positive atom.
+// Positive atoms are ANDed phrases, the last a prefix for search-as-you-type; negated atoms
+// are NOTed. Quoting makes punctuated atoms (`cef-service`) phrases of their words. An atom
+// without a word character would be an empty phrase, which matches nothing, so it's dropped.
+pub(crate) fn transcript_query(query: &str) -> Option<(String, Vec<String>)> {
+    let (negative, positive): (Vec<_>, Vec<_>) =
+        Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart)
+            .atoms
+            .into_iter()
+            .map(|a| (a.negative, a.needle_text().to_string()))
+            .filter(|(_, text)| text.chars().any(char::is_alphanumeric))
+            .partition(|(negative, _)| *negative);
+    if positive.is_empty() {
+        return None;
+    }
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let mut fts = format!(
+        "({}*)",
+        positive
+            .iter()
+            .map(|(_, text)| quote(text))
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    );
+    for (_, text) in &negative {
+        fts.push_str(&format!(" NOT {}", quote(text)));
+    }
+    Some((fts, positive.into_iter().map(|(_, text)| text).collect()))
+}
+
+// What a snippet shows, minus thinking (noisy, mostly signature bytes) and the tool tags and
+// input keys, which would match every tool call.
+pub(crate) fn index_text(content: &str) -> String {
+    let Ok(msg) = serde_json::from_str::<Message>(content) else {
+        return content.to_string();
+    };
+    msg.content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => None,
+            ContentBlock::ToolUse { name, input, .. } => {
+                let mut words = vec![name.clone()];
+                string_values(input, &mut words);
+                Some(words.join(" "))
+            }
+            ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            other => Some(block_text(other)),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn string_values(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => items.iter().for_each(|v| string_values(v, out)),
+        Value::Object(map) => map.values().for_each(|v| string_values(v, out)),
+        _ => {}
+    }
 }
 
 struct Catalog {
@@ -415,34 +484,38 @@ pub(crate) fn snippet(content: &str, needles: &[&str]) -> String {
 fn flat_text(msg: &Message) -> String {
     msg.content
         .iter()
-        .map(|block| match block {
-            ContentBlock::Text { text } => text.clone(),
-            ContentBlock::Thinking { thinking, .. } if !thinking.is_empty() => {
-                format!("(thinking) {thinking}")
-            }
-            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {
-                "(thinking)".into()
-            }
-            ContentBlock::ToolUse { name, input, .. } => format!("tool_use {name}: {input}"),
-            ContentBlock::ToolResult {
-                content, is_error, ..
-            } => {
-                let tag = if *is_error { " (error)" } else { "" };
-                format!("tool_result{tag}: {content}")
-            }
-            ContentBlock::ServerToolUse { name, input, .. } if name == WEB_SEARCH_TOOL => {
-                format!("web search: {}", web_search_query(input))
-            }
-            ContentBlock::ServerToolUse { name, input, .. } if name == WEB_FETCH_TOOL => {
-                format!("web fetch: {}", web_fetch_url(input))
-            }
-            ContentBlock::ServerToolUse { .. } => format!("({CODE_EXECUTION_NOTICE})"),
-            ContentBlock::WebSearchToolResult { content, .. } => web_search_summary(content),
-            ContentBlock::WebFetchToolResult { content, .. } => web_fetch_result(content).0,
-            ContentBlock::Other(_) => String::new(),
-        })
+        .map(block_text)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn block_text(block: &ContentBlock) -> String {
+    match block {
+        ContentBlock::Text { text } => text.clone(),
+        ContentBlock::Thinking { thinking, .. } if !thinking.is_empty() => {
+            format!("(thinking) {thinking}")
+        }
+        ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {
+            "(thinking)".into()
+        }
+        ContentBlock::ToolUse { name, input, .. } => format!("tool_use {name}: {input}"),
+        ContentBlock::ToolResult {
+            content, is_error, ..
+        } => {
+            let tag = if *is_error { " (error)" } else { "" };
+            format!("tool_result{tag}: {content}")
+        }
+        ContentBlock::ServerToolUse { name, input, .. } if name == WEB_SEARCH_TOOL => {
+            format!("web search: {}", web_search_query(input))
+        }
+        ContentBlock::ServerToolUse { name, input, .. } if name == WEB_FETCH_TOOL => {
+            format!("web fetch: {}", web_fetch_url(input))
+        }
+        ContentBlock::ServerToolUse { .. } => format!("({CODE_EXECUTION_NOTICE})"),
+        ContentBlock::WebSearchToolResult { content, .. } => web_search_summary(content),
+        ContentBlock::WebFetchToolResult { content, .. } => web_fetch_result(content).0,
+        ContentBlock::Other(_) => String::new(),
+    }
 }
 
 pub(crate) fn web_search_summary(content: &Value) -> String {
@@ -767,6 +840,205 @@ mod tests {
         let json = serde_json::to_value(summed).unwrap();
         assert_eq!(json["state"], "running");
         assert_eq!(json["summary"], "Shipping the catalog.");
+    }
+
+    #[test]
+    fn transcript_query_quotes_atoms_prefixes_the_last_and_nots_negations() {
+        let fts = |q: &str| transcript_query(q).map(|(fts, _)| fts);
+        assert_eq!(
+            fts("relay cef-service").unwrap(),
+            r#"("relay" AND "cef-service"*)"#
+        );
+        assert_eq!(fts(r#"say"hi"#).unwrap(), r#"("say""hi"*)"#);
+        assert_eq!(
+            fts("^rel !draft 'x").unwrap(),
+            r#"("rel" AND "x"*) NOT "draft""#
+        );
+        assert_eq!(fts("!only"), None);
+        assert_eq!(fts("  "), None);
+        assert_eq!(transcript_query("^Rel !x").unwrap().1, ["rel"]);
+    }
+
+    #[test]
+    fn transcripts_match_extracted_words_not_json_or_thinking() {
+        let mut s = SessionStore::open_in_memory().unwrap();
+        s.insert_session("a", "/p", None, None).unwrap();
+        let msg = Message {
+            role: "assistant".into(),
+            content: vec![
+                ContentBlock::Thinking {
+                    thinking: "pondering zebras".into(),
+                    signature: "sigbytes".into(),
+                },
+                ContentBlock::Text {
+                    text: "running the suite".into(),
+                },
+                ContentBlock::ToolUse {
+                    id: "toolu_01AbCdEf".into(),
+                    name: "Bash".into(),
+                    input: serde_json::json!({"command": "cargo test store"}),
+                },
+            ],
+        };
+        s.append_message(
+            "a",
+            "assistant",
+            &serde_json::to_string(&msg).unwrap(),
+            None,
+        )
+        .unwrap();
+        let transcript = |q: &str| {
+            search(&s, q, None, 10, |_| false)
+                .unwrap()
+                .items
+                .iter()
+                .filter(|h| h.field == Field::Transcript)
+                .count()
+        };
+
+        assert_eq!(transcript("suite"), 1);
+        assert_eq!(transcript("bash cargo test"), 1);
+        assert_eq!(transcript("car"), 1, "the last word is a prefix");
+        assert_eq!(transcript("ca test"), 0, "earlier words are whole");
+        for structural in ["role", "assistant", "toolu_01AbCdEf", "zebras", "sigbytes"] {
+            assert_eq!(transcript(structural), 0, "{structural}");
+        }
+        assert_eq!(transcript("suite !cargo"), 0);
+    }
+
+    #[test]
+    fn tool_calls_index_their_name_and_values_not_tags_or_keys() {
+        let mut s = SessionStore::open_in_memory().unwrap();
+        s.insert_session("a", "/p", None, None).unwrap();
+        let command = format!("{} cargo nextest", "echo filler; ".repeat(30));
+        let call = Message {
+            role: "assistant".into(),
+            content: vec![ContentBlock::ToolUse {
+                id: "toolu_1".into(),
+                name: "Bash".into(),
+                input: serde_json::json!({"command": command, "opts": [{"timeout": "slow"}]}),
+            }],
+        };
+        let result = Message {
+            role: "user".into(),
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "toolu_1".into(),
+                content: "all green".into(),
+                is_error: true,
+            }],
+        };
+        for msg in [&call, &result] {
+            s.append_message("a", &msg.role, &serde_json::to_string(msg).unwrap(), None)
+                .unwrap();
+        }
+        let excerpt = |q: &str| {
+            search(&s, q, None, 10, |_| false)
+                .unwrap()
+                .items
+                .into_iter()
+                .find(|h| h.field == Field::Transcript)
+                .map(|h| h.excerpt.unwrap())
+        };
+
+        for structural in [
+            "command",
+            "tool_use",
+            "tool",
+            "opts",
+            "timeout",
+            "tool_result",
+            "error",
+        ] {
+            assert!(excerpt(structural).is_none(), "{structural}");
+        }
+        for hit in ["bash", "slow", "all green"] {
+            assert!(excerpt(hit).is_some(), "{hit}");
+        }
+        let nextest = excerpt("nextest").unwrap();
+        assert_eq!(nextest.ordinal, 0);
+        assert!(
+            nextest.text.starts_with('…') && nextest.text.contains("cargo nextest"),
+            "{}",
+            nextest.text
+        );
+    }
+
+    #[test]
+    fn atoms_without_word_characters_leave_the_transcript_query() {
+        let fts = |q: &str| transcript_query(q).map(|(fts, _)| fts);
+        assert_eq!(fts("relay -").unwrap(), r#"("relay"*)"#);
+        assert_eq!(fts("relay !% !-x").unwrap(), r#"("relay"*) NOT "-x""#);
+        assert_eq!(fts("- %"), None);
+
+        let mut s = SessionStore::open_in_memory().unwrap();
+        session(&mut s, "a", "/p", None, "unrelated");
+        s.append_message("a", "assistant", &text("assistant", "relay is up"), None)
+            .unwrap();
+        s.set_name("a", "x-y", None).unwrap();
+        let hits = search(&s, "relay -", None, 10, |_| false).unwrap();
+        assert_eq!(hits.items[0].field, Field::Transcript);
+        let meta = search(&s, "-", None, 10, |_| false).unwrap();
+        assert_eq!(meta.items[0].field, Field::Name);
+    }
+
+    #[test]
+    fn transcript_hits_rank_by_their_best_message() {
+        let mut s = SessionStore::open_in_memory().unwrap();
+        session(&mut s, "weak", "/p", None, "unrelated");
+        s.append_message(
+            "weak",
+            "assistant",
+            &text(
+                "assistant",
+                "the relay came up once in a long and wordy message",
+            ),
+            None,
+        )
+        .unwrap();
+        session(&mut s, "strong", "/p", None, "unrelated");
+        s.append_message("strong", "assistant", &text("assistant", "filler"), None)
+            .unwrap();
+        s.append_message(
+            "strong",
+            "assistant",
+            &text("assistant", "relay relay"),
+            None,
+        )
+        .unwrap();
+        session(&mut s, "dropped", "/p", None, "unrelated");
+        s.append_message("dropped", "assistant", &text("assistant", "relay"), None)
+            .unwrap();
+        s.mark_superseded_after("dropped", 0).unwrap();
+
+        let hits = search(&s, "relay", None, 10, |_| false).unwrap();
+        assert_eq!(ids(&hits, |h| &h.card.id), ["strong", "weak"]);
+        assert_eq!(hits.items[0].excerpt.as_ref().unwrap().ordinal, 2);
+    }
+
+    #[test]
+    #[ignore = "timing; run with --ignored --nocapture"]
+    fn transcript_search_latency_on_a_large_store() {
+        let dir = std::env::temp_dir().join(format!("catalog-{}", uuid::Uuid::new_v4()));
+        let mut s = SessionStore::open(&dir.join("nudge.db")).unwrap();
+        for i in 0..500 {
+            let id = format!("s{i}");
+            s.insert_session(&id, "/p", None, None).unwrap();
+            for j in 0..200 {
+                let body = format!("message {j} of session {i} about topic{} and more", j % 97);
+                s.append_message(&id, "user", &text("user", &body), None)
+                    .unwrap();
+            }
+        }
+        let start = std::time::Instant::now();
+        search(&s, "warmup", None, 20, |_| false).unwrap();
+        let build = start.elapsed();
+        let start = std::time::Instant::now();
+        let page = search(&s, "topic42 sess", None, 20, |_| false).unwrap();
+        let query = start.elapsed();
+        println!("100k messages: build {build:?}, query {query:?}");
+        assert_eq!(page.total, 500);
+        assert!(query < std::time::Duration::from_millis(500), "{query:?}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     // İ (U+0130) lowercases to two chars, growing the byte length.

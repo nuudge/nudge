@@ -45,7 +45,7 @@ struct Input {
 pub fn schema() -> Value {
     json!({
         "name": "InspectSession",
-        "description": "Read past agent sessions from the session store (read-only). Four modes:\n- `inspect`: one session's metadata (state, spawn provenance, timestamps) and a compact transcript view — the last N entries by default, or a window centered on `around_ordinal` (e.g. an ordinal from a search hit). `include_superseded` adds the audit view: entries dropped by resume truncation, flagged.\n- `list`: top-level sessions for the current project (or `all_projects`), newest first — id, name, state and whether its process is live, turns, last activity, how many sessions it spawned, and its summary (or first prompt when it has none). Spawned sessions are folded into their root; `inspect` the root to list them.\n- `search`: find sessions where every word of `query` matches somewhere in their metadata — name or last-seen branch (fuzzy: a dropped letter still matches), summary or first prompt (case-insensitive substring), id or short id (prefix) — or else all literally in one transcript message. fzf syntax (`'exact`, `^prefix`, `suffix$`, `!exclude`) applies to metadata only. Metadata matches rank first, by match quality, then name > branch > id > summary > first prompt, then newest first. A match inside a spawned session surfaces its root \"via child <id>\"; message matches carry the ordinal and a snippet. With `session`, instead lists every message of that one session containing `query` literally, superseded entries included.\n- `log`: the last N lines of one session's process log for its current run — startup, peers attaching, turns committed or rolled back with the error, API and tool calls, why it stopped. Use it to tell whether a session is crashed, stuck or done; the transcript only holds committed turns.\nlist/search disclose truncation with a leading \"showing N of M\" line when the limit cut results.\n\nWhen to use: answering \"what did session X actually do?\" for an ENDED, dismissed, or crashed session; finding an old session; recovering context from history. For a LIVE peer you hold a connection to, prefer MessagePeer — the peer compresses with its own reasoning, while a raw transcript is the expensive channel. State honesty: nothing marks a crash, so a 'running' session that list/search don't show as live has crashed or been killed — check `log` for the reason.",
+        "description": "Read past agent sessions from the session store (read-only). Four modes:\n- `inspect`: one session's metadata (state, spawn provenance, timestamps) and a compact transcript view — the last N entries by default, or a window centered on `around_ordinal` (e.g. an ordinal from a search hit). `include_superseded` adds the audit view: entries dropped by resume truncation, flagged.\n- `list`: top-level sessions for the current project (or `all_projects`), newest first — id, name, state and whether its process is live, turns, last activity, how many sessions it spawned, and its summary (or first prompt when it has none). Spawned sessions are folded into their root; `inspect` the root to list them.\n- `search`: find sessions where every word of `query` matches somewhere in their metadata — name or last-seen branch (fuzzy: a dropped letter still matches), summary or first prompt (case-insensitive substring), id or short id (prefix) — or else all as words in one live transcript message (the last word also as a prefix). fzf syntax (`'exact`, `^prefix`, `suffix$`, `!exclude`) applies to metadata; transcripts honor only `!exclude`. Metadata matches rank first, by match quality, then name > branch > id > summary > first prompt, then newest first; transcript matches follow, by relevance. A match inside a spawned session surfaces its root \"via child <id>\"; message matches carry the ordinal and a snippet of the best message. With `session`, instead lists every message of that one session holding all of `query`'s words, matched the same way, superseded entries included, in order.\n- `log`: the last N lines of one session's process log for its current run — startup, peers attaching, turns committed or rolled back with the error, API and tool calls, why it stopped. Use it to tell whether a session is crashed, stuck or done; the transcript only holds committed turns.\nlist/search disclose truncation with a leading \"showing N of M\" line when the limit cut results.\n\nWhen to use: answering \"what did session X actually do?\" for an ENDED, dismissed, or crashed session; finding an old session; recovering context from history. For a LIVE peer you hold a connection to, prefer MessagePeer — the peer compresses with its own reasoning, while a raw transcript is the expensive channel. State honesty: nothing marks a crash, so a 'running' session that list/search don't show as live has crashed or been killed — check `log` for the reason.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -80,7 +80,7 @@ pub fn schema() -> Value {
                 },
                 "query": {
                     "type": "string",
-                    "description": "search mode: words that must all match (fzf syntax, no regex). With `session`, one literal substring."
+                    "description": "search mode: words that must all match (fzf syntax, no regex). With `session`, words matched as in transcripts."
                 }
             },
             "required": ["mode"]
@@ -470,12 +470,17 @@ fn render_hit(hit: &Hit, with_cwd: bool) -> String {
 }
 
 fn search_session(store: &SessionStore, id: &str, query: &str, limit: i64) -> Result<String> {
-    let hits = store.search_messages(query, id, limit)?;
+    let Some((fts, needles)) = catalog::transcript_query(query) else {
+        return Ok("(no matches)".into());
+    };
+    store.index_messages(catalog::index_text)?;
+    let hits = store.search_messages(&fts, id, limit)?;
     if hits.is_empty() {
         return Ok("(no matches)".into());
     }
+    let words: Vec<&str> = needles.iter().map(String::as_str).collect();
     let mut out = String::new();
-    let total = store.search_message_count(query, id)?;
+    let total = store.search_message_count(&fts, id)?;
     if total > hits.len() as i64 {
         out.push_str(&format!("showing {} of {} hits\n", hits.len(), total));
     }
@@ -488,7 +493,7 @@ fn search_session(store: &SessionStore, id: &str, query: &str, limit: i64) -> Re
             h.ordinal,
             h.timestamp,
             who,
-            snippet(&h.content, &[query]),
+            snippet(&h.content, &words),
         ));
     }
     Ok(out)
@@ -716,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn search_matches_literally_and_escapes_like_wildcards() {
+    fn search_matches_punctuation_and_scopes_to_cwd_unless_all_projects() {
         let mut s = store();
         s.insert_session("a", "/proj", None, None).unwrap();
         s.set_name("a", "hay", None).unwrap();
@@ -832,6 +837,34 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("no session"), "{err}");
+    }
+
+    #[test]
+    fn session_search_matches_words_in_order_including_superseded() {
+        let mut s = store();
+        s.insert_session("a", "/proj", None, None).unwrap();
+        for text in ["relay draft", "unrelated", "the relay reconnects", "relays"] {
+            s.append_message("a", "user", &text_content("user", text), None)
+                .unwrap();
+        }
+        s.mark_superseded_after("a", 2).unwrap();
+        let search = |query: &str| {
+            run(
+                &json!({"mode": "search", "query": query, "session": "a"}),
+                &s,
+                "/proj",
+            )
+            .unwrap()
+        };
+
+        let out = search("relay");
+        let ordinals: Vec<&str> = out
+            .lines()
+            .map(|l| l.split(['[', ']']).nth(1).unwrap())
+            .collect();
+        assert_eq!(ordinals, ["0", "2", "3"], "{out}");
+        assert!(!search("relay !draft").contains("[0]"));
+        assert!(search("elay").contains("(no matches)"));
     }
 
     #[test]
