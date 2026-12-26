@@ -21,7 +21,7 @@ pub struct Session {
     store: SessionStore,
     // The in-flight turn's entries, flushed on `commit` or dropped on `rollback`, so the
     // store only ever holds the committed prefix the live model kept.
-    staged: Vec<(Message, Option<Author>)>,
+    staged: Vec<(Message, Option<Author>, bool)>,
 }
 
 // Stored text is clean: attribution (peer prefix, UI stamp) is derived from `sender`
@@ -31,6 +31,8 @@ pub struct LoggedMessage {
     pub sender: Option<ClientIdentity>,
     // `None` for messages logged before roles were recorded.
     pub sender_role: Option<SenderRole>,
+    // Part of a turn that decided a supervised peer's check-in.
+    pub checkin: bool,
 }
 
 pub struct Resumed {
@@ -81,6 +83,7 @@ impl Session {
                 message,
                 sender: msg_row.sender,
                 sender_role: msg_row.sender_role,
+                checkin: msg_row.checkin,
             });
         }
 
@@ -110,6 +113,7 @@ impl Session {
                 message,
                 sender: None,
                 sender_role: None,
+                checkin: false,
             });
         }
 
@@ -132,20 +136,28 @@ impl Session {
     // `message` must be the clean, unattributed form (see `LoggedMessage`). Serialized
     // once and stored byte-exact, which the floating cache breakpoint depends on.
     pub fn log_from(&mut self, message: &Message, sender: Option<&Author>) -> Result<i64> {
+        self.append(message, sender, false)
+    }
+
+    fn append(&mut self, message: &Message, sender: Option<&Author>, checkin: bool) -> Result<i64> {
         let content = serde_json::to_string(message).context("serializing message")?;
         self.store
-            .append_message(&self.id, &message.role, &content, sender)
+            .append_message(&self.id, &message.role, &content, sender, checkin)
     }
 
     // `message` must be the clean, unattributed form (see `LoggedMessage`).
     pub fn stage(&mut self, message: &Message, sender: Option<&Author>) {
-        self.staged.push((message.clone(), sender.cloned()));
+        self.staged.push((message.clone(), sender.cloned(), false));
+    }
+
+    pub fn stage_checkin(&mut self, message: &Message) {
+        self.staged.push((message.clone(), None, true));
     }
 
     pub fn commit(&mut self) -> Result<()> {
         let mut ordinals = None;
-        for (message, sender) in std::mem::take(&mut self.staged) {
-            let ordinal = self.log_from(&message, sender.as_ref())?;
+        for (message, sender, checkin) in std::mem::take(&mut self.staged) {
+            let ordinal = self.append(&message, sender.as_ref(), checkin)?;
             ordinals = Some((ordinals.map_or(ordinal, |(first, _)| first), ordinal));
         }
         if let Some((first, last)) = ordinals {
@@ -273,6 +285,27 @@ mod tests {
         assert_eq!(sender.kind, ClientKind::Agent);
         assert_eq!(resumed.entries[0].sender_role, Some(SenderRole::Supervised));
         assert!(resumed.entries[1].sender.is_none());
+
+        std::fs::remove_file(&db).ok();
+    }
+
+    #[test]
+    fn staged_checkin_messages_reload_marked() {
+        let db = temp_db();
+        let mut s = Session::create(cwd(), store_at(&db)).unwrap();
+        let id = s.id.clone();
+        s.stage(&text_msg("user", "fix it"), None);
+        s.stage(&text_msg("assistant", "on it"), None);
+        s.commit().unwrap();
+        s.stage_checkin(&text_msg("user", "[check-in from peer c1] wants Bash"));
+        s.stage_checkin(&tool_use_msg("tu1"));
+        s.stage_checkin(&tool_result_msg("tu1"));
+        s.stage_checkin(&text_msg("assistant", "Approved c1's Bash call."));
+        s.commit().unwrap();
+
+        let resumed = Session::open(&id, cwd(), store_at(&db)).unwrap();
+        let marks: Vec<bool> = resumed.entries.iter().map(|e| e.checkin).collect();
+        assert_eq!(marks, [false, false, true, true, true, true]);
 
         std::fs::remove_file(&db).ok();
     }
@@ -464,6 +497,7 @@ mod tests {
             message,
             sender: None,
             sender_role: None,
+            checkin: false,
         }
     }
 

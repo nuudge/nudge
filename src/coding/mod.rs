@@ -26,7 +26,8 @@ pub use backend::{CodingBackend, print_preamble};
 
 // Emits flat events (ToolUseStart, ToolResult separately) so the controller's
 // live merge reassembles them and one render path serves live and replay.
-// Lives in `coding` because it needs `tools::summarize`.
+// Lives in `coding` because it needs `tools::summarize`. Check-in turns are left out: live,
+// they show only in the child's panel.
 pub fn replay_events(entries: &[LoggedMessage], dropped: usize) -> Vec<ControllerEvent> {
     let mut out = Vec::new();
     if dropped > 0 {
@@ -37,7 +38,7 @@ pub fn replay_events(entries: &[LoggedMessage], dropped: usize) -> Vec<Controlle
             ),
         });
     }
-    for entry in entries {
+    for entry in entries.iter().filter(|e| !e.checkin) {
         let msg = &entry.message;
         match msg.role.as_str() {
             "user" => {
@@ -177,6 +178,7 @@ pub fn open_store() -> Result<SessionStore> {
         import::run(&mut store)?;
         store.mark_legacy_import_done()?;
     }
+    store.backfill_checkins()?;
     Ok(store)
 }
 
@@ -244,6 +246,7 @@ fn child_activity_in(store: &SessionStore, session_id: &str) -> Result<Vec<Contr
                 message: serde_json::from_str(&row.content)?,
                 sender: row.sender,
                 sender_role: row.sender_role,
+                checkin: row.checkin,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -388,6 +391,7 @@ mod tests {
             message: user(text),
             sender,
             sender_role,
+            checkin: false,
         };
         let entries = vec![
             entry(
@@ -425,6 +429,35 @@ mod tests {
     }
 
     #[test]
+    fn replay_skips_checkin_turns_but_not_their_lookalikes() {
+        let entry = |role: &str, text: &str, checkin| LoggedMessage {
+            message: Message {
+                role: role.into(),
+                content: vec![ContentBlock::Text { text: text.into() }],
+            },
+            sender: None,
+            sender_role: None,
+            checkin,
+        };
+        let entries = vec![
+            entry("user", "[check-in from peer c1] wants Bash", true),
+            entry("assistant", "Approved c1's Bash call.", true),
+            entry("user", "[check-in from peer c1] typed by hand", false),
+            entry("assistant", "ok", false),
+        ];
+
+        let texts: Vec<String> = replay_events(&entries, 0)
+            .into_iter()
+            .filter_map(|ev| match ev {
+                ControllerEvent::UserMessage { text, .. }
+                | ControllerEvent::AssistantText { text } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["[check-in from peer c1] typed by hand", "ok"]);
+    }
+
+    #[test]
     fn replay_merges_cited_text_fragments_around_search_cards() {
         let text = |t: &str| ContentBlock::Text { text: t.into() };
         let entries = vec![LoggedMessage {
@@ -451,6 +484,7 @@ mod tests {
             },
             sender: None,
             sender_role: None,
+            checkin: false,
         }];
 
         let events: Vec<String> = replay_events(&entries, 0)
@@ -514,6 +548,7 @@ mod tests {
             },
             sender: None,
             sender_role: None,
+            checkin: false,
         }];
 
         let events: Vec<String> = replay_events(&entries, 0)
@@ -615,7 +650,9 @@ mod tests {
             store.insert_session(id, "/proj", None, None).unwrap();
             store.set_name(id, "dup", None).unwrap();
         }
-        store.append_message("newer", "user", "{}", None).unwrap();
+        store
+            .append_message("newer", "user", "{}", None, false)
+            .unwrap();
         let pick = |live: &'static str| {
             resolve_session(&store, "/proj", "dup", |id| id == live)
                 .unwrap()
@@ -660,7 +697,9 @@ mod tests {
         ];
         for m in &messages {
             let json = serde_json::to_string(m).unwrap();
-            store.append_message("child", &m.role, &json, None).unwrap();
+            store
+                .append_message("child", &m.role, &json, None, false)
+                .unwrap();
         }
 
         let lines: Vec<_> = child_activity_in(&store, "child")

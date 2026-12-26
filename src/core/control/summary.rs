@@ -7,14 +7,9 @@ const SUMMARY_TARGET_CHARS: usize = 300;
 // Slack over the requested length, so a slight overrun is kept whole rather than cut.
 const SUMMARY_CHARS: usize = 360;
 
-// A resumed history replays steering check-ins as user lines; they describe a peer's
-// request, not this session's task.
 pub(super) fn conversation_text(ev: &ControllerEvent) -> Option<&str> {
     let text = match ev {
-        ControllerEvent::UserMessage { text, .. } if !text.starts_with("[check-in from peer") => {
-            text
-        }
-        ControllerEvent::AssistantText { text } => text,
+        ControllerEvent::UserMessage { text, .. } | ControllerEvent::AssistantText { text } => text,
         _ => return None,
     };
     Some(text.trim()).filter(|t| !t.is_empty())
@@ -129,15 +124,10 @@ mod tests {
     #[test]
     fn the_prompt_keeps_the_first_request_and_a_capped_tail() {
         assert!(summary_prompt(&[]).is_none());
-        assert!(summary_prompt(&[user("[check-in from peer ab] wants Bash")]).is_none());
 
-        let mut history = vec![
-            user("[check-in from peer ab] wants Bash"),
-            user("fix the login bug"),
-        ];
+        let mut history = vec![user("fix the login bug")];
         history.extend((0..80).map(|i| assistant(&format!("step{i:02} {}", "x".repeat(90)))));
         let prompt = summary_prompt(&history).unwrap();
-        assert!(!prompt.contains("check-in"), "{prompt}");
         assert!(prompt.contains("<first>\nfix the login bug\n</first>"));
         assert!(prompt.contains("step79"));
         assert!(!prompt.contains("step30"), "the tail is capped");
