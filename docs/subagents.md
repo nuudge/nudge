@@ -2,16 +2,13 @@
 
 Ask the agent to spawn a subagent and it delegates: the child is a full peer agent with
 its own session, working the task in parallel while the parent (and you) watch its activity
-stream. There is no special subagent runtime — a child agent attaches to its parent the
-exact same way as any other client (a TUI, the Android app). Same handshake, same wire. The
-entire multi-agent story is one tiny protocol.
+stream.
 
 Subagents are one of nudge's two multi-agent models: a subagent is *spawned and
 supervised* — you buy its conclusion, not its context. The other model is a **peer**: an
 agent in someone else's independently-run session, laterally connected with
-`/connect-peer` — you buy its context, not its conclusion. This page covers subagents; see
-[Peer agents](peers.md) for peers, and [multi-agent models](multi-agent-models.md) for the
-design behind both. `/peers` lists both kinds.
+`/connect-peer` — you buy its context, not its conclusion. This page covers subagents;
+[Subagent or peer?](peers.md#subagent-or-peer) compares the two. `/peers` lists both kinds.
 
 ## How it works
 
@@ -118,7 +115,8 @@ you. The child messages you when the condition is met.
 ## Session modes
 
 To choose between normal, auto and yolo, see [Session modes](../README.md#session-modes) in
-the README. This section covers how they work.
+the README. This section covers how they work; [Security](security.md#the-permission-model)
+lists which tools run, prompt or are refused in each mode.
 
 `/auto` and `/yolo` each switch their mode on, or back to normal when it's already on, so
 the two are never on together. The mode survives `--resume`, which restores it and says
@@ -161,44 +159,9 @@ anything destructive or hard to reverse; that is an instruction, not a gate.
 
 ## The design: an agent is just another client
 
-There is no special subagent machinery under the hood — no spawn runtime, no side-band
-message bus, no privileged parent object. The whole feature rests on one bet:
-
-> Whatever is on the other end of a connection — a human at a terminal, a phone over the
-> relay, or another agent — should be **indistinguishable** to the agent loop. If you
-> cannot tell which it is, and it doesn't change how anything behaves, the design is right.
-
-Everything above falls out of four consequences of that bet:
-
-- **One mechanism, every party.** Reaching an agent is always the same operation: attach to
-  its session, announce who you are, receive the event stream, send input back. A subagent
-  attaches to its parent *exactly* the way your phone does — same handshake, same identity,
-  same protocol — which is why humans and agents can share one session with every message
-  attributed to its sender.
-- **Connections compose; channels don't multiply.** Watching, driving, supervising,
-  conversing, spawning — each is a composition of the two primitive half-channels every
-  connection already has (*observe* the event stream, *drive* the input). Watch-mode isn't a
-  mode, it's a second attach. A subagent's message to its parent isn't a new pathway — it
-  lands on the same input as your keyboard.
-- **Bidirectional means two connections, not a special duplex.** Spawning a child mutually
-  attaches: the parent holds an ordinary connection to the child (watch it, steer it), and
-  the child holds one back (report, ask questions). Two one-way edges — there is no
-  "parent/child channel" type anywhere in the code.
-- **Roles are emergent, not typed.** Parent and child run the same loop, the same tools,
-  the same code paths. What makes the child a *subagent* is only the direction of creation
-  (who spawned whom — which is what grants supervision and dismissal rights) and the role
-  prompt it runs under. Swap the prompt and the same machinery is a peer, a reviewer, a
-  pair-programmer.
-
-The payoff for the discipline: capabilities compose for free. Because a peer is just a
-client, agents on *different machines* need no new design — the same attach over the
-encrypted relay (the thing your phone already uses) carries agent-to-agent edges across
-the network, as [`/connect-peer`](peers.md). That one small protocol is the entire
-multi-agent story.
-
-## Further reading
-
-- The full design write-up, including the five principles and the build order, lives in
-  [Symmetric communication](symmetric-communication.md).
-- The story of how this design emerged from a bug is in the blog post
-  [*An agent is just another client*](https://blog.nuudge.workers.dev/an-agent-is-just-another-client/).
+There is no special subagent runtime: a child attaches to its parent exactly the way a TUI
+or the Android app does, and what makes it a subagent is only who spawned whom and the
+role prompt it runs under. [Symmetric communication](symmetric-communication.md) explains
+the design, and the blog post
+[*An agent is just another client*](https://blog.nuudge.workers.dev/an-agent-is-just-another-client/)
+tells how it emerged from a bug.

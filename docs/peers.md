@@ -5,17 +5,21 @@ directories, machines, or continents — over the same end-to-end-encrypted rela
 phone uses. Each agent stays under its own human's control: your agent consults theirs,
 theirs consults yours, and every tool call is still gated on its own side.
 
+## Subagent or peer?
+
 nudge has two multi-agent models, and it helps to know which one you want:
 
 | | Subagent | Peer |
 | --- | --- | --- |
-| What it is | your agent spawns a child and supervises it | two sessions you and a colleague each run, laterally connected |
-| Who gates its tools | the parent agent (escalating the scary ones to you) | each session's own human |
-| What you buy | the child's **conclusion** — delegate a task, get a result | the peer's **context** — consult an agent that knows its own codebase |
+| What it is | your agent creates a child with `Spawn` and supervises it | two sessions that already exist, you and a colleague each running one, connected laterally by consent |
 | How it starts | ask your agent to spawn one ([Subagents](subagents.md)) | `/connect-peer`, below |
+| Lifecycle | the child is its own process, started by the spawner; it outlives the parent, exits 60 s after losing its last answerer, and can be [revived](subagents.md#reviving-a-child) | independent lifetimes; a disconnect ends neither session |
+| Who gates its tools | the parent agent, which escalates the risky calls to you | each session's own human; a session with no one to answer its prompts is supervised by its first dialer |
+| Human contact | only through the parent, by design | each peer has its own human driving it |
+| What you buy | the child's **conclusion** — delegate a task, get a result | the peer's **context** — consult an agent that knows its own codebase |
 
-This page is about **peers**. For the design behind both, see
-[multi-agent models](multi-agent-models.md).
+This page is about peers. Open design questions about both models are in
+[Multi-agent models](multi-agent-models.md).
 
 ## Same machine: connect by session id or name
 
@@ -39,11 +43,11 @@ matches two sessions, or that is also another session's name, is refused with th
 candidates listed: pass the full id. When several sessions share a name, the running one
 is picked for `/connect-peer` and `--connect`, otherwise the most recent.
 
-It connects over the target's local socket, `~/.nudge/run/<session-id>.sock`, which only
-your OS user can open. If the target's human is attached, the edge is an ordinary
-unsupervised peer. A target with no one attached to answer its prompts is
+It connects over the target's local socket. If the target's human is attached, the edge
+is an ordinary unsupervised peer. A target with no one attached to answer its prompts is
 **supervised** by its first dialer instead: your agent answers its permission prompts,
-and the target reports to it when it stalls.
+and the target reports to it when it stalls. [Security](security.md#who-can-reach-a-session)
+covers what the socket and supervision grant.
 
 If the target has ended, nudge resumes it in the background, in its own directory with
 its own `.mcp.json` and skills, and your session becomes its supervisor. It keeps running
@@ -68,9 +72,9 @@ The rest of this page covers peers on other machines, which connect over the rel
 
 ## Setup: get an agent-peer code from the target
 
-An **agent-peer code** is a third pairing scope, alongside full-access and watch-only.
-Whoever holds it can connect an agent to your session — hand it over like you'd hand
-over the phone QR.
+An **agent-peer code** is a third [pairing scope](security.md#pairing-scopes), alongside
+full-access and watch-only. Whoever holds it can connect an agent to your session — hand
+it over like you'd hand over the phone QR.
 
 **Interactive session** (you're working in the TUI):
 
@@ -89,7 +93,8 @@ NUDGE_RELAY=wss://your-relay nudge --daemon --peer
 prints a code labeled `agent-peer` (alongside the full-access one). Add `--watch` for a
 watch-only code too. With no one attached to answer its prompts, the daemon is
 supervised by the first session that connects with this code, the same as a local
-target: that agent approves its gated tool calls.
+target: that agent approves its gated tool calls, so hand the code only to people you
+trust (see [Security](security.md#supervision-of-unattended-sessions)).
 
 ## Connect
 
@@ -135,15 +140,16 @@ driving their own sessions throughout.
   `[message from <you>]` — so it always knows who's asking and can answer each of you.
 - **Your agent knows its roster.** Connected peers appear in the agent's context, so
   "ask backend-api …" works without you spelling out names or the agent guessing.
+- **Names are fixed at connect.** A peer is known by the session name it announces when it
+  connects (its `/session-rename` label, else its short id). Renaming it afterwards
+  doesn't reach the other side.
 - **Consecutive messages coalesce.** A peer that fires several messages in a row is
   digested in one turn, not several.
 - **Messages land at turn boundaries.** If your agent is mid-task when a peer message
   arrives, it queues and is handled as the next turn — expect a delay, not a loss.
-- **Permissions stay local while someone can answer them.** While you're attached, a
-  peer never approves (or even sees) your tool prompts and can't end your session. A
-  session with no one attached, like a headless
-  `--daemon --peer`, is supervised by its first dialer, which approves its prompts —
-  hand the code to people you trust accordingly.
+- **Permissions stay local while someone can answer them.** A peer approves your prompts
+  only when no one is attached to answer them; see
+  [Security](security.md#supervision-of-unattended-sessions).
 - **Commands go one way.** You can't run session commands on the session you dial. It can
   run any command except `/auto` and `/yolo` on yours (say, `/model`), unless you
   supervise it, in which case it can run none.

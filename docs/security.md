@@ -21,12 +21,41 @@ If you don't want to trust anyone else's box, [run your own relay](../deploy/REA
 binds loopback by default (`--listen` changes that), keeps no state, and sits outside the
 encryption boundary — so even the machine you own never sees your plaintext.
 
-What each way in grants: the local socket, `~/.nudge/run/<session-id>.sock`, opens only to
-your OS user. A pairing code grants its scope — full access, watch-only, or agent peer (see
-[Pairing scopes](remote-and-relay.md#pairing-scopes)). The first agent to dial a session
-with no one attached to answer its prompts becomes its supervisor and approves its tool
-calls. And a `.mcp.json` in a parent directory can define stdio commands that run on your
-machine when the server is loaded (see [MCP servers](mcp.md)).
+## Who can reach a session
+
+A session has two ways in, the local socket and pairing codes, and an agent that comes in
+through either can end up supervising the session.
+
+### The local socket
+
+Every session listens on `~/.nudge/run/<session-id>.sock`, which only your OS user can
+open. `--resume` joins through it as a guest, and `/connect-peer <id|name>` connects an
+agent through it.
+
+### Pairing scopes
+
+There are **three** pairing scopes, each code its own room and key — which code you hand
+over decides what its holder can do:
+
+| Scope | Grants | Hand it to |
+| --- | --- | --- |
+| **full-access** | see everything, drive, answer permission prompts | yourself (your phone), a trusted co-driver |
+| **watch-only** | see everything; cannot drive, run commands, or answer prompts | a teammate who should observe, not steer |
+| **agent-peer** | connect another nudge session's *agent* as a peer; if no one attached can answer prompts, that agent answers them | another human, for their session to `/connect-peer` — see [Peer agents](peers.md) |
+
+The scope is enforced by *which room the connection arrives through* — a code's rights
+can't be upgraded by tampering with it. [Remote control & relay](remote-and-relay.md#pairing-scopes)
+shows how to get each code.
+
+### Supervision of unattended sessions
+
+While you're attached, a peer never approves (or even sees) your tool prompts and can't
+end your session. A session with no one attached to answer its prompts, such as a headless
+`--daemon --peer` or an ended session that `/connect-peer` resumed in the background, is
+supervised by its first dialer instead, over the local socket or the relay: that agent
+approves its gated tool calls. That gives supervised remote delegation without spawning
+children on another machine. The trust it requires is holding the agent-peer code, so hand
+it only to people you trust.
 
 ## The permission model
 
@@ -56,6 +85,14 @@ The [session mode](subagents.md#session-modes) decides what happens to a gated c
 - **Subagent escalation.** A parent supervising a subagent can approve routine calls itself,
   but anything destructive, irreversible, or off-task is escalated to *your* prompt. A
   subagent can never approve its own way around a human. See [Subagents](subagents.md).
+
+## MCP config
+
+A `.mcp.json` in a parent directory can define stdio commands, and they run on your
+machine with your privileges when the server is loaded. Nothing runs at startup, but in
+yolo mode the model can call `load_tool` on its own, so review `.mcp.json` files above the
+directories you work in. See [MCP servers](mcp.md#configuring-servers-mcpjson) for where
+nudge looks.
 
 ## Safe-by-construction file tools
 
