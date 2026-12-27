@@ -5,12 +5,13 @@ optional **relay** (the public meeting point that enables phone handoff and cros
 attach), and the optional **Android app**. Build whichever you need — the agent stands
 alone.
 
-This page covers installing and configuring the agent. For the relay see [Remote control &
+This page covers installing and configuring the agent and running your first session. For
+the relay see [Remote control &
 relay](remote-and-relay.md); for the phone client see [Mobile app](mobile-app.md).
 
 Whichever installation method you choose, you need to [add your Anthropic API key](#configure-your-api-key).
 
-## Install with Homebrew (macOS & Linux x86-64)
+## Install with Homebrew (macOS on Apple Silicon, Linux x86-64)
 
 ```bash
 brew install nuudge/tap/nudge
@@ -90,20 +91,26 @@ sources, in increasing precedence:
    nudge
    ```
 
+   A key exported only in the current terminal doesn't reach an ended session you
+   [resume from another directory](terminal-agent.md#the-greeting-page), which starts with
+   a fresh login shell's environment, so prefer `config.env` or your shell's rc files.
+
 ## Global defaults
 
 The generated `~/.nudge/config.env` starts you on these defaults — edit the file (or
-override per project / per shell via the sources above) to change them; removing a
-line falls back to the built-in default:
+override per project / per shell via the sources above) to change them. Removing a line
+falls back to the built-in default, except `NUDGE_RELAY`, which has none: removing it
+disables the relay.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `NUDGE_MODEL` | `claude-fable-5` | Model a new session starts on (change live with `/model`) |
 | `NUDGE_THINKING` | `summarized` | Thinking display: `summarized` or `omitted` (the `--thinking` flag overrides) |
 | `NUDGE_MAX_ITERATIONS` | `50` | Model calls allowed per turn before the agent pauses for guidance |
+| `NUDGE_WEB_SEARCH` | `on` | Anthropic's server-side web search and fetch: `on` or `off` (commented out in the generated file) — see [the README](../README.md#a-from-scratch-agent-underneath) |
 | `NUDGE_NAME` | `$USER` | Your display name in transcripts (commented out in the generated file) |
 | `NUDGE_THEME` | `auto` | Colors: `auto` (follow the terminal's background), `dark` or `light`; commented out in the generated file — see [Themes](terminal-agent.md#themes) |
-| `NUDGE_RELAY` | shared relay | Relay WebSocket URL for phone handoff and remote peers — see [Remote control & relay](remote-and-relay.md) |
+| `NUDGE_RELAY` | the shared relay, in the generated file only; unset means no relay | Relay WebSocket URL for phone handoff and remote peers — see [Remote control & relay](remote-and-relay.md) |
 
 ## A separate nudge home
 
@@ -119,9 +126,21 @@ NUDGE_HOME=/tmp/nudge-scratch nudge
 Set it in your shell or a project `.env`; `config.env` can't move itself. Sessions and
 subagents started from that instance inherit it.
 
+## First run
+
+Run `nudge` in the directory you want the agent to work in. It opens a greeting page with
+**New session** selected; press `Enter` to start one there. The greeting also lists your
+recent sessions to reopen — see [The greeting page](terminal-agent.md#the-greeting-page).
+
+Every session is saved to `~/.nudge/nudge.db`. `nudge --list` shows this directory's
+sessions, and `nudge --resume <id-or-name>` reopens one by id, short id, or name; a name
+only matches this directory's sessions. See [Sessions](sessions.md) for the catalog and
+search.
+
 ## Next steps
 
 - [Terminal agent](terminal-agent.md) — CLI flags, TUI controls, and slash commands.
+- [Sessions: catalog and search](sessions.md) — where sessions live and how to find them.
 - [Remote control & relay](remote-and-relay.md) — detach a session and drive it from
   elsewhere.
 - [MCP servers](mcp.md) — give the agent extra tools.

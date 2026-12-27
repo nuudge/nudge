@@ -3,7 +3,7 @@ use std::path::Path;
 use crate::core::events::ControllerEvent;
 use crate::llm::{ContentBlock, Response};
 
-pub(super) fn short_id(id: &str) -> &str {
+pub(crate) fn short_id(id: &str) -> &str {
     &id[..id.len().min(8)]
 }
 

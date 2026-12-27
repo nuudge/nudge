@@ -13,7 +13,9 @@ client) auth.
 Every MCP server, built-in or from `.mcp.json`, is lazy: nothing connects at startup.
 The model sees one `load_tool` tool whose description lists every server with a one-line
 description, and calls it when a task needs one of them; the server's tools join the tool
-list on the next turn. You can do the same from the prompt:
+list on the next turn. `load_tool` always asks your permission in normal mode, since
+connecting can start a subprocess or an OAuth browser flow, and it's refused in auto mode.
+You can do the same from the prompt:
 
 ```
 /mcp                  list loaded servers and the ones available to load
@@ -34,7 +36,7 @@ reference server. A `.mcp.json` entry with the same name replaces a built-in.
 
 nudge reads `.mcp.json` from these places, in order:
 
-1. `~/.nudge/.mcp.json`, for servers you want everywhere.
+1. `~/.nudge/.mcp.json` (or `$NUDGE_HOME/.mcp.json`), for servers you want everywhere.
 2. `.mcp.json` in every directory from `/` down to the working directory.
 
 A later (nearer) file replaces same-named servers from earlier ones, the same precedence
@@ -85,7 +87,7 @@ in the file. **OAuth tokens** are obtained interactively once (a browser opens f
 consent), then cached in the OS keychain (Windows Credential Manager, or the Secret Service
 on Linux) under service `nudge-mcp`, account `<server>`, and reused on later runs. Where no
 keychain is reachable (macOS, Android, headless Linux, SSH without a desktop session) they
-go to `~/.nudge/mcp-auth/<server>.json` (mode `0600`); a later keychain save removes that
+go to `~/.nudge/mcp-auth/<server>.json` (or under `$NUDGE_HOME`; mode `0600`); a later keychain save removes that
 file. macOS is excluded because its Keychain ties an item to the creating binary's code
 signature, and unsigned nudge builds can't be granted access after an upgrade. The OAuth redirect is a fixed loopback `http://127.0.0.1:8765/callback` — for a
 pre-registered client, register that URI verbatim with the provider.

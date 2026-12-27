@@ -44,7 +44,8 @@ pub trait SessionHandle {
     // Every attach is admitted; the stream starts with a full replay. `None` means the
     // transport or broker is gone.
     fn attach(&self, who: ClientIdentity) -> impl Future<Output = Option<Controller>> + Send;
-    // Inert seam for a future local-TUI reclaim policy; `tui::run` calls it on foreground.
+    // Inert seam for a future local-TUI reclaim policy; the workspace calls it when a page
+    // is foregrounded.
     fn attach_force(&self, who: ClientIdentity) -> impl Future<Output = Option<Controller>> + Send {
         self.attach(who)
     }

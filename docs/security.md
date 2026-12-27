@@ -12,18 +12,32 @@ cross-machine attach route through a **relay** — a publicly reachable box both
 out to — but the relay is **ciphertext-blind**: it only ever forwards opaque bytes and could
 not read your session if it tried. It keeps no transcript.
 
-The pairing code carries the relay URL, a one-time 128-bit rendezvous id, and the E2E key,
-all inside the QR. An unpaired device can neither find nor decrypt your session, and neither
-can the relay. Treat the pairing code as a secret — anyone you hand it to can join.
+The pairing code carries the relay URL, a 128-bit rendezvous id, and the E2E key, all
+inside the QR. A code stays valid until its session's host restarts. An unpaired device can
+neither find nor decrypt your session, and neither can the relay. Treat the pairing code as
+a secret — anyone you hand it to can join.
 
 If you don't want to trust anyone else's box, [run your own relay](../deploy/README.md). It
-binds loopback only, keeps no state, and sits outside the encryption boundary — so even the
-machine you own never sees your plaintext.
+binds loopback by default (`--listen` changes that), keeps no state, and sits outside the
+encryption boundary — so even the machine you own never sees your plaintext.
+
+What each way in grants: the local socket, `~/.nudge/run/<session-id>.sock`, opens only to
+your OS user. A pairing code grants its scope — full access, watch-only, or agent peer (see
+[Pairing scopes](remote-and-relay.md#pairing-scopes)). The first agent to dial a session
+with no one attached to answer its prompts becomes its supervisor and approves its tool
+calls. And a `.mcp.json` in a parent directory can define stdio commands that run on your
+machine when the server is loaded (see [MCP servers](mcp.md)).
 
 ## The permission model
 
-Shell-executing and file-mutating tools prompt before running; read-only tools
-(`Read`/`Grep`/`Glob`/`TodoWrite`) auto-allow.
+Shell-executing and file-mutating tools prompt before running; read-only tools auto-allow.
+The [session mode](subagents.md#session-modes) decides what happens to a gated call:
+
+| Tools | Normal | Auto | Yolo |
+| --- | --- | --- | --- |
+| `Read`, `Grep`, `Glob`, `TodoWrite`, `InspectSession`, `use_skill`, MCP tools marked `readOnlyHint`, server-side web search and fetch, `MessagePeer`, `RespondToPeer` | run | run | run |
+| `Bash`, `Edit`, `CreateNew`, other MCP tools, `load_tool` | prompt | refused | run |
+| `Spawn`, `DismissPeer` | prompt | run | run |
 
 <p align="center">
   <img src="assets/tui_screen_shot_tool_approval.png" alt="the nudge TUI showing a tool approval prompt: the model's stated intent as the action label, the raw command it wants to run, and allow/deny options" width="800">

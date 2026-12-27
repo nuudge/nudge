@@ -53,12 +53,15 @@ Reaching a session goes through one trait:
 
 ```rust
 trait SessionHandle {
-    async fn attach(&self) -> Option<Controller>;
+    async fn attach(&self, who: ClientIdentity) -> Option<Controller>;
 }
 ```
 
-implemented by the in-process broker handle, the Unix-socket client, and the relay
-websocket client. Every one returns the same `Controller`:
+implemented by the Unix-socket clients (`SocketClient`, and `OwnerHandle` for the
+session's owner), the relay websocket client (`RelayClient`), and the TUI's `Link`, which
+wraps one of the three. `SessionHost` and its `BrokerHandle` implement it in-process too,
+but only tests use that: the TUI always attaches over a socket to a host the spawner
+starts. Every one returns the same `Controller`:
 
 ```rust
 struct Controller {
@@ -98,7 +101,8 @@ graph TD
 - `B → A`: B drives and observes A — B is a client of A.
 
 Two agents collaborating as equals is just both dotted edges existing at once. There is no
-"duplex peer" object — only two ordinary client attachments pointing opposite ways. Spawning
+duplex relationship type — only two ordinary client attachments pointing opposite ways,
+which may share one transport connection. Spawning
 a child *is* this: create an agent, then mutually attach.
 
 ## Two half-channels: supervision vs. conversation
@@ -133,9 +137,13 @@ holds, there is still no `if peer` in the loop. It is a **routing and authority 
 broker boundary**: the broker withholds supervision chatter (`Notice`) from agent-kind
 controllers, which is what lets an agent narrate a peer's activity to its own front-end
 without that narration amplifying back around a mutual attach — no special-casing in the
-supervision path is needed. The same boundary gates verbs by identity: `Quit` ends the
-session, so it is admitted only from a human client. The policy table stays minimal — only
-the verbs that exist today — and lives in exactly one place.
+supervision path is needed. The same boundary holds each client's rights, as a
+`ClientProfile` (`core/profile.rs`) assigned by provenance — the room or socket a client
+arrived through, or who spawned whom — and never claimed: a client's announced identity
+carries attribution only. The profile gates `Quit` (it ends the session, so only a human
+client may send it), driving, slash-commands (`CommandScope`), and `/auto` and `/yolo`,
+which pre-approve tool calls and so also need the right to answer permissions. The policy
+table stays minimal — only the verbs that exist today — and lives in exactly one place.
 
 
 ## The handshake
@@ -145,14 +153,15 @@ the two remain the same protocol, not two that merely look alike. Each client an
 itself as it attaches:
 
 ```rust
-Attach { after_seq, who: ClientIdentity { kind, name, session_id, task } }
+Attach { after_seq, who: ClientIdentity { kind, name, session_id, task }, reverse_offer }
 ```
 
 `kind` is `Human` or `Agent`. A spawned agent carries its `session_id` and the `task` it was
 assigned; a human just carries a name. The broker records it and stamps every turn with who
 sent it, which is what turns an opaque "peer 0" into a named collaborator and lets a shared
 session attribute every message to its sender. Because it's the *same* frame for both, the
-human path and the agent path stay one protocol.
+human path and the agent path stay one protocol. `reverse_offer` asks for the return edge
+of a peer pair on the same connection; ordinary clients leave it off.
 
 ## What this unifies
 
@@ -160,7 +169,7 @@ Because a peer is only a client, capabilities that would otherwise each be a bes
 subsystem collapse into compositions of the primitives above:
 
 - **Remote control** — a human driving a headless session from a phone or another machine is
-  `attach` over the relay transport instead of the in-process one.
+  `attach` over the relay transport instead of the local socket.
 - **Multi-client co-op** — several clients on one session is just the broker fanning events
   to N controllers and merging their input. A permission prompt goes to everyone attached and
   the first answer wins, so an approval clears everywhere.
@@ -190,6 +199,6 @@ agent across the world, and the second subsystem never gets written.
 ---
 
 *The story of how this design emerged from a bug is in the blog post
-[An agent is just another client](../blog_posts/an-agent-is-just-another-client.refined.md).
+[An agent is just another client](https://blog.nuudge.workers.dev/an-agent-is-just-another-client/).
 For the runtime that implements it, see [Architecture](../ARCHITECTURE.md); for the
 subagent feature it powers, see [Subagents](subagents.md).*

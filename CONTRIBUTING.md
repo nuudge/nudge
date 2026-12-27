@@ -12,16 +12,10 @@ contribution too.
 ### Rust (the agent and the relay)
 
 nudge is built with **Rust edition 2024**, so you need a recent toolchain.
-Install it with [rustup](https://rustup.rs):
-
-```bash
-# match CI exactly (recommended) — rust-toolchain.toml pins the channel to stable
-rustup toolchain install stable
-rustup component add rustfmt clippy
-
-# IDE support
-rustup component add rust-analyzer rust-src
-```
+Install [rustup](https://rustup.rs); nothing else is needed. `rust-toolchain.toml`
+pins the channel to stable and lists the components (`rustfmt`, `clippy`,
+`rust-src`, `rust-analyzer`), so rustup installs them on the first `cargo`
+command in the repo.
 
 CI builds and lints on **stable** Rust; `rust-toolchain.toml` pins the channel
 so local and CI toolchains agree. Keep your stable current (`rustup update`),
@@ -62,10 +56,17 @@ The agent needs an `ANTHROPIC_API_KEY`; see
 ## Checks before you push
 
 Run the full check bundle locally before opening a pull request. It mirrors the
-GitHub Actions pipeline exactly:
+GitHub Actions Rust jobs (lint and test):
 
 ```bash
 mise run ci              # fmt --check + clippy -D warnings + tests
+```
+
+CI also runs the Android app's wire-decoding tests. If you change the event format or
+anything else on the wire, run them too (JDK 21, no Android SDK needed):
+
+```bash
+cd android && ./gradlew :protocol:test
 ```
 
 To auto-format and auto-fix lints before committing:
@@ -77,7 +78,7 @@ mise run fmt             # clippy --fix, then cargo fmt
 `mise run` (or `mise tasks`) lists every available task.
 
 If you'd rather not use mise, run the underlying commands directly — they are
-exactly what CI runs:
+what CI's Rust jobs run:
 
 ```bash
 cargo fmt --all -- --check
@@ -90,7 +91,7 @@ cargo test --all
 1. Create a branch off `main`.
 2. Keep the change focused; unrelated cleanups belong in their own PR.
 3. Write a descriptive commit message. Follow the existing prefix style:
-   `feature:`, `fix:`, `refactor:`, `doc:`, `chore:`.
+   `feat:`, `fix:`, `refactor:`, `doc:`, `chore:`.
 4. Make sure `mise run ci` passes.
 5. Open a **Pull Request** against `main`. CI must be green to merge.
 
@@ -99,7 +100,8 @@ approach before investing the work.
 
 ## Where things live
 
-The codebase is layered — `coding → core → llm`, plus `transport` and `tui`.
+The codebase is layered — `coding → core → llm`, plus `transport` and `tui`, with
+`run/` as the composition root that wires them together.
 [ARCHITECTURE.md](ARCHITECTURE.md#module-map) has a module map that's the fastest way to
 find where a change belongs.
 

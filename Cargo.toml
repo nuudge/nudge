@@ -59,6 +59,7 @@ toml = "1.2.3"
 terminal-colorsaurus = "1.0.3"
 keyring-core = "1.1"
 libc = "0.2"
+nucleo-matcher = "0.3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

@@ -20,7 +20,10 @@ the full history.
 You can also start a session with no TUI at all: `nudge --daemon` hosts it headless over
 the relay, so it needs `NUDGE_RELAY`; `nudge --daemon --local` serves only this machine. For
 now a backgrounded or daemon session lives only as long as its launching process —
-surviving a closed terminal is planned (see the [Roadmap](roadmap.md)).
+surviving a closed terminal is planned (see the [Roadmap](roadmap.md)). Subagents, and ended
+sessions that `/connect-peer` resumes in the background, are different: they run under the
+spawner and exit 60 seconds after the last client that can answer their prompts leaves. See
+[Subagents](subagents.md#reviving-a-child).
 
 ## Phone handoff
 
@@ -37,8 +40,8 @@ find or decrypt it. See [Security](security.md).
 
 ## Pairing scopes
 
-A session mints **three** codes, each its own room and key — which code you hand over
-decides what its holder can do:
+There are **three** pairing scopes, each code its own room and key — which code you hand
+over decides what its holder can do:
 
 | Scope | Grants | Hand it to |
 | --- | --- | --- |
@@ -110,9 +113,8 @@ cargo build --release -p relay      # → target/release/relay
 ```
 
 That binary is a plain `ws://` loopback pipe. To expose it on the public internet you front
-it with TLS (a domain + reverse proxy); the full walk-through — Caddy for automatic HTTPS, a
-hardened systemd unit, and an optional `Makefile` that stands up a GCP box end-to-end — is
-in [`deploy/README.md`](../deploy/README.md). Then point nudge at it:
+it with TLS (a domain + reverse proxy); the full walk-through — Caddy for automatic HTTPS and
+a hardened systemd unit — is in [`deploy/README.md`](../deploy/README.md). Then point nudge at it:
 
 ```bash
 NUDGE_RELAY=wss://your-relay.example.com

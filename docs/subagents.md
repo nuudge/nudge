@@ -20,7 +20,7 @@ this repo"* — and the agent calls its `Spawn` tool (gated: you approve every s
 subagent spends tokens autonomously). The child it creates is not a stripped-down task
 runner; it is **a full nudge session in its own process**, with the same capabilities as
 its parent: the same tools, the project's `.mcp.json` servers and skills, and its own
-conversation and session log. `nudge --list` counts it under its parent, and
+conversation and transcript. `nudge --list` counts it under its parent, and
 `/connect-peer <name>` reaches it. It runs in the same directory under a role prompt that
 tells it who spawned it and that its one obligation is to deliver its result back. The
 only differences from a normal session are that its parent supervises it and that it
@@ -32,29 +32,32 @@ While the child works:
 - **You watch** — a status row above the input shows each child's latest step (up to
   three, then a count), named by its short session id until it's renamed. `Ctrl-P` opens
   its full activity in a side panel, one per child: the focused one fills the column and
-  the others shrink to their latest line (`Tab` cycles focus, `PgUp` `PgDn` scroll, `Esc`
-  closes); on a terminal under 100 columns the focused panel covers the log instead. A
+  the others shrink to their latest line (`Tab` cycles focus, `PgUp` `PgDn` or `Alt-↑`
+  `Alt-↓` scroll, `Esc` closes; in vim mode `Tab` and `Esc` act from normal mode); on a
+  terminal under 100 columns the focused panel covers the conversation instead. A
   child's check-ins show in its panel, highlighted; errors, disconnects, escalations to
   you and the child's reports stay in the conversation. A panel goes away when its child
   is dismissed or disconnects, and comes back with the child's last 300 lines of activity,
   read from its own transcript, when it is revived — after a restart of your session too.
 - **The parent supervises** — the child's gated tool calls (shell, file writes) check in
-  with the parent, which decides each one *with its full conversation as context*: routine
-  calls are approved, wrong turns are **denied with a corrective instruction** the child
-  picks up as its next input, and anything the parent can't judge — destructive,
-  irreversible, off-task — is **escalated to your permission prompt**, named (`peer ab12cd34
+  with the parent, which decides each one *with its full conversation as context* and
+  answers with its `RespondToPeer` tool: routine calls are approved (`approve`), wrong
+  turns are **denied with a corrective instruction** (`deny`) the child picks up as its
+  next input, and anything the parent can't judge — destructive, irreversible, off-task —
+  is **escalated to your permission prompt** (`escalate`), named (`peer ab12cd34
   — rm -rf …`), exactly like the parent's own gated calls. The parent cannot approve a
   spawn's way around you: escalations and spawns always terminate at a human. If the
   parent fails to reach a verdict at all (an API error, or no answer after a retry), the
   call is escalated to you too, with the reason — never silently denied. (In
-  [auto mode](#auto-mode) these become skip-and-report instead, so nothing waits on you.)
+  [auto mode](#auto-mode) these become skip-and-report instead, and `RespondToPeer` offers
+  no `escalate`, so nothing waits on you.)
 - **They converse** — either side can message the other (`MessagePeer`); a message arrives
   as the peer's next instruction, so you can have the parent redirect the child mid-task,
   or the child ask its parent a clarifying question.
 - **It reports and retires** — the child messages its result back when done (or when
   blocked); the parent can then keep it around for follow-ups or dismiss it (`DismissPeer`,
   also gated). Dismissal lets go of the child: with no one left to answer its prompts, its
-  process exits about a minute later. Its session log persists.
+  process exits about a minute later. Its transcript persists.
 
 The economics are the point: the child burns its own context reading files and running
 commands, and the parent's transcript records only the spawn, compact supervision verdicts,
@@ -73,7 +76,7 @@ revived; for any other session, use `/connect-peer`.
 - **Within the 60 seconds** the child is still running, so the parent simply becomes its
   supervisor again. Nothing is lost, not even a turn that was in flight.
 - **Later**, the child has ended; reviving has the spawner start it again in the background
-  from its session log, up to its last completed turn, with the parent's environment, and
+  from its transcript, up to its last completed turn, with the parent's environment, and
   the parent supervises it.
 - **If someone else answers its prompts** (you `--resume`d it, or
   another agent supervises it), revive fails with an "already taken" error that points at
@@ -82,6 +85,9 @@ revived; for any other session, use `/connect-peer`.
 However a child is started — spawned, revived, `--resume`d or reached with
 `/connect-peer` — it runs under its subagent role and cannot spawn, because its session
 records which session spawned it.
+
+To see what an ended or dismissed child did, the agent's `InspectSession` tool reads its
+transcript (`inspect`) and its process log (`log`). See [Sessions](sessions.md).
 
 ## In practice
 
@@ -186,12 +192,13 @@ Everything above falls out of four consequences of that bet:
 
 The payoff for the discipline: capabilities compose for free. Because a peer is just a
 client, agents on *different machines* need no new design — the same attach over the
-encrypted relay (the thing your phone already uses) will carry agent-to-agent edges across
-the network. That one small protocol is the entire multi-agent story.
+encrypted relay (the thing your phone already uses) carries agent-to-agent edges across
+the network, as [`/connect-peer`](peers.md). That one small protocol is the entire
+multi-agent story.
 
 ## Further reading
 
 - The full design write-up, including the five principles and the build order, lives in
   [Symmetric communication](symmetric-communication.md).
 - The story of how this design emerged from a bug is in the blog post
-  [*An agent is just another client*](../blog_posts/an-agent-is-just-another-client.refined.md).
+  [*An agent is just another client*](https://blog.nuudge.workers.dev/an-agent-is-just-another-client/).

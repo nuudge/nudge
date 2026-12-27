@@ -183,6 +183,12 @@ impl SessionStore {
             Some(v) => bail!("no migration path from session store schema version {v}"),
         }
         add_missing_columns(&conn)?;
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
+                 text, content = '', tokenize = 'unicode61 remove_diacritics 2'
+             )",
+        )
+        .context("creating the transcript index")?;
         Ok(Self { conn })
     }
 
@@ -609,27 +615,110 @@ impl SessionStore {
             .collect()
     }
 
+    // Older binaries append without indexing, so the index catches up from the `fts_rowid`
+    // watermark before each search, in batches that hold the write lock briefly. Rowids only
+    // grow: messages are never deleted.
+    pub fn index_messages(&self, extract: impl Fn(&str) -> String) -> Result<()> {
+        const BATCH: usize = 2000;
+        const WATERMARK: &str = "COALESCE((SELECT CAST(value AS INTEGER) FROM meta
+                                            WHERE key = 'fts_rowid'), 0)";
+        let behind: bool = self
+            .conn
+            .query_row(
+                &format!("SELECT COALESCE(MAX(rowid), 0) > {WATERMARK} FROM messages"),
+                [],
+                |r| r.get(0),
+            )
+            .context("checking the transcript index")?;
+        if !behind {
+            return Ok(());
+        }
+        loop {
+            let tx = rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .context("starting an index transaction")?;
+            let mut last = None;
+            let mut count = 0;
+            {
+                let mut select = tx.prepare(&format!(
+                    "SELECT rowid, content FROM messages WHERE rowid > {WATERMARK}
+                     ORDER BY rowid LIMIT ?1"
+                ))?;
+                let mut insert =
+                    tx.prepare("INSERT INTO message_fts (rowid, text) VALUES (?1, ?2)")?;
+                let mut rows = select.query(params![BATCH as i64])?;
+                while let Some(row) = rows.next()? {
+                    let rowid: i64 = row.get(0)?;
+                    insert.execute(params![rowid, extract(row.get_ref(1)?.as_str()?)])?;
+                    last = Some(rowid);
+                    count += 1;
+                }
+            }
+            let Some(last) = last else { return Ok(()) };
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('fts_rowid', ?1)",
+                params![last.to_string()],
+            )?;
+            tx.commit().context("committing an index batch")?;
+            if count < BATCH {
+                return Ok(());
+            }
+        }
+    }
+
+    // Per session, its live message that best matches the FTS5 query, best first.
+    pub fn best_message_matches(&self, fts_query: &str) -> Result<Vec<MessageMatch>> {
+        // SQLite fills bare columns from the row that holds the MIN. `rank` is bm25.
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT m.session_id, m.ordinal, m.content
+                 FROM (SELECT f.rowid AS id, MIN(f.rank) AS score
+                       FROM message_fts f JOIN messages m ON m.rowid = f.rowid
+                       WHERE message_fts MATCH ?1 AND m.superseded = 0
+                       GROUP BY m.session_id) best
+                 JOIN messages m ON m.rowid = best.id
+                 ORDER BY best.score, best.id DESC",
+            )
+            .context("preparing transcript match")?;
+        let rows = stmt
+            .query_map(params![fts_query], |r| {
+                Ok(MessageMatch {
+                    session_id: r.get(0)?,
+                    ordinal: r.get(1)?,
+                    content: r.get(2)?,
+                })
+            })
+            .context("matching transcripts")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("reading transcript matches")?;
+        Ok(rows)
+    }
+
     // Includes superseded rows: this is the forensics view of one session.
     pub fn search_messages(
         &self,
-        query: &str,
+        fts_query: &str,
         session_id: &str,
         limit: i64,
     ) -> Result<Vec<SearchHit>> {
-        let pattern = like_pattern(query);
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT m.session_id, s.name, m.ordinal, m.timestamp,
                         m.role, m.sender_name, m.content
-                 FROM messages m JOIN sessions s ON s.id = m.session_id
-                 WHERE m.session_id = ?3 AND m.content LIKE ?1 ESCAPE '\\'
+                 FROM message_fts f
+                 JOIN messages m ON m.rowid = f.rowid
+                 JOIN sessions s ON s.id = m.session_id
+                 WHERE message_fts MATCH ?1 AND m.session_id = ?3
                  ORDER BY m.ordinal
                  LIMIT ?2",
             )
             .context("preparing search query")?;
         let rows = stmt
-            .query_map(params![pattern, limit, session_id], |r| {
+            .query_map(params![fts_query, limit, session_id], |r| {
                 Ok(SearchHit {
                     session_id: r.get(0)?,
                     session_name: r.get(1)?,
@@ -646,13 +735,12 @@ impl SessionStore {
         Ok(rows)
     }
 
-    pub fn search_message_count(&self, query: &str, session_id: &str) -> Result<i64> {
-        let pattern = like_pattern(query);
+    pub fn search_message_count(&self, fts_query: &str, session_id: &str) -> Result<i64> {
         self.conn
             .query_row(
-                "SELECT COUNT(*) FROM messages
-                 WHERE session_id = ?2 AND content LIKE ?1 ESCAPE '\\'",
-                params![pattern, session_id],
+                "SELECT COUNT(*) FROM message_fts f JOIN messages m ON m.rowid = f.rowid
+                 WHERE message_fts MATCH ?1 AND m.session_id = ?2",
+                params![fts_query, session_id],
                 |r| r.get(0),
             )
             .context("counting search matches")
@@ -701,49 +789,30 @@ impl SessionStore {
             .with_context(|| format!("reading the first message of session {session_id}"))
     }
 
-    // Per session, its first live message containing every word (case-insensitive for
-    // ASCII, like all LIKE matching here).
-    pub fn first_message_matching(&self, words: &[&str]) -> Result<Vec<MessageMatch>> {
-        if words.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conditions = (1..=words.len())
-            .map(|i| format!("content LIKE ?{i} ESCAPE '\\'"))
-            .collect::<Vec<_>>()
-            .join(" AND ");
+    // Every session's first live user message, in one query.
+    pub fn first_user_messages(&self) -> Result<Vec<MessageMatch>> {
         // SQLite fills bare columns from the row that holds the MIN.
-        let sql = format!(
-            "SELECT session_id, MIN(ordinal), content FROM messages
-             WHERE superseded = 0 AND {conditions}
-             GROUP BY session_id"
-        );
-        let patterns: Vec<String> = words.iter().map(|w| like_pattern(w)).collect();
         let mut stmt = self
             .conn
-            .prepare(&sql)
-            .context("preparing transcript match")?;
+            .prepare(
+                "SELECT session_id, MIN(ordinal), content FROM messages
+                 WHERE role = 'user' AND superseded = 0
+                 GROUP BY session_id",
+            )
+            .context("preparing first messages query")?;
         let rows = stmt
-            .query_map(rusqlite::params_from_iter(patterns.iter()), |r| {
+            .query_map([], |r| {
                 Ok(MessageMatch {
                     session_id: r.get(0)?,
                     ordinal: r.get(1)?,
                     content: r.get(2)?,
                 })
             })
-            .context("matching transcripts")?
+            .context("querying first messages")?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .context("reading transcript matches")?;
+            .context("reading first messages")?;
         Ok(rows)
     }
-}
-
-// Pairs with `ESCAPE '\'` in the queries that bind it.
-fn like_pattern(query: &str) -> String {
-    let escaped = query
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    format!("%{escaped}%")
 }
 
 fn now() -> String {
@@ -1320,6 +1389,7 @@ mod tests {
         s.append_message("a", "user", "needle one", None).unwrap();
         s.append_message("a", "user", "needle two", None).unwrap();
         s.append_message("b", "user", "needle three", None).unwrap();
+        s.index_messages(str::to_string).unwrap();
 
         let hits = s.search_messages("needle", "a", 10).unwrap();
         assert_eq!(hits.len(), 2);
@@ -1327,6 +1397,82 @@ mod tests {
         assert!(!hits[0].timestamp.is_empty());
         assert_eq!(s.search_message_count("needle", "a").unwrap(), 2);
         assert_eq!(s.search_message_count("nothing", "a").unwrap(), 0);
+    }
+
+    #[test]
+    fn index_catches_up_raw_appends_in_batches_and_keeps_its_watermark() {
+        let path = temp_db();
+        let s = SessionStore::open(&path).unwrap();
+        s.insert_session("a", "/proj", None, None).unwrap();
+        // An older binary appends with plain SQL and never indexes.
+        s.conn
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 4499)
+                 INSERT INTO messages (session_id, ordinal, timestamp, role, content)
+                 SELECT 'a', i, 't', 'user', 'filler ' || i FROM n;",
+            )
+            .unwrap();
+        let indexed = |s: &SessionStore| -> i64 {
+            s.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM message_fts WHERE message_fts MATCH 'filler'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let calls = std::cell::Cell::new(0);
+        s.index_messages(|c| {
+            calls.set(calls.get() + 1);
+            c.to_string()
+        })
+        .unwrap();
+        assert_eq!((calls.get(), indexed(&s)), (4500, 4500));
+        drop(s);
+
+        let mut s = SessionStore::open(&path).unwrap();
+        s.append_message("a", "user", "late needle", None).unwrap();
+        calls.set(0);
+        s.index_messages(|c| {
+            calls.set(calls.get() + 1);
+            c.to_string()
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1, "only the row above the watermark");
+        assert_eq!(s.search_message_count("needle", "a").unwrap(), 1);
+        assert_eq!(indexed(&s), 4500);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn best_matches_rank_by_bm25_hide_superseded_and_per_session_search_keeps_them() {
+        let mut s = store();
+        for id in ["a", "b", "c"] {
+            s.insert_session(id, "/proj", None, None).unwrap();
+        }
+        s.append_message("a", "user", "relay once among many other words here", None)
+            .unwrap();
+        s.append_message("a", "user", "relay relay reconnect", None)
+            .unwrap();
+        s.append_message(
+            "b",
+            "user",
+            "relay mentioned in passing with filler words",
+            None,
+        )
+        .unwrap();
+        s.append_message("c", "user", "relay relay relay", None)
+            .unwrap();
+        s.mark_superseded_after("c", -1).unwrap();
+        s.index_messages(str::to_string).unwrap();
+
+        let found = s.best_message_matches("relay").unwrap();
+        let got: Vec<(&str, i64)> = found
+            .iter()
+            .map(|m| (m.session_id.as_str(), m.ordinal))
+            .collect();
+        assert_eq!(got, [("a", 1), ("b", 0)], "superseded rows never match");
+        assert_eq!(s.search_messages("relay", "c", 10).unwrap().len(), 1);
     }
 
     #[test]
@@ -1355,13 +1501,6 @@ mod tests {
         assert_eq!(rows.len(), 2);
         let a = rows.iter().find(|r| r.row.id == "a").unwrap();
         assert_eq!(a.summary.as_deref(), Some("Relay work."));
-
-        let found = s.first_message_matching(&["RECONNECT", "relay"]).unwrap();
-        assert_eq!(found.len(), 1, "superseded rows never match");
-        assert_eq!(found[0].session_id, "a");
-        assert_eq!(found[0].ordinal, 1);
-        assert_eq!(found[0].content, "fix the relay reconnect");
-        assert!(s.first_message_matching(&[]).unwrap().is_empty());
 
         assert_eq!(s.children_of("a").unwrap()[0].id, "kid");
     }

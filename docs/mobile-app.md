@@ -21,9 +21,17 @@ live front-end for a session running on your machine.
 - **Approve from anywhere** — when the agent wants to run a command or edit a file, the
   prompt finds you wherever you are; **allow or deny remotely**, the same gate as the
   terminal. It will wait. It is infinitely patient.
-- **Send and steer** — redirect it mid-task from your pocket.
+- **Send and steer** — redirect it mid-task from your pocket. A single line starting with `/`
+  goes to the session as a command, so commands the session itself handles (`/model`,
+  `/auto`, …) work; ones the terminal handles locally, like `/background`, don't.
+- **Pick the model** — a model picker in the header switches the session's model.
+- **See context use** — a bar shows how much of the model's context window the session uses.
+- **Know the mode** — an **AUTO** or red **YOLO** badge shows when the session is in auto or
+  yolo mode.
 - **Come and go** — detach and reattach to the same session; the transcript replays on
-  reconnect, and the agent keeps grinding while you're "away."
+  reconnect, and the agent keeps grinding while you're "away." A dropped connection redials
+  on its own, resuming where it left off; a session you detached yourself stays paused
+  until you tap Reattach.
 - **Private by design** — end-to-end encrypted through a ciphertext-blind relay that only
   ever sees ciphertext. The rendezvous id is a 128-bit secret carried inside the QR code, so
   an unpaired device can neither find nor decrypt your session — and neither can the relay.
