@@ -92,7 +92,7 @@ sources, in increasing precedence:
    ```
 
    A key exported only in the current terminal doesn't reach an ended session you
-   [resume from another directory](terminal-agent.md#sessions--resuming), which starts with
+   [resume from another directory](terminal-agent.md#resuming), which starts with
    a fresh login shell's environment, so prefer `config.env` or your shell's rc files.
 
 ## Global defaults
@@ -133,8 +133,8 @@ Run `nudge` in the directory you want the agent to work in. It opens a greeting 
 recent sessions to reopen — see [The greeting page](terminal-agent.md#the-greeting-page).
 
 Every session is saved to `~/.nudge/nudge.db`. `nudge --list` shows this directory's
-sessions, and `nudge --resume <id-or-name>` reopens one by id, short id, or name; a name
-only matches this directory's sessions. See [Sessions](sessions.md) for the catalog and
+sessions, and `nudge --resume <id-or-name>` reopens one — see
+[Resuming](terminal-agent.md#resuming). See [Sessions](sessions.md) for the catalog and
 search.
 
 ## Next steps

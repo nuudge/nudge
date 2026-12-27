@@ -202,6 +202,9 @@ It speaks MCP and packages reusable expertise as
 skills. → [Terminal agent](docs/terminal-agent.md), [MCP servers](docs/mcp.md),
 [Skills](docs/skills.md)
 
+It searches the web and reads pages and PDFs through Anthropic's server-side web search and
+fetch tools; `NUDGE_WEB_SEARCH=off` turns both off. → [Web search and fetch](docs/terminal-agent.md#web-search-and-fetch)
+
 ## Components
 
 nudge has three main components and one communication protocol — three different ways to reach
@@ -242,22 +245,13 @@ The canonical design doc is
 - **[Getting started](docs/getting-started.md)** — install and configure the agent.
 - **[Terminal agent](docs/terminal-agent.md)** — CLI, TUI controls, slash commands, the
   greeting page and resume.
-- **[Sessions: catalog and search](docs/sessions.md)** — where sessions are stored, what the
-  catalog lists, and how search matches.
 - **[Remote control & relay](docs/remote-and-relay.md)** — detach, phone handoff, co-op,
   self-hosting a relay.
-- **[Mobile app](docs/mobile-app.md)** — the Android client.
-- **[Subagents](docs/subagents.md)** — spawn, supervise, converse, auto mode, and the design
-  behind them.
-- **[Peer agents](docs/peers.md)** — connect two sessions' agents across machines.
-- **[MCP servers](docs/mcp.md)** — connect external Model Context Protocol servers.
-- **[Skills](docs/skills.md)** — package reusable expertise.
+- **[Subagents](docs/subagents.md)** — spawn, supervise, converse, auto mode.
 - **[Security](docs/security.md)** — encryption, the permission model, safe file tools.
-- **[Roadmap](docs/roadmap.md)** — what's not supported yet and what's coming.
-- **[Architecture](ARCHITECTURE.md)** — the internals (developer-facing).
-- **[Contributing](CONTRIBUTING.md)** — toolchain, checks, and the PR workflow.
 
-The full docs index lives in [`docs/`](docs/README.md).
+Sessions, the mobile app, peer agents, MCP, skills, the roadmap and the developer docs are
+in the [docs index](docs/README.md).
 
 ## Status
 

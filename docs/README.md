@@ -1,7 +1,7 @@
 # nudge documentation
 
-Everything beyond the [project README](../README.md). Start with **Getting started**,
-then dive into whichever component you're using.
+Everything beyond the [project README](../README.md). Read **Start here** in order, then
+pick up whichever feature you need.
 
 ## Start here
 
@@ -9,7 +9,8 @@ then dive into whichever component you're using.
   `cargo install`, or a prebuilt binary), configure your API key, and run your first session.
 - **[Terminal agent](terminal-agent.md)** — the core binary: CLI flags, TUI controls,
   slash commands, the header (session and model), the session card (directory, branch,
-  context use), per-turn token display, thinking modes, and the greeting page and resume.
+  context use), per-turn token display, thinking modes, web search and fetch, the greeting
+  page, and sessions and resuming.
 - **[Sessions: catalog and search](sessions.md)** — where sessions are stored, what the
   catalog lists in each view, and how search matches metadata and transcripts.
 

@@ -37,13 +37,13 @@ design.
 
 ## Web search and fetch
 
-It can also search the web for current information (release versions, docs, advisories)
+nudge can search the web for current information (release versions, docs, advisories)
 through Anthropic's server-side web search tool (`web_search_20260318`). Anthropic bills it
 at about $10 per 1,000 searches plus the result tokens, capped at 5 searches per request.
 Searches run inside the API call, so no permission prompt gates them. Set
 `NUDGE_WEB_SEARCH=off` to disable it (this also disables web fetch).
 
-It can then read a whole page or PDF with Anthropic's server-side web fetch tool
+nudge can also read a whole page or PDF with Anthropic's server-side web fetch tool
 (`web_fetch_20260318`). Fetch costs nothing beyond the tokens of the fetched content, and
 nudge caps each web page at about 25,000 tokens (longer pages are cut off without a marker).
 That cap doesn't apply to PDFs: they come back whole, up to Anthropic's PDF page and size
@@ -121,7 +121,8 @@ OPTIONS:
     -V, --version           Show the version
 ```
 
-The `--daemon` / `--attach` flags are about headless sessions and remote control — see
+`--resume` is covered in [Sessions & resuming](#sessions--resuming). The `--daemon` /
+`--attach` flags are about headless sessions and remote control — see
 [Remote control & relay](remote-and-relay.md). `--connect` is covered in
 [Peer agents](peers.md).
 
@@ -139,8 +140,7 @@ the highlighted border takes your typing; `Tab` moves between them.
   the best match. `↑` `↓`
   (`PgUp` `PgDn`, `Ctrl-P` `Ctrl-N`, the wheel) move, `Enter` opens, `Esc` clears the
   filter and, on an empty one, goes back to the session you came from. Opening a session
-  works as `--resume` does: an ended one is started in its own directory, and a running one
-  is joined as a guest.
+  works as [`--resume`](#sessions--resuming) does.
 - **Ask** takes a message describing a session, for an agent that finds it. The agent
   isn't built yet: sending a message answers "The greeting agent is not available yet."
   `Enter` sends, `Esc` clears the message.
@@ -178,7 +178,7 @@ uses vim's, and the rows below note the other differences.
 | `Ctrl-O` | — | expand / collapse tool results and thinking |
 | `Ctrl-S` | — | show / hide the [session card](#what-shows-on-screen); `Alt-↑` `Alt-↓` scroll it a row at a time, `Esc` closes (vim: in normal mode) |
 | `Ctrl-G` / `Ctrl-Shift-G` | `/view` | open the conversation in your editor — see [Copying text](#copying-text) |
-| `Ctrl-P` | — | show / hide the subagent activity panels; `Tab` focuses the next (vim: in normal mode), `Alt-↑` `Alt-↓` scroll the focused one a row at a time, `Esc` closes — see [Subagents](subagents.md) |
+| `Ctrl-P` | — | show / hide the subagent activity panels; `Tab` focuses the next (vim: in normal mode), `Alt-↑` `Alt-↓` scroll the focused one a row at a time (the session card instead, while it's open), `Esc` closes — see [Subagents](subagents.md) |
 | `y` / `n`, `Esc` or `Enter` | — | allow / deny the pending tool call; `Enter` denies (the prompt replaces the input box; `↑` `↓` `PgUp` `PgDn` and the mouse wheel scroll its detail) |
 | — | `/model` | open the model picker (`↑` `↓`, `Enter` / `Esc`); `/model <id>` switches directly |
 | — | `/mcp` | list loaded MCP servers and the ones available to load |
@@ -253,9 +253,9 @@ title shows the mode with a short key hint, and the pattern while searching with
   A terminal paste lands at the cursor in any mode.
 - Motions and operators are edtui's; see its
   [keybindings](https://docs.rs/edtui/0.11.10/edtui/#keybindings).
-- `Ctrl-C`, `Ctrl-D` on an empty box, `Ctrl-O`, `Ctrl-G`, `PgUp` / `PgDn` and the mouse wheel
-  keep their meaning in every mode. `Home` / `End` move within the line, so scroll back to the
-  newest output with `PgDn`.
+- `Ctrl-C`, `Ctrl-D` on an empty box, `Ctrl-O`, `Ctrl-G`, `Ctrl-S`, `Ctrl-P`, `PgUp` / `PgDn`
+  and the mouse wheel keep their meaning in every mode. `Home` / `End` move within the line,
+  so scroll back to the newest output with `PgDn`.
 
 ### Themes
 
@@ -313,38 +313,44 @@ nudge captures the mouse for scrolling, so a plain drag doesn't select.
 ## Sessions & resuming
 
 Every conversation is stored in a SQLite database, `~/.nudge/nudge.db` (under
-`$NUDGE_HOME` when set). `--resume <ref>` restores a session; an unanswered trailing prompt
-is marked superseded, and tool calls an interrupted turn left unanswered get error results,
-so the transcript is one the API accepts. `--list` shows this directory's sessions,
-most-recent-first. See [Sessions: catalog and search](sessions.md) for what the catalog
-lists and how search matches.
+`$NUDGE_HOME` when set). `--list` shows this directory's sessions, most-recent-first. See
+[Sessions: catalog and search](sessions.md) for what the catalog lists and how search
+matches.
 
 On API failure mid-turn the in-memory conversation rolls back to the last completed turn,
 so it always stays on a valid alternating-role boundary. A turn reaches the store only when
 it completes, so the store matches what the model is sent.
 
-`--resume` of a session that is already running (open in another terminal, or a headless
-`--daemon`) joins it as a **guest**: the header shows a `guest` badge and the status row
-says leaving keeps the session running. Quitting a guest TUI only detaches; the session
-stays up under whoever owns or supervises it, and nudge prints how to rejoin it.
-`/background` in a guest TUI only pauses your view, since the phone handoff belongs to the
-owner.
+### Resuming
 
-`--resume` works from any directory. Pass the id or short id there, since a name only
-matches the current directory's sessions. A session that is running is joined as a guest
-as above. An ended one is started in its own directory, with the environment a new
-terminal there would have: the spawner runs your login shell (bash, zsh or fish, from your
-account's passwd entry) with `-l -i` in that directory, applies `direnv` and `mise` if they
-are installed, and hands the result to the session, with `NUDGE_HOME` kept. The session
-then loads its project `.env` and `~/.nudge/config.env` as usual, so the API key comes from
-your shell's rc files or `config.env`; a key exported only in the current terminal doesn't
-reach it. The login shell gets 10 s; if it fails, times out or prints no environment,
-`--resume` fails with the end of its stderr. Resuming in the same directory skips the
-login shell and passes your current environment, as a fresh `nudge` does.
+`--resume <ref>` opens a saved session by id, short id or name, from any directory. A name
+only matches the current directory's sessions, so elsewhere pass the id or short id; both
+are on the session card (`Ctrl-S`). Opening a session from the greeting page does the same.
+
+- **An ended session** starts again in its own directory. An unanswered trailing prompt is
+  marked superseded, and tool calls an interrupted turn left unanswered get error results,
+  so the transcript is one the API accepts.
+- **A running session** (open in another terminal, or a headless `--daemon`) is joined as
+  a **guest**: the header shows a `guest` badge and the status row says leaving keeps the
+  session running. Quitting a guest TUI only detaches; the session stays up under whoever
+  owns or supervises it, and nudge prints how to rejoin it. `/background` in a guest TUI
+  only pauses your view, since the phone handoff belongs to the owner.
+
+An ended session resumed from another directory gets the environment a new terminal there
+would have: the spawner runs your login shell (bash, zsh or fish, from your account's
+passwd entry) with `-l -i` in that directory, applies `direnv` and `mise` if they are
+installed, and hands the result to the session, with `NUDGE_HOME` kept. The session then
+loads its project `.env` and `~/.nudge/config.env` as usual, so the API key comes from your
+shell's rc files or `config.env`; a key exported only in the current terminal doesn't reach
+it. The login shell gets 10 s; if it fails, times out or prints no environment, `--resume`
+fails with the end of its stderr. Resuming in the same directory skips the login shell and
+passes your current environment, as a fresh `nudge` does.
 
 `--thinking` and `--connect` set up a session as it starts, from any directory. Given for a
 session that is already running, they are an error and nothing attaches: resume it without
 them to join as a guest.
+
+### Session processes
 
 Every session runs in a process of its own, started by the spawner, a background process
 that the first `nudge` starts and that stays up until reboot or `nudge --spawner-stop`. A
