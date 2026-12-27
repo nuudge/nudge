@@ -273,7 +273,7 @@ level:
 fg = "#e5c07b"
 bold = true
 
-[light.muted]   # notices, tool output, the status row; light mode only
+[light.muted]   # tool output, the status row; light mode only
 fg = 244
 ```
 
