@@ -101,13 +101,13 @@ impl App {
         } else {
             Vec::new()
         };
-        out.extend(self.render_entries(&self.log, width));
+        out.extend(self.render_entries(&self.log, width, self.theme.notice));
         out
     }
 
     // Brings `cache` in line with `entries`; the caller has cleared it if entries were
     // replaced rather than appended to.
-    fn refresh_cache(&self, cache: &mut RowCache, entries: &[LogEntry], width: u16) {
+    fn refresh_cache(&self, cache: &mut RowCache, entries: &[LogEntry], width: u16, info: Style) {
         if cache.width != width || cache.expanded != self.expanded {
             cache.clear();
             cache.width = width;
@@ -115,7 +115,7 @@ impl App {
         }
         cache.entries.truncate(entries.len());
         let render = |entry: &LogEntry| {
-            let lines = self.render_entries(std::slice::from_ref(entry), width as usize);
+            let lines = self.render_entries(std::slice::from_ref(entry), width as usize, info);
             CachedEntry {
                 rows: wrapped_rows(&lines, width),
                 lines,
@@ -131,7 +131,13 @@ impl App {
         cache.entries.extend(entries[have..].iter().map(render));
     }
 
-    fn render_entries(&self, entries: &[LogEntry], width: usize) -> Vec<Line<'static>> {
+    // `info` styles Info lines: notices in the main log, muted in the denser peer panels.
+    fn render_entries(
+        &self,
+        entries: &[LogEntry],
+        width: usize,
+        info: Style,
+    ) -> Vec<Line<'static>> {
         let mut out = Vec::new();
         for entry in entries {
             match entry {
@@ -260,7 +266,7 @@ impl App {
                 LogEntry::Info(text) => {
                     out.push(Line::from(Span::styled(
                         format!("ℹ {}", sanitize_span_text(text)),
-                        self.theme.muted,
+                        info,
                     )));
                 }
                 LogEntry::Warn(text) => {
@@ -664,8 +670,18 @@ impl App {
                     LogEntry::Warn(t) => (t, self.theme.warn),
                     _ => return None,
                 };
-                let row = format!("▸ {}: {}", p.name, sanitize_span_text(last));
-                Some(Line::styled(truncate_chars(&row, width), style))
+                let name = format!("▸ {}", p.name);
+                let row = format!("{name}: {}", sanitize_span_text(last));
+                let row = truncate_chars(&row, width);
+                let split = row
+                    .char_indices()
+                    .nth(name.chars().count())
+                    .map_or(row.len(), |(i, _)| i);
+                let (name, activity) = row.split_at(split);
+                Some(Line::from(vec![
+                    Span::styled(name.to_string(), self.theme.sender_supervised),
+                    Span::styled(activity.to_string(), style),
+                ]))
             })
             .collect();
         if rows.len() > MAX_PEER_STATUS_ROWS {
@@ -695,7 +711,12 @@ impl App {
         }
         let inner = block.inner(area);
         let mut cache = std::mem::take(&mut self.peer_panels[i].cache);
-        self.refresh_cache(&mut cache, &self.peer_panels[i].log, inner.width);
+        self.refresh_cache(
+            &mut cache,
+            &self.peer_panels[i].log,
+            inner.width,
+            self.theme.muted,
+        );
         let height = inner.height as usize;
         let panel = &mut self.peer_panels[i];
         settle_scroll(
@@ -723,7 +744,7 @@ impl App {
             .last()
             .map(std::slice::from_ref)
             .unwrap_or_default();
-        let lines = self.render_entries(last, block.inner(area).width as usize);
+        let lines = self.render_entries(last, block.inner(area).width as usize, self.theme.muted);
         f.render_widget(Clear, area);
         f.render_widget(Paragraph::new(lines).block(block), area);
     }
@@ -853,7 +874,7 @@ impl App {
         };
         let splash_rows = wrapped_rows(&splash, inner_width);
         let mut cache = std::mem::take(&mut self.log_cache);
-        self.refresh_cache(&mut cache, &self.log, inner_width);
+        self.refresh_cache(&mut cache, &self.log, inner_width, self.theme.notice);
 
         // Count post-wrap rows, not source lines: with Wrap a long line spans several
         // rows, and using lines.len() would strand auto-scroll above the true bottom.
@@ -1560,6 +1581,84 @@ mod tests {
     }
 
     #[test]
+    fn notices_use_notice_in_the_log_and_muted_in_subagent_panels() {
+        let mut app = app(false);
+        app.push(LogEntry::Info("main note".into()));
+        app.handle_agent_event(crate::core::ControllerEvent::Notice {
+            text: "[peer c1] panel note".into(),
+            peer: Some("c1".into()),
+        });
+        app.panels_open = true;
+        let buf = draw(&mut app, 120, 20);
+        let fg_of = |needle: &str| {
+            let y = (0..buf.area.height)
+                .find(|&y| {
+                    let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+                    row.contains(needle)
+                })
+                .unwrap_or_else(|| panic!("{needle:?} not drawn"));
+            cell_of(&buf, y, needle).fg
+        };
+        assert_eq!(Some(fg_of("main note")), app.theme.notice.fg);
+        assert_eq!(Some(fg_of("panel note")), app.theme.muted.fg);
+    }
+
+    #[test]
+    fn a_status_row_names_the_subagent_in_teal_and_its_activity_muted_or_warn() {
+        let mut app = app(false);
+        for (peer, text) in [
+            ("c1", "[peer c1] uses Bash: ls"),
+            ("c2", "[peer c2] checks in — Bash: rm x"),
+        ] {
+            app.handle_agent_event(crate::core::ControllerEvent::Notice {
+                text: text.into(),
+                peer: Some(peer.into()),
+            });
+        }
+        app.peers = ["c1", "c2"]
+            .map(|name| crate::core::events::PeerInfo {
+                name: name.into(),
+                kind: crate::core::ClientKind::Agent,
+                supervised: true,
+                session_id: None,
+                task: None,
+                summary: None,
+            })
+            .into();
+        let spans = |width| -> Vec<Vec<(String, Style)>> {
+            app.peer_status_lines(width)
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| (s.content.to_string(), s.style))
+                        .collect()
+                })
+                .collect()
+        };
+        let t = &app.theme;
+        let s = |text: &str, style| (text.to_string(), style);
+        assert_eq!(
+            spans(80),
+            [
+                [
+                    s("▸ c1", t.sender_supervised),
+                    s(": uses Bash: ls", t.muted)
+                ],
+                [
+                    s("▸ c2", t.sender_supervised),
+                    s(": checks in — Bash: rm x", t.warn)
+                ],
+            ]
+        );
+        assert_eq!(
+            spans(8)[0],
+            [s("▸ c1", t.sender_supervised), s(": u…", t.muted)]
+        );
+        assert_eq!(spans(3)[0], [s("▸ …", t.sender_supervised), s("", t.muted)]);
+    }
+
+    #[test]
     fn usage_is_compact_and_shows_cache_only_when_used() {
         assert_eq!(usage_line(12, 340, 0, 0), "↑12 ↓340");
         assert_eq!(usage_line(1_234, 999, 0, 12_345), "↑1.2k ↓999 · cache 12k");
@@ -2209,7 +2308,11 @@ mod tests {
         let panel = &app.peer_panels[0];
         assert_eq!(panel.cache.entries.len(), panel.log.len());
         for (cached, entry) in panel.cache.entries.iter().zip(&panel.log) {
-            let fresh = app.render_entries(std::slice::from_ref(entry), panel.cache.width as usize);
+            let fresh = app.render_entries(
+                std::slice::from_ref(entry),
+                panel.cache.width as usize,
+                app.theme.muted,
+            );
             assert_eq!(cached.lines, fresh);
         }
     }

@@ -40,8 +40,11 @@ fg = "#fab387"
 [error]
 fg = "#f38ba8"
 
-[muted]  # notices, tool output, the status row
+[muted]  # tool output, the status row, subagent activity
 fg = "#7f849c"
+
+[notice]  # ℹ notices in the conversation
+fg = "#89dceb"
 
 [hint]  # "ctrl+o to expand" and similar
 fg = "#6c7086"

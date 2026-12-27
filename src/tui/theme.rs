@@ -49,6 +49,7 @@ roles!(
     warn,
     error,
     muted,
+    notice,
     hint,
     md_code,
     md_heading,
@@ -296,6 +297,8 @@ mod tests {
 
         let latte = Theme::builtin(false);
         assert_eq!(latte.muted, Style::default().fg(rgb(0x8c8fa1)));
+        assert_eq!(mocha.notice, Style::default().fg(rgb(0x89dceb)));
+        assert_eq!(latte.notice, Style::default().fg(rgb(0x04a5e5)));
         assert_eq!(latte.md_marker, Style::default().fg(rgb(0x04a5e5)));
         assert_eq!(latte.badge_owner.fg, Some(rgb(0xeff1f5)));
         assert_eq!(latte.badge_owner.bg, Some(rgb(0x40a02b)));
