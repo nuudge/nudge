@@ -13,8 +13,8 @@ client) auth.
 Every MCP server, built-in or from `.mcp.json`, is lazy: nothing connects at startup.
 The model sees one `load_tool` tool whose description lists every server with a one-line
 description, and calls it when a task needs one of them; the server's tools join the tool
-list on the next turn. `load_tool` always asks your permission in normal mode, since
-connecting can start a subprocess or an OAuth browser flow, and it's refused in auto mode.
+list on the next turn. `load_tool` is gated (see [Security](security.md#the-permission-model)),
+since connecting can start a subprocess or an OAuth browser flow.
 You can do the same from the prompt:
 
 ```
@@ -49,6 +49,9 @@ get started:
 ```bash
 cp .mcp.example.json .mcp.json
 ```
+
+Stdio commands in a `.mcp.json` above your working directory run with your privileges when
+their server is loaded; see [Security](security.md#mcp-config).
 
 The MCP *protocol* is standardized, but **how a client is configured is not** — there is
 no spec for the config file, so each client (Claude Desktop, Cursor, this one) has its own

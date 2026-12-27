@@ -1,26 +1,11 @@
-# Multi-agent models: subagents vs. peers — design notes
+# Multi-agent models: open questions
 
-**These are the maintainer's design notes and thought process, not a user guide.** If you
-want to *use* the multi-agent features, read [Subagents](subagents.md) and
-[Peer agents](peers.md). This doc records how the design got where it is — the taxonomy,
-the decisions and their reasoning, and what remains deliberately unsettled — so future
-work (and future contributors) don't re-litigate it from scratch.
+**These are the maintainer's design notes, not a user guide.** To *use* the multi-agent
+features, read [Subagents](subagents.md) and [Peer agents](peers.md);
+[Subagent or peer?](peers.md#subagent-or-peer) compares the two models. This page holds
+the questions about them that are still open, with the context each one needs.
 
-**Status: both models are shipped; several design questions remain open.** This began as
-a design discussion (2026-02, around narrowing
-[#51](https://github.com/nuudge/nudge/issues/51)) about what "multi-agent" should mean in
-nudge; the two-model taxonomy below has since been implemented (subagents via `Spawn`,
-peers via `/connect-peer`). The [symmetric communication](symmetric-communication.md)
-substrate — every relationship is an `attach`, an agent is just another client — supports
-several shapes of multi-agent system; this doc holds the taxonomy, what it resolved, and
-what remains open.
-
-## Two models
-
-There appear to be two genuinely different things people mean by "multi-agent", and they
-differ on almost every axis:
-
-see the comparison table in [Peer agents](peers.md).
+## Context
 
 **Model 1 — subagents.** A main agent spawns a child and delegates a task. The parent
 supervises: approves the child's tool calls, steers its decisions, escalates to the human
@@ -30,9 +15,7 @@ its context, and the mediation is the contract, not a limitation.
 
 **Model 2 — true peers.** Two sessions started independently — say, in two different
 repos — connected laterally because their work is related. Neither supervises the other;
-both can talk; each is driven (and gated) by its own human. Peer A consults peer B before
-implementing something that touches B's area: here you buy the peer's *context* — its
-knowledge of its own recent work — not a delegated result. The exception is a peer with no
+both can talk; each is driven (and gated) by its own human. The exception is a peer with no
 one to answer its prompts, such as a headless `--daemon` or an ended session resumed in the
 background: the first session to connect supervises it, as a parent would a child.
 
@@ -40,26 +23,11 @@ In the code, this distinction is the `supervised: bool` on every peer edge
 (`core/peer.rs`). Spawning sets it. On a dialed edge the *target* grants it, and only when
 no attached controller can answer its permission prompts. A dialer can't claim it.
 
-## What the two-model framing resolves
-
-**The tree-vs-graph anxiety.** Adding lateral edges looks like it degrades a clean tree
-into a general graph with cycles and no root. The resolution: separate the **supervision
-relation** (who supervises whom — carries authority: steering, dismissal, escalation) from
-the
-**communication graph** (who holds an edge to whom). The communication graph was never a
-tree — mutual attach is already a 2-cycle, multi-client attach already a fan — and cycles
-in it are harmless chatter loops, managed by identity-aware routing at the broker.
-Supervised edges come from spawning, or from a target that has no one to answer its
-prompts granting supervision to its first dialer. Authority never crosses an edge to a
-session that has an answerer, so a session with a human in it is never supervised.
-
-**The `/message` ventriloquism problem.** A human verb that relays speech into a child
-(`/message <peer> <text>`, cut from #51) is wrong in both models. In model 1, the relayed
-message arrives at the child stamped with the *parent session's* edge identity —
-indistinguishable from the parent agent speaking, and unwitnessed by the parent agent: an
-actor whose actions are attributed to someone else. Mediated speech ("ask the main agent to
-tell the child") is the model working as intended. In model 2 the verb is unnecessary: each
-peer has its own human.
+**Supervision is separate from communication.** The **supervision relation** (who
+supervises whom) carries authority: steering, dismissal, escalation. The **communication
+graph** (who holds an edge to whom) was never a tree — mutual attach is already a 2-cycle,
+multi-client attach already a fan — and cycles in it are harmless chatter loops, managed by
+identity-aware routing at the broker.
 
 ## Open questions
 
@@ -88,24 +56,8 @@ peer has its own human.
    prompt teaches batching — but nothing *enforces* a budget; two agents can still ping-pong
    indefinitely. Do edges need broker-level throttles?
 
-## Resolved since first written
-
-- **Recursive spawn**: deferred indefinitely
-  ([#54](https://github.com/nuudge/nudge/issues/54), closed not-planned) — the flat tree
-  plus lateral peer edges covers every workflow met so far; `factory: None` for children
-  stays as the enforcement.
-- **Peer activity visibility**: an unsupervised peer's activity (tool calls, narration,
-  permission prompts) stays entirely in its own session — only MessagePeer turns, errors,
-  and lifecycle cross the edge. Watching a peer = attaching to *its* session with a
-  watch-only code. Supervised children remain narrated (clipped) to the parent; you see a
-  child's full activity in its `Ctrl-P` panel, backfilled from its transcript when it is
-  revived, and `InspectSession` reads an ended child's transcript and process log.
-
 ## Related
 
 - [Symmetric communication](symmetric-communication.md) — the substrate both models share.
-- [Subagents](subagents.md) — model 1 as shipped; [Peer agents](peers.md) — model 2 as
-  shipped.
-- [#44](https://github.com/nuudge/nudge/issues/44) — full-symmetry iteration 2 (phases);
-  [#51](https://github.com/nuudge/nudge/issues/51) — the `/peers` narrowing this doc grew
-  out of; [#53](https://github.com/nuudge/nudge/issues/53) — remote peer edges (model 2).
+- [#44](https://github.com/nuudge/nudge/issues/44) — human peer verbs, runtime and
+  cross-machine peer edges (question 1).
