@@ -36,7 +36,8 @@ pub struct Cli {
     #[arg(long, value_name = "id-or-name")]
     pub resume: Option<String>,
 
-    /// List this project's saved sessions (name, id, branch, size, last used) and exit.
+    /// List this project's saved sessions (name, id, branch, state, turns, last used,
+    /// subagents) and exit.
     #[arg(long)]
     pub list: bool,
 

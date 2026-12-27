@@ -52,8 +52,8 @@ nudge [OPTIONS]
 OPTIONS:
     --resume <ref>       Resume a session by id, short id, or name (this directory),
                          from any directory; the id is shown in the TUI title bar
-    --list               List this project's saved sessions (name, id, branch,
-                         transcript size, last used), most-recent-first, then exit
+    --list               List this project's saved sessions (name, id, branch, state,
+                         turns, last used, subagents), most-recent-first, then exit
     --thinking <mode>    Thinking display: summarized (default) or omitted
     --daemon             Run the session headless (no TUI) on its local socket and
                          over $NUDGE_RELAY, which must be set unless --local is given
