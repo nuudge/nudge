@@ -8,13 +8,14 @@ tool-agnostic; the concrete coding behavior (`coding`) and the wire protocol
 (`transport`) are both built on top of it, and the front-end (`tui`) is generic over
 how it reaches a session. Above `core` a few edges cross sideways: `tui` uses
 `coding`'s tool display rules and `config`'s theme mode, `coding` reads process logs
-through `logging`, and `config` takes its iteration cap from `run`.
+through `logging`, and `config` takes its iteration cap from `run` and its `Thinking`
+type from `cli`.
 
-## Layered module dependencies
+## Module map
 
 ```mermaid
 graph TD
-  main["main.rs + run/<br/>composition root · CLI (clap)<br/>wires everything, picks run mode<br/>spawner · TUI client · hosts"]
+  main["main.rs + run/<br/>composition root · CLI (clap)<br/>wires everything, picks run mode<br/>spawner · TUI client · hosts<br/>models · sessions"]
 
   tui["tui/<br/>ratatui + crossterm front-end<br/>generic over Opener / SessionHandle"]
   transport["transport/<br/>wire protocol · daemon · client<br/>encryption · pairing (QR)"]
@@ -35,7 +36,8 @@ graph TD
   coding --> core
   coding --> llm
   coding --> support
-  support -. "config: MAX_ITERATIONS" .-> main
+  support --> core
+  support -. "config: MAX_ITERATIONS, Thinking" .-> main
   core --> llm
 
   subgraph external [external processes]
@@ -49,35 +51,15 @@ graph TD
   transport -. wss .-> relay
 ```
 
-## Module map
-
-Two long-lived tokio tasks in each host process, connected by channels: the **agent task**
-runs the loop and emits typed events (`AssistantText`, `ToolUseStart`, `ToolResult`,
-`PermissionRequest`, …); a **broker task** (the control plane) sits between the loop and the
-front-ends — it buffers the event stream, fans it out to **every attached client** (your
-terminal, your phone, a peer agent — each announces an identity at attach, and the shared
-transcript shows who said what), answers commands, and keeps the loop alive while clients
-come and go. The TUI is a separate client process that renders events and sends user
-messages back over the session socket. Because the loop talks only to the broker, the
-session outlives any one front-end — you can detach and reattach, locally or from another
-machine over the relay — and the agent never touches stdin/stdout directly, so the UI is
-swappable. The same connection works in reverse: a
-session's broker can itself attach to *other agents'* brokers as a client, which is all a
-subagent is.
-
-The code is layered into six main areas with a downward dependency direction — `coding → core
-→ llm`, plus `transport → core`, `tui` on top, and `run/` composing them — so each layer can
-be understood (and swapped) on its own:
-
 | Module | Role |
 |---|---|
-| `src/main.rs`, `src/cli.rs`, `src/run/` | the composition root: CLI parsing, session create/resume, run-mode wiring (TUI client / owned host / daemon / connect), the spawner, and the subagent factory |
+| `src/main.rs`, `src/cli.rs`, `src/run/`, `src/models.rs`, `src/sessions.rs` | the composition root: CLI parsing, session create/resume, run-mode wiring (TUI client / owned host / daemon / connect), the spawner, and the subagent factory; `models.rs` holds the model list, `sessions.rs` the one-shot `--list`, `--log` and `--prune-logs` |
 | `src/llm/` | provider-agnostic LLM API: a neutral message model + `Provider` trait, with `AnthropicProvider` owning all Anthropic wire shaping (cache-breakpoint placement, the floating breakpoint, the HTTP calls) |
-| `src/core/` | the generic harness: the turn executor (build request → call provider → dispatch tools → repeat) + a `Backend` trait, the agent↔UI event contract, the multi-client broker that is each session's control plane (session state, commands, MCP control, peer edges, summaries — `core/control/`), the peer system (holding/steering/messaging other agents), and the session mechanism (persistence; resume marks unanswered trailing prompts superseded and closes an interrupted turn with an error `tool_result`) — knows nothing about concrete tools or prompts |
-| `src/coding/` | the coding agent: implements `Backend` — system prompt, project/env context, the tool registry + dispatch + permission classification, the MCP client, file-state tracking, and the sessions: opening the store (with the one-time legacy JSONL import), resolving a session by id, short id or name, and the session catalog and search (`catalog.rs`) |
+| `src/core/` | the generic harness: the turn executor (build request → call provider → dispatch tools → repeat) + a `Backend` trait, the agent↔UI event contract, the multi-client broker that is each session's control plane (session state, commands, MCP control, peer edges, summaries — `core/control/`), the peer system (holding/steering/messaging other agents), and the session mechanism (the SQLite store in `store.rs`; resume marks unanswered trailing prompts superseded and closes an interrupted turn with an error `tool_result`), resolving a session or peer by id, short id or name (`reference.rs`), per-client rights (`profile.rs`) and client identity and attribution (`identity.rs`) — knows nothing about concrete tools or prompts |
+| `src/coding/` | the coding agent: implements `Backend` — system prompt, project/env context, the tool registry + dispatch + permission classification, skills (`skills/`, the `use_skill` tool), the MCP client, file-state tracking, and the sessions: opening the store (with the one-time legacy JSONL import, `import.rs`), resolving a session by id, short id or name, and the session catalog and search (`catalog.rs`) |
 | `src/transport/` | lets a front-end drive a session from another process: a small framed wire protocol over a local socket or the relay, with daemon (host) and client ends that implement `SessionHandle` |
 | `src/tui/` | ratatui app, always a client process: the workspace of session pages and the greeting, semantic log entries, collapsed/expanded rendering, permission modal, session replay |
-| support modules | `config.rs` (env and `.env` loading, model and theme settings), `models.rs` (the model list), `sessions.rs` (`--list`, `--log`, `--prune-logs`), `logging.rs` (the tracing process log), `coding/skills/` (`use_skill`), `coding/import.rs` (legacy JSONL import), `core/store.rs` (the SQLite store), `core/reference.rs` (resolving a session or peer by id, short id or name), `core/profile.rs` (per-client rights), `core/identity.rs` (client identity and attribution) |
+| support modules | `config.rs` (env and `.env` loading, model and theme settings), `logging.rs` (the tracing process log) |
 
 The `core` loop is generic over both the `Provider` and the `Backend`, so a different model
 backend or a non-coding agent could reuse it untouched.
@@ -145,8 +127,7 @@ graph LR
   lives in one place, not re-implemented per front-end. The broker answers every
   command and permission response itself (in `core/control/`) without waiting for
   the loop, so they work mid-turn, and forwards only `UserMessage` and `Quit` to the
-  loop. Slow work (a derived name, an MCP connect, the session list for the picker,
-  a peer dial) runs in spawned tasks whose results re-enter the broker.
+  loop.
 - **`AgentEvent`** - loop → broker: assistant text/thinking, tool start/result,
   usage, `PermissionRequest` (carries a `oneshot` reply slot), `Notice`, `Error`.
   The loop also publishes its git branch at each turn end on a `watch`; the broker
@@ -242,6 +223,8 @@ device.
 
 ## The spawner and the owner lease
 
+### Spawner protocol
+
 Every session host is a process of its own, started by the **spawner** (`run/spawner.rs`,
 `transport/spawner.rs`): one per-user background process (`nudge --spawner`, socket
 `~/.nudge/run/spawner.sock`, log `spawner.log`). The first `nudge` that needs it starts it
@@ -272,6 +255,15 @@ waits for the slot, gets `started: false`, and dials second. The spawner holds n
 session state and no credentials, so sessions outlive it, and a restarted spawner finds
 them by their sockets.
 
+### Ensure vs EnsureInDir: the login-shell environment
+
+Plain `nudge` creates or resolves the session row. For a new session, or one from its own
+cwd, it sends `Ensure` for `--owned --resume <id>` in its cwd with its environment, which is
+exact and costs no shell start. A `--resume` of a session from another directory sends
+`EnsureInDir` for the session's own directory instead (the host still refuses a cwd that
+isn't its session's). `--thinking` and `--connect` reach the host either way, as args or as
+`HostMode` fields.
+
 `EnsureInDir { session, cwd, host }` is the request a caller with no shell of
 its own may send, and the one a relayed request will use; raw `Ensure` runs whatever the
 caller names, so it stays on the local socket. The caller names only the session, its
@@ -294,30 +286,28 @@ marker fails the request with the shell's stderr tail; there is no fallback. The
 its project `.env` and the instance's `config.env` as always, so the API key comes from the
 user's rc files or `config.env` and the spawner stays keyless.
 
-Plain `nudge` is a client. It creates or resolves the session row. For a new session, or
-one from its own cwd, it sends `Ensure` for `--owned --resume <id>` in its cwd with its
-environment, which is exact and costs no shell start. A `--resume` of a session from
-another directory sends `EnsureInDir` for the session's own directory instead (the host
-still refuses a cwd that isn't its session's). `--thinking` and `--connect` reach the host
-either way, as args or as `HostMode` fields. They only configure a starting host, so if
-the spawner answers `started: false` with either given, the client fails ("session X is
-already running; … only apply when starting it") and attaches nothing, in any directory.
-Then, still holding the slot, it opens
-the **owner lease**: a
-second socket connection sending `Own`, answered with `Owned { codes }` (the pairing QRs and
-codes when `$NUDGE_RELAY` is set). It attaches over the socket like any client and runs
-`tui::run` with an `OwnerHandle`, whose `detach` (`/background`) sends `Handoff` on the
-lease: the host dials its relay legs so a phone can attach, and streams `HandoffStatus`
-(`connecting` → `connected` → `failed`) back for the pair screen. The host shuts down when
-the lease closes for any reason, so quitting the TUI or closing its terminal ends the
-session, while a backgrounded TUI keeps it up. A host nobody claims within 30 s exits, and
-only one lease is granted.
+### Owner lease and guests
+
+When the spawner answers `started: true`, the client, still holding the slot, opens the
+**owner lease**: a second socket connection sending `Own`, answered with `Owned { codes }`
+(the pairing QRs and codes when `$NUDGE_RELAY` is set). It attaches over the socket like any
+client, and the TUI page it opens gets an `OwnerHandle` as its link, whose `detach`
+(`/background`) sends `Handoff` on the lease: the host dials its relay legs so a phone can
+attach, and streams `HandoffStatus` (`connecting` → `connected` → `failed`) back for the
+pair screen. The host shuts down when the lease closes for any reason, so quitting the TUI
+or closing its terminal ends the session, while a backgrounded TUI keeps it up. A host
+nobody claims within 30 s exits, and only one lease is granted.
 
 `started: false` means the session is already running, owned by another TUI or running
 headless. The client then attaches as a **guest**: no lease, `is_owner:
 false`, and quitting only detaches. If the attach fails because the session ended after the
 spawner answered, the client goes back through `Ensure` (up to three tries), so a session
-that is gone by then is started and owned.
+that is gone by then is started and owned. `--thinking` and `--connect` only configure a
+starting host, so if the spawner answers `started: false` with either given, the client
+fails ("session X is already running; … only apply when starting it") and attaches nothing,
+in any directory.
+
+### Session socket and peer edges
 
 Every host also listens on a Unix socket at
 `~/.nudge/run/<session-id>.sock` (mode 0600, so the trust boundary is the OS user)
@@ -343,6 +333,8 @@ ended, when none of the controllers that can answer its permission prompts (a hu
 a supervising agent) attaches within a grace period, or none returns within 60 s of the
 last one leaving. A target that grants `supervised` registers its edge back to the dialer
 as its spawner, so it reports stalls up that edge.
+
+### Spawn and subagents
 
 `Spawn` uses the same path (`run::local_peer::spawn_child`). A new child gets a session
 row with `spawned_by`/`spawn_task`; a revive looks up one of this
