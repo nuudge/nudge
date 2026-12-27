@@ -2,7 +2,7 @@
 
 The design philosophy behind nudge's remote control, multi-client co-op, and subagents:
 a human, a phone, and an agent all reach a session the same way. Where the
-[Subagents](subagents.md) doc covers *what the feature does* and
+[Multi-agent](multi-agent.md) doc covers *what the feature does* and
 [Architecture](../ARCHITECTURE.md) covers *how the code is laid out*, this doc explains the
 single idea all of it falls out of — and why the same small protocol that lets you drive an
 agent from your phone is also the entire multi-agent story.
@@ -181,7 +181,7 @@ subsystem collapse into compositions of the primitives above:
 - **Cross-machine multi-agent** — an agent driving another agent across the network is the
   same operation with the relay transport, exactly the encrypted path your phone already
   uses. Shipped: `/connect-peer` dials an agent-scoped pairing and both directed edges of
-  the pair ride one duplex socket — see [Peer agents](peers.md) for the user-facing guide.
+  the pair ride one duplex socket — see [Peer agents](multi-agent.md#peers) for the user-facing guide.
 
 ## Why it matters
 
@@ -201,4 +201,4 @@ agent across the world, and the second subsystem never gets written.
 *The story of how this design emerged from a bug is in the blog post
 [An agent is just another client](https://blog.nuudge.workers.dev/an-agent-is-just-another-client/).
 For the runtime that implements it, see [Architecture](../ARCHITECTURE.md); for the
-subagent feature it powers, see [Subagents](subagents.md).*
+subagent feature it powers, see [Subagents](multi-agent.md#subagents).*

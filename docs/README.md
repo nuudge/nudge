@@ -20,10 +20,9 @@ pick up whichever feature you need.
   your phone, run multi-client co-op, and use the shared relay or host your own.
 - **[Mobile app (Android)](mobile-app.md)** — turn your phone into a live front-end:
   features, install (prebuilt APK or build from source), and pairing.
-- **[Subagents](subagents.md)** — spawn, supervise, converse with, revive and dismiss
-  child agents, and the auto and yolo session modes.
-- **[Peer agents](peers.md)** — connect your agent to a colleague's agent on another
-  machine: setup, `/connect-peer`, and what to expect.
+- **[Multi-agent](multi-agent.md)** — subagents your agent spawns and supervises, peers
+  you connect with `/connect-peer` on this machine or another, and the auto and yolo
+  session modes.
 - **[MCP servers](mcp.md)** — connect external Model Context Protocol servers: the
   lazy loading, `/mcp` commands, and the full `.mcp.json` config reference.
 - **[Skills](skills.md)** — package reusable expertise as loadable folders.
@@ -40,8 +39,6 @@ pick up whichever feature you need.
 
 - **[Architecture](../ARCHITECTURE.md)** — the layered module design, the session
   host/broker runtime, and selected design decisions (developer-facing).
-- **[Multi-agent models](multi-agent-models.md)** — open design questions on subagents
-  vs. peers (developer-facing).
 - **[Contributing](../CONTRIBUTING.md)** — toolchain, local checks, and the PR workflow.
 - **[Deploying the relay](../deploy/README.md)** — stand up your own public relay box
   with TLS.

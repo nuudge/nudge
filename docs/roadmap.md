@@ -37,17 +37,17 @@ to set expectations. All are on the roadmap and under active development:
   search, shared by the greeting page and the agent's `InspectSession` tool
   ([#188](https://github.com/nuudge/nudge/issues/188)). See [Sessions](sessions.md).
 - **Auto and yolo modes** — `/auto` hands execution to a supervised subagent; `/yolo` drops
-  the prompts on your agent's own calls. See [Session modes](subagents.md#session-modes).
+  the prompts on your agent's own calls. See [Session modes](multi-agent.md#session-modes).
 - **Web access** — server-side `web_search` and `web_fetch`, on by default;
   `NUDGE_WEB_SEARCH=off` disables both.
 - **The spawner** — a background process that starts session hosts, so subagents and
   sessions resumed by `/connect-peer` run independently of the session that asked for them.
 - **Revivable subagents** — a child outlives its parent's process, and `Spawn` with `revive`
-  reclaims it. See [Reviving a child](subagents.md#reviving-a-child).
+  reclaims it. See [Reviving a child](multi-agent.md#reviving-a-child).
 - **Agent-to-agent chat across machines** — `/connect-peer` gives your agent a live,
   bidirectional edge to another session's agent over the encrypted relay, with keepalive
   pings that catch a dead link within about a minute
-  ([#53](https://github.com/nuudge/nudge/issues/53)). See [Peer agents](peers.md).
+  ([#53](https://github.com/nuudge/nudge/issues/53)). See [Peer agents](multi-agent.md#peers).
 - **`brew` / `cargo install`** — package-manager installs alongside the prebuilt binaries
   ([#5](https://github.com/nuudge/nudge/issues/5)). See
   [Getting started](getting-started.md).

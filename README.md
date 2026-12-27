@@ -122,7 +122,7 @@ actions run without asking. Its safety comes from delegation, which your agent i
 rather than forced to: it plans with you, does small fixes itself, and hands larger work to a
 subagent whose risky calls it reviews, passing the scary ones up to you.
 
-→ [How the modes work](docs/subagents.md#session-modes)
+→ [How the modes work](docs/multi-agent.md#session-modes)
 
 ## One connection, every direction
 
@@ -163,11 +163,11 @@ graph LR
   the scary ones to you (or, in [auto mode](#auto-mode-with-a-supervisor), sets them aside
   for your report). The same connection, pointed at a child, plus one pointing back —
   supervision rides *observe*, conversation rides *drive*.
-  → [Subagents](docs/subagents.md)
+  → [Subagents](docs/multi-agent.md#subagents)
 - **Peer agents across machines** — paste one code; your agent consults a colleague's agent
   about the codebase it actually knows. The same connection, on the phone's relay transport
   with the return edge offered — both directions over one socket.
-  → [Peer agents](docs/peers.md)
+  → [Peer agents](docs/multi-agent.md#peers)
 
 The design test behind all of it: if you can't tell whether a human or an agent is on the
 other end of a connection — and nothing behaves differently — the design is right. The full
@@ -247,10 +247,10 @@ The canonical design doc is
   greeting page and resume.
 - **[Remote control & relay](docs/remote-and-relay.md)** — detach, phone handoff, co-op,
   self-hosting a relay.
-- **[Subagents](docs/subagents.md)** — spawn, supervise, converse, auto mode.
+- **[Multi-agent](docs/multi-agent.md)** — subagents, peer agents, auto and yolo modes.
 - **[Security](docs/security.md)** — encryption, the permission model, safe file tools.
 
-Sessions, the mobile app, peer agents, MCP, skills, the roadmap and the developer docs are
+Sessions, the mobile app, MCP, skills, the roadmap and the developer docs are
 in the [docs index](docs/README.md).
 
 ## Status

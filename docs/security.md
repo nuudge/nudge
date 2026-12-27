@@ -41,7 +41,7 @@ over decides what its holder can do:
 | --- | --- | --- |
 | **full-access** | see everything, drive, answer permission prompts | yourself (your phone), a trusted co-driver |
 | **watch-only** | see everything; cannot drive, run commands, or answer prompts | a teammate who should observe, not steer |
-| **agent-peer** | connect another nudge session's *agent* as a peer; if no one attached can answer prompts, that agent answers them | another human, for their session to `/connect-peer` — see [Peer agents](peers.md) |
+| **agent-peer** | connect another nudge session's *agent* as a peer; if no one attached can answer prompts, that agent answers them | another human, for their session to `/connect-peer` — see [Peer agents](multi-agent.md#peers) |
 
 The scope is enforced by *which room the connection arrives through* — a code's rights
 can't be upgraded by tampering with it. [Remote control & relay](remote-and-relay.md#pairing-scopes)
@@ -60,7 +60,7 @@ it only to people you trust.
 ## The permission model
 
 Shell-executing and file-mutating tools prompt before running; read-only tools auto-allow.
-The [session mode](subagents.md#session-modes) decides what happens to a gated call:
+The [session mode](multi-agent.md#session-modes) decides what happens to a gated call:
 
 | Tools | Normal | Auto | Yolo |
 | --- | --- | --- | --- |
@@ -84,7 +84,7 @@ The [session mode](subagents.md#session-modes) decides what happens to a gated c
   answer wins, so an approval clears everywhere.
 - **Subagent escalation.** A parent supervising a subagent can approve routine calls itself,
   but anything destructive, irreversible, or off-task is escalated to *your* prompt. A
-  subagent can never approve its own way around a human. See [Subagents](subagents.md).
+  subagent can never approve its own way around a human. See [Subagents](multi-agent.md#subagents).
 
 ## MCP config
 

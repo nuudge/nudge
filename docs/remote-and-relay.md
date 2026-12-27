@@ -23,7 +23,7 @@ now a backgrounded or daemon session lives only as long as its launching process
 surviving a closed terminal is planned (see the [Roadmap](roadmap.md)). Subagents, and ended
 sessions that `/connect-peer` resumes in the background, are different: they run under the
 spawner and exit 60 seconds after the last client that can answer their prompts leaves. See
-[Subagents](subagents.md#reviving-a-child).
+[Subagents](multi-agent.md#reviving-a-child).
 
 ## Phone handoff
 
