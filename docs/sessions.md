@@ -60,7 +60,8 @@ one directory, matched exactly; a subagent belongs to its root's directory.
 
 The greeting's `/` filter and `InspectSession` `search` run the same search. A query is
 words separated by spaces, matched case-insensitively. A session matches when its metadata
-matches every word, or failing that, when one of its messages does.
+matches every word, or failing that, when one of its messages does. When few sessions match
+fully, sessions matching some of the words follow as [partial matches](#partial-matches).
 
 ### Metadata
 
@@ -112,12 +113,33 @@ diacritics, and the last word also matches as a prefix, so the filter narrows as
 excludes messages containing the word; `^`, `$` and `'` are ignored. Words with no letter or
 digit, such as `-` or `%`, are left out of the transcript match.
 
+### Partial matches
+
+One wrong or extra word would otherwise empty the result, which hurts most with a
+described query like "the one where I was fixing the relay reconnect". So when a query of
+two or more words has fewer than 5 full matches, sessions matching only some of its words
+are added below them.
+
+Only distinctive words count: once the index holds 2,000 messages, a word found in more
+than 5% of them, such as "the", "was" or "i", is ignored, because it matches nearly every
+first prompt as a substring and tells sessions apart poorly. In a smaller store every word
+counts. A session then qualifies when:
+
+- its metadata matches at least one distinctive word, matched per field as above; or
+- one of its live messages holds at least one distinctive word as a whole word (no prefix).
+
+`!word` still excludes. `InspectSession` marks each partial match with the words it matched,
+for example `matched name, 2 of 3 words (relay, reconnect)`.
+
 ### Ranking
 
 1. Metadata matches, by total match score, so a tight match beats a scattered one. Ties go
    by the field of the best-matching word (name, branch, id, summary, first prompt), then
    to the newer session.
 2. Transcript matches, by the relevance (bm25) of each session's best message.
+3. Partial metadata matches, by the number of distinctive words matched, then as in 1.
+4. Partial transcript matches, by the relevance (bm25) of each session's best message, so
+   a message holding more or rarer words ranks higher.
 
 A match inside a subagent surfaces its root, marked "via child" with the subagent's name or
 id; a root shows its best match from itself or anything beneath it. A match on the first
@@ -138,8 +160,9 @@ never holds the store's write lock for long. This also picks up messages written
 nudge versions sharing the store, which don't index their own.
 
 In a release build on an Apple M4 Max, with about 480 sessions and 88k messages, a search
-answers in about 30 ms (27–66 ms) and a per-session search in about 1 ms. The index adds
-about 32 MB to a 200 MB store.
+answers in about 30 ms (27–66 ms) and a per-session search in about 1 ms. With about 500
+sessions and 90k messages, adding partial matches to a nine-word sentence query takes it
+from about 55 ms to about 80–95 ms. The index adds about 32 MB to a 200 MB store.
 
 ### Examples
 
@@ -149,3 +172,4 @@ about 32 MB to a 200 MB store.
 | `rlay` | a session named `relay` |
 | `relay cef-service` | a session named `relay` last seen on branch `cef-service` |
 | `flaky test !windows` | sessions about a flaky test, minus those whose metadata mentions Windows, and messages about it that don't mention Windows |
+| `the one where I was fixing the relay reconnect` | the few sessions matching every word, then partial matches on `relay`, `reconnect` and other distinctive words |

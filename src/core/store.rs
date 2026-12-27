@@ -704,6 +704,43 @@ impl SessionStore {
         Ok(rows)
     }
 
+    // How many indexed messages hold `word`, at most: the least count of its terms, which
+    // bounds that of their phrase.
+    pub fn word_docs(&self, word: &str) -> Result<i64> {
+        self.conn
+            .execute_batch(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS temp.message_vocab
+                 USING fts5vocab(main, message_fts, row)",
+            )
+            .context("opening the transcript vocabulary")?;
+        let mut docs = i64::MAX;
+        for term in word.split(|c: char| !c.is_alphanumeric()) {
+            if term.is_empty() {
+                continue;
+            }
+            let doc: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT doc FROM temp.message_vocab WHERE term = ?1",
+                    params![term.to_lowercase()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .context("reading a term's frequency")?;
+            docs = docs.min(doc.unwrap_or(0));
+        }
+        Ok(docs)
+    }
+
+    // Messages are never deleted, so MAX(rowid) counts them.
+    pub fn message_count(&self) -> Result<i64> {
+        self.conn
+            .query_row("SELECT COALESCE(MAX(rowid), 0) FROM messages", [], |r| {
+                r.get(0)
+            })
+            .context("counting messages")
+    }
+
     // Includes superseded rows: this is the forensics view of one session.
     pub fn search_messages(
         &self,

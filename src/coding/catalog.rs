@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization, Pattern};
@@ -17,6 +17,13 @@ use crate::llm::{
 
 const FIRST_PROMPT_CHARS: usize = 200;
 const SNIPPET_CHARS: usize = 150;
+const PARTIAL_BELOW: usize = 5;
+// Words in a larger share of the indexed messages don't count toward partial hits: they add
+// little to bm25, walk long posting lists in an OR query, and match most metadata as substrings.
+const COMMON_SHARE: f64 = 0.05;
+// Below this many messages every word counts: a word must then be in 100+ messages to be
+// common, more than a few sessions on one topic produce.
+const COMMON_MIN_MESSAGES: i64 = 2000;
 
 // Declaration order breaks ties between equal match scores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -36,6 +43,14 @@ pub struct Hit {
     pub field: Field,
     pub via: Option<ChildRef>,
     pub excerpt: Option<Excerpt>,
+    pub partial: Option<Partial>,
+}
+
+// Which of the query's `words` positive words a partial hit matched.
+#[derive(Debug, Clone, Serialize)]
+pub struct Partial {
+    pub matched: Vec<String>,
+    pub words: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,7 +98,11 @@ pub fn recent(
 // atom must match some field, no negated atom any (`Term` says how each field matches).
 // Sessions without a metadata hit fall back to their best transcript message by bm25
 // (`transcript_query`). Metadata hits rank first by score, then field, then recency;
-// transcript hits follow by bm25. A child's match surfaces its root.
+// transcript hits follow by bm25. With fewer than `PARTIAL_BELOW` such full hits, a
+// multi-word query adds partial hits below them, counting only words no more common than
+// `COMMON_SHARE` (any word in a store under `COMMON_MIN_MESSAGES`): metadata matching some
+// of them, by how many, then score, field and recency; then transcripts matching any of
+// them, by bm25. A child's match surfaces its root.
 pub fn search(
     store: &SessionStore,
     query: &str,
@@ -115,37 +134,54 @@ pub fn search(
         .map(|m| (m.session_id.clone(), m))
         .collect();
     // Best first, so the position stands in for the bm25 score.
-    let mut transcript: HashMap<String, (u32, MessageMatch)> = match transcript_query(query) {
-        Some((fts, _)) => {
+    let transcript_matches =
+        |fts: Option<(String, Vec<String>)>| -> Result<HashMap<String, (u32, MessageMatch)>> {
+            let Some((fts, _)) = fts else {
+                return Ok(HashMap::new());
+            };
             store.index_messages(index_text)?;
-            store
+            Ok(store
                 .best_message_matches(&fts)?
                 .into_iter()
                 .enumerate()
                 .map(|(pos, m)| (m.session_id.clone(), (u32::MAX - pos as u32, m)))
-                .collect()
+                .collect())
+        };
+    let mut transcript = transcript_matches(transcript_query(query, None))?;
+    let metadata = |i: usize, hits: &[(u16, Field)], matched: Option<Vec<String>>| {
+        let field = hits
+            .iter()
+            .min_by_key(|&&(s, f)| (Reverse(s), f))
+            .unwrap()
+            .1;
+        Found {
+            rank: (
+                if matched.is_some() { 2 } else { 0 },
+                Reverse(matched.as_ref().map_or(0, |m| m.len() as u32)),
+                Reverse(hits.iter().map(|(s, _)| *s as u32).sum()),
+                field,
+            ),
+            at: i,
+            field,
+            message: (field == Field::FirstPrompt)
+                .then(|| prompts[&catalog.rows[i].row.id].clone()),
+            matched,
         }
-        None => HashMap::new(),
     };
 
     let mut matcher = Matcher::new(Config::DEFAULT);
     let mut buf = Vec::new();
     let mut best: HashMap<usize, Found> = HashMap::new();
+    // Rows without a full hit, with their first prompt's text and the words' scores up to
+    // the first miss.
+    let mut rest = Vec::new();
     for (i, row) in catalog.rows.iter().enumerate() {
         let root = catalog.roots[i];
         if !catalog.in_scope(root, scope) {
             continue;
         }
-        let prompt = prompts.get(&row.row.id);
-        let first_prompt = prompt.map(|m| prompt_text(&m.content));
-        let fields = [
-            (Field::Name, row.row.name.as_deref()),
-            (Field::Branch, row.row.branch.as_deref()),
-            (Field::Id, Some(row.row.id.as_str())),
-            (Field::Id, Some(short_id(&row.row.id))),
-            (Field::Summary, row.summary.as_deref()),
-            (Field::FirstPrompt, first_prompt.as_deref()),
-        ];
+        let first_prompt = prompts.get(&row.row.id).map(|m| prompt_text(&m.content));
+        let fields = fields(row, first_prompt.as_deref());
         // A negated atom scores `None` on a field it matches.
         let excluded = negative.iter().any(|term| {
             fields.iter().any(|&(field, text)| {
@@ -159,56 +195,82 @@ pub fn search(
         if excluded {
             continue;
         }
-        let scores: Option<Vec<(u16, Field)>> = positive
-            .iter()
-            .map(|term| best_field(term, &fields, &mut matcher, &mut buf))
-            .collect();
-        let found = match scores {
-            Some(scores) => {
-                let field = scores
-                    .iter()
-                    .min_by_key(|&&(s, f)| (Reverse(s), f))
-                    .unwrap()
-                    .1;
-                let excerpt = (field == Field::FirstPrompt).then(|| {
-                    let m = prompt.unwrap();
-                    Excerpt {
-                        ordinal: m.ordinal,
-                        text: snippet(&m.content, &words),
-                    }
-                });
-                Found {
-                    rank: (
-                        false,
-                        Reverse(scores.iter().map(|(s, _)| *s as u32).sum()),
-                        field,
-                    ),
-                    at: i,
-                    field,
-                    excerpt,
-                }
+        let mut scores = Vec::new();
+        for term in &positive {
+            let score = best_field(term, &fields, &mut matcher, &mut buf);
+            scores.push(score);
+            if score.is_none() {
+                break;
             }
-            None => match transcript.remove(&row.row.id) {
-                Some((score, m)) => Found {
-                    rank: (true, Reverse(score), Field::Transcript),
+        }
+        if let Some(scores) = scores.iter().copied().collect::<Option<Vec<_>>>()
+            && scores.len() == positive.len()
+        {
+            offer(&mut best, root, metadata(i, &scores, None));
+            continue;
+        }
+        match transcript.remove(&row.row.id) {
+            Some((score, m)) => offer(
+                &mut best,
+                root,
+                Found {
+                    rank: (1, Reverse(score), Reverse(0), Field::Transcript),
                     at: i,
                     field: Field::Transcript,
-                    excerpt: Some(Excerpt {
-                        ordinal: m.ordinal,
-                        text: snippet(&m.content, &words),
-                    }),
+                    message: Some(m),
+                    matched: None,
                 },
-                None => continue,
-            },
-        };
-        let better = best
-            .get(&root)
-            .is_none_or(|b| (found.rank, i != root) < (b.rank, b.at != root));
-        if better {
-            best.insert(root, found);
+            ),
+            None => rest.push((i, first_prompt, scores)),
         }
     }
 
+    let mut rare: Vec<String> = Vec::new();
+    if positive.len() > 1 && best.len() < PARTIAL_BELOW {
+        let mut rare_terms = Vec::new();
+        let messages = store.message_count()?;
+        for (w, needle) in needles.iter().enumerate() {
+            if messages < COMMON_MIN_MESSAGES
+                || store.word_docs(needle)? as f64 <= COMMON_SHARE * messages as f64
+            {
+                rare_terms.push(w);
+                rare.push(needle.clone());
+            }
+        }
+        let mut any = transcript_matches(transcript_query(
+            query,
+            Some(&|w| rare.iter().any(|r| r == w)),
+        ))?;
+        for (i, first_prompt, scores) in rest {
+            let fields = fields(&catalog.rows[i], first_prompt.as_deref());
+            let (hits, matched): (Vec<(u16, Field)>, Vec<String>) = rare_terms
+                .iter()
+                .filter_map(|&w| {
+                    scores
+                        .get(w)
+                        .copied()
+                        .unwrap_or_else(|| {
+                            best_field(&positive[w], &fields, &mut matcher, &mut buf)
+                        })
+                        .map(|hit| (hit, needles[w].clone()))
+                })
+                .unzip();
+            let found = if hits.is_empty() {
+                any.remove(&catalog.rows[i].row.id).map(|(score, m)| Found {
+                    rank: (3, Reverse(score), Reverse(0), Field::Transcript),
+                    at: i,
+                    field: Field::Transcript,
+                    message: Some(m),
+                    matched: None,
+                })
+            } else {
+                Some(metadata(i, &hits, Some(matched)))
+            };
+            if let Some(found) = found {
+                offer(&mut best, catalog.roots[i], found);
+            }
+        }
+    }
     let mut ranked: Vec<_> = best.into_iter().collect();
     ranked.sort_by_key(|(root, found)| (found.rank, *root));
     let total = ranked.len();
@@ -220,23 +282,74 @@ pub fn search(
                 id: catalog.rows[found.at].row.id.clone(),
                 name: catalog.rows[found.at].row.name.clone(),
             });
+            let partial = (found.rank.0 >= 2).then(|| Partial {
+                matched: found
+                    .matched
+                    .unwrap_or_else(|| words_in(&found.message.as_ref().unwrap().content, &rare)),
+                words: positive.len(),
+            });
             Ok(Hit {
                 card: catalog.card(store, root, &live)?,
                 field: found.field,
                 via,
-                excerpt: found.excerpt,
+                excerpt: found.message.map(|m| Excerpt {
+                    ordinal: m.ordinal,
+                    text: snippet(&m.content, &words),
+                }),
+                partial,
             })
         })
         .collect::<Result<_>>()?;
     Ok(Page { total, items })
 }
 
+fn fields<'a>(row: &'a CatalogRow, first_prompt: Option<&'a str>) -> [(Field, Option<&'a str>); 6] {
+    [
+        (Field::Name, row.row.name.as_deref()),
+        (Field::Branch, row.row.branch.as_deref()),
+        (Field::Id, Some(row.row.id.as_str())),
+        (Field::Id, Some(short_id(&row.row.id))),
+        (Field::Summary, row.summary.as_deref()),
+        (Field::FirstPrompt, first_prompt),
+    ]
+}
+
+// A root keeps its best-ranked hit; on a tie its own beats a child's.
+fn offer(best: &mut HashMap<usize, Found>, root: usize, found: Found) {
+    let better = best
+        .get(&root)
+        .is_none_or(|b| (found.rank, found.at != root) < (b.rank, b.at != root));
+    if better {
+        best.insert(root, found);
+    }
+}
+
 struct Found {
-    // Metadata before transcript, then score descending, then field order.
-    rank: (bool, Reverse<u32>, Field),
+    // Tier (full metadata, full transcript, partial metadata, partial transcript), then two
+    // keys descending, then field order.
+    rank: (u8, Reverse<u32>, Reverse<u32>, Field),
     at: usize,
     field: Field,
-    excerpt: Option<Excerpt>,
+    // The first prompt or transcript message that matched, for the excerpt.
+    message: Option<MessageMatch>,
+    // A partial metadata hit's words; a partial transcript hit's come from its message.
+    matched: Option<Vec<String>>,
+}
+
+// The needles whose words all occur in the message's indexed text: which words of an FTS5
+// OR query the message matched, give or take diacritics.
+fn words_in(content: &str, needles: &[String]) -> Vec<String> {
+    let text = index_text(content).to_lowercase();
+    let tokens: HashSet<&str> = text.split(|c: char| !c.is_alphanumeric()).collect();
+    needles
+        .iter()
+        .filter(|needle| {
+            needle
+                .split(|c: char| !c.is_alphanumeric())
+                .all(|p| p.is_empty() || tokens.contains(p))
+        })
+        .cloned()
+        .collect()
 }
 
 // One query atom, in the kind each field matches it with: fuzzy on the short name and branch;
@@ -304,28 +417,32 @@ fn best_field(
 
 // The query's FTS5 expression and its positive atoms' text, or None without a positive atom.
 // Positive atoms are ANDed phrases, the last a prefix for search-as-you-type; negated atoms
-// are NOTed. Quoting makes punctuated atoms (`cef-service`) phrases of their words. An atom
-// without a word character would be an empty phrase, which matches nothing, so it's dropped.
-pub(crate) fn transcript_query(query: &str) -> Option<(String, Vec<String>)> {
+// are NOTed. With `any`, the positive atoms it keeps are ORed instead, as whole words.
+// Quoting makes punctuated atoms (`cef-service`) phrases of their words. An atom without a
+// word character would be an empty phrase, which matches nothing, so it's dropped.
+pub(crate) fn transcript_query(
+    query: &str,
+    any: Option<&dyn Fn(&str) -> bool>,
+) -> Option<(String, Vec<String>)> {
     let (negative, positive): (Vec<_>, Vec<_>) =
         Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart)
             .atoms
             .into_iter()
             .map(|a| (a.negative, a.needle_text().to_string()))
-            .filter(|(_, text)| text.chars().any(char::is_alphanumeric))
+            .filter(|(negative, text)| {
+                text.chars().any(char::is_alphanumeric)
+                    && (*negative || any.is_none_or(|keep| keep(text)))
+            })
             .partition(|(negative, _)| *negative);
     if positive.is_empty() {
         return None;
     }
     let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-    let mut fts = format!(
-        "({}*)",
-        positive
-            .iter()
-            .map(|(_, text)| quote(text))
-            .collect::<Vec<_>>()
-            .join(" AND ")
-    );
+    let phrases: Vec<String> = positive.iter().map(|(_, text)| quote(text)).collect();
+    let mut fts = match any {
+        Some(_) => format!("({})", phrases.join(" OR ")),
+        None => format!("({}*)", phrases.join(" AND ")),
+    };
     for (_, text) in &negative {
         fts.push_str(&format!(" NOT {}", quote(text)));
     }
@@ -633,8 +750,16 @@ mod tests {
         session(&mut s, "half", "/p", None, "unrelated");
         s.set_name("half", "relay", None).unwrap();
 
-        assert_eq!(search_ids(&s, "relay cef-service"), ["spread"]);
-        assert_eq!(search_ids(&s, "worker relay"), ["spread"]);
+        let full = |query: &str| -> Vec<String> {
+            let page = search(&s, query, None, 10, |_| false).unwrap();
+            page.items
+                .into_iter()
+                .filter(|h| h.partial.is_none())
+                .map(|h| h.card.id)
+                .collect()
+        };
+        assert_eq!(full("relay cef-service"), ["spread"]);
+        assert_eq!(full("worker relay"), ["spread"]);
         let hit = &search(&s, "relay cef-service", None, 10, |_| false)
             .unwrap()
             .items[0];
@@ -716,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn search_breaks_rank_ties_by_recency_and_needs_every_word() {
+    fn search_breaks_rank_ties_by_recency_and_ranks_partial_matches_last() {
         let mut s = SessionStore::open_in_memory().unwrap();
         session(&mut s, "older", "/p", None, "relay reconnect bug");
         session(&mut s, "newer", "/p", None, "the reconnect of the RELAY");
@@ -727,13 +852,117 @@ mod tests {
 
         assert_eq!(
             search_ids(&s, "relay reconnect"),
-            ["older", "touched", "newer"]
+            ["older", "touched", "newer", "partial"]
         );
         assert!(search_ids(&s, "   ").is_empty());
 
         let page = search(&s, "relay reconnect", None, 2, |_| false).unwrap();
-        assert_eq!(page.total, 3);
+        assert_eq!(page.total, 4);
         assert_eq!(page.items.len(), 2);
+    }
+
+    #[test]
+    fn scarce_full_hits_gain_partial_ones_below_by_rare_words_matched() {
+        let mut s = SessionStore::open_in_memory().unwrap();
+        session(&mut s, "filler", "/p", None, "the was");
+        for _ in 0..COMMON_MIN_MESSAGES {
+            s.append_message("filler", "user", &text("user", "the was it"), None, false)
+                .unwrap();
+        }
+        session(&mut s, "said", "/p", None, "unrelated");
+        s.append_message(
+            "said",
+            "assistant",
+            &text("assistant", "websocket dropped"),
+            None,
+            false,
+        )
+        .unwrap();
+        session(&mut s, "one-word", "/p", None, "fix the relay please");
+        session(&mut s, "two-words", "/p", None, "unrelated");
+        s.set_name("two-words", "relay-reconnect", None).unwrap();
+        session(&mut s, "full", "/p", None, "relay reconnect websocket");
+        let partial = |query: &str| -> Vec<(String, Option<Vec<String>>)> {
+            search(&s, query, None, 10, |_| false)
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|h| (h.card.id, h.partial.map(|p| p.matched)))
+                .collect()
+        };
+        let words = |w: &[&str]| Some(w.iter().map(|w| w.to_string()).collect());
+
+        assert_eq!(
+            partial("relay reconnect websocket"),
+            [
+                ("full".into(), None),
+                ("two-words".into(), words(&["relay", "reconnect"])),
+                ("one-word".into(), words(&["relay"])),
+                ("said".into(), words(&["websocket"])),
+            ]
+        );
+        let page = search(&s, "relay reconnect websocket", None, 10, |_| false).unwrap();
+        assert_eq!(page.total, 4);
+        assert_eq!(page.items[1].partial.as_ref().unwrap().words, 3);
+        assert_eq!(page.items[3].excerpt.as_ref().unwrap().ordinal, 1);
+
+        // "the" and "was" fill the transcripts, so they don't count, not even toward the
+        // first prompt "fix the relay please".
+        assert_eq!(
+            partial("the was websocket"),
+            [
+                ("full".into(), words(&["websocket"])),
+                ("said".into(), words(&["websocket"])),
+            ]
+        );
+        assert!(partial("the was zebra").is_empty());
+        assert_eq!(
+            partial("relay reconnect websocket !please").len(),
+            3,
+            "negation still excludes"
+        );
+        assert!(partial("relay").iter().all(|(_, p)| p.is_none()));
+
+        for id in ["f2", "f3", "f4", "f5"] {
+            session(&mut s, id, "/p", None, "relay reconnect websocket");
+        }
+        let page = search(&s, "relay reconnect websocket", None, 10, |_| false).unwrap();
+        assert_eq!(page.total, PARTIAL_BELOW);
+        assert!(page.items.iter().all(|h| h.partial.is_none()));
+    }
+
+    #[test]
+    fn a_small_store_counts_every_word_toward_partial_hits() {
+        let mut s = SessionStore::open_in_memory().unwrap();
+        session(&mut s, "prompt", "/p", None, "the relay is down");
+        session(&mut s, "said", "/p", None, "unrelated");
+        s.append_message(
+            "said",
+            "assistant",
+            &text("assistant", "relay restarted"),
+            None,
+            false,
+        )
+        .unwrap();
+
+        // "relay" is in two of three messages, far above `COMMON_SHARE`.
+        let page = search(&s, "relay zebra", None, 10, |_| false).unwrap();
+        let hits: Vec<(&str, Field, &[String])> = page
+            .items
+            .iter()
+            .map(|h| {
+                let partial = h.partial.as_ref().unwrap();
+                (h.card.id.as_str(), h.field, partial.matched.as_slice())
+            })
+            .collect();
+        let relay = ["relay".to_string()];
+        assert_eq!(
+            hits,
+            [
+                ("prompt", Field::FirstPrompt, &relay[..]),
+                ("said", Field::Transcript, &relay[..]),
+            ]
+        );
     }
 
     #[test]
@@ -846,7 +1075,7 @@ mod tests {
 
     #[test]
     fn transcript_query_quotes_atoms_prefixes_the_last_and_nots_negations() {
-        let fts = |q: &str| transcript_query(q).map(|(fts, _)| fts);
+        let fts = |q: &str| transcript_query(q, None).map(|(fts, _)| fts);
         assert_eq!(
             fts("relay cef-service").unwrap(),
             r#"("relay" AND "cef-service"*)"#
@@ -856,9 +1085,12 @@ mod tests {
             fts("^rel !draft 'x").unwrap(),
             r#"("rel" AND "x"*) NOT "draft""#
         );
+        let any = transcript_query("^rel !draft 'x the", Some(&|w| w != "the")).unwrap();
+        assert_eq!(any.0, r#"("rel" OR "x") NOT "draft""#);
+        assert_eq!(transcript_query("the", Some(&|w| w != "the")), None);
         assert_eq!(fts("!only"), None);
         assert_eq!(fts("  "), None);
-        assert_eq!(transcript_query("^Rel !x").unwrap().1, ["rel"]);
+        assert_eq!(transcript_query("^Rel !x", None).unwrap().1, ["rel"]);
     }
 
     #[test]
@@ -895,7 +1127,7 @@ mod tests {
                 .unwrap()
                 .items
                 .iter()
-                .filter(|h| h.field == Field::Transcript)
+                .filter(|h| h.field == Field::Transcript && h.partial.is_none())
                 .count()
         };
 
@@ -974,7 +1206,7 @@ mod tests {
 
     #[test]
     fn atoms_without_word_characters_leave_the_transcript_query() {
-        let fts = |q: &str| transcript_query(q).map(|(fts, _)| fts);
+        let fts = |q: &str| transcript_query(q, None).map(|(fts, _)| fts);
         assert_eq!(fts("relay -").unwrap(), r#"("relay"*)"#);
         assert_eq!(fts("relay !% !-x").unwrap(), r#"("relay"*) NOT "-x""#);
         assert_eq!(fts("- %"), None);
