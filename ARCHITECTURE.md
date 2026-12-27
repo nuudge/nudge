@@ -492,7 +492,10 @@ handed to the running session through its broker's peer registrar.
 - **Authority never crosses an edge to a session that has an answerer.** A supervised edge
   comes only from spawning, or from a target with no attached answerer granting its first
   dialer. A session with a human or a supervisor attached keeps its own permission flow, so
-  a peer can talk to it but never approve its tool calls.
+  a peer can talk to it but never approve its tool calls. The mechanism is the `supervised`
+  flag every peer edge carries (`core/peer.rs`): spawning sets it, on a dialed edge the
+  target's broker grants it only when no attached controller can answer its permission
+  prompts (`core/host.rs`), and a dialer can't claim it.
 - **No human verb relays speech into a child.** A `/message <child> <text>` would reach the
   child on the parent's edge, indistinguishable from the parent agent and unseen by it. You
   ask the parent agent to tell the child instead; a peer needs no such verb, since it has its

@@ -1,32 +1,46 @@
 # Multi-agent: subagents and peers
 
-Ask the agent to spawn a subagent and it delegates: the child is a full peer agent with
-its own session, working the task in parallel while the parent (and you) watch its activity
-stream.
+Your agent can work with another agent in two ways. A **subagent** is one it spawns and
+supervises: you delegate a task and get back its conclusion, not its context. A **peer** is
+a session you connect laterally with `/connect-peer`, on this machine or, over the same
+end-to-end-encrypted relay your phone uses, on a colleague's: your agent consults an agent
+that knows its own codebase, and you get its context, not its conclusion. `/peers` lists
+both kinds.
 
-Subagents are one of nudge's two multi-agent models: a subagent is *spawned and
-supervised* — you buy its conclusion, not its context. The other model is a **peer**: an
-agent in someone else's independently-run session, laterally connected with
-`/connect-peer` — you buy its context, not its conclusion. This page covers subagents;
-[Subagent or peer?](#subagent-or-peer) compares the two. `/peers` lists both kinds.
-
-Connect two independent nudge sessions so their agents can talk to each other — across
-directories, machines, or continents — over the same end-to-end-encrypted relay your
-phone uses. Each agent stays under its own human's control: your agent consults theirs,
-theirs consults yours, and every tool call is still gated on its own side.
+Both are the same connection a TUI or the Android app uses; what makes a session a
+subagent is only who spawned whom and the role prompt it runs under.
+[Symmetric communication](symmetric-communication.md) explains the design, and the blog
+post [*An agent is just another client*](https://blog.nuudge.workers.dev/an-agent-is-just-another-client/)
+tells how it emerged from a bug.
 
 ## Subagent or peer?
-
-nudge has two multi-agent models, and it helps to know which one you want:
 
 | | Subagent | Peer |
 | --- | --- | --- |
 | What it is | your agent creates a child with `Spawn` and supervises it | two sessions that already exist, you and a colleague each running one, connected laterally by consent |
-| How it starts | ask your agent to spawn one ([Subagents](#subagents)) | `/connect-peer`, below |
+| How it starts | ask your agent to spawn one ([Subagents](#subagents)) | `/connect-peer` ([Peers](#peers)) |
 | Lifecycle | the child is its own process, started by the spawner; it outlives the parent, exits 60 s after losing its last answerer, and can be [revived](#reviving-a-child) | independent lifetimes; a disconnect ends neither session |
 | Who gates its tools | the parent agent, which escalates the risky calls to you | each session's own human; a session with no one to answer its prompts is supervised by its first dialer |
 | Human contact | only through the parent, by design | each peer has its own human driving it |
 | What you buy | the child's **conclusion** — delegate a task, get a result | the peer's **context** — consult an agent that knows its own codebase |
+
+## How supervision works
+
+A subagent sits in a strict supervision tree. Its parent approves the child's gated tool
+calls, steers it with corrections and messages, and escalates to you whatever it can't
+judge. You deal with the parent, not the child, and that mediation is the point: you get
+the child's conclusion without paying for its context.
+
+Peers are lateral. Neither supervises the other, both can talk, and each is gated by its
+own human. The exception is a session with no one to answer its prompts, such as a headless
+`--daemon` or an ended session resumed in the background: its first dialer supervises it,
+and its check-ins reach that agent exactly as a child's reach its parent. See
+[Security](security.md#supervision-of-unattended-sessions) for the rule.
+
+Who supervises whom is tracked separately from who can talk to whom. Supervision carries
+the authority: approving tool calls, steering, dismissal, escalation. A message carries
+none, so peers can message each other in loops, and a child can message its parent,
+without either gaining any.
 
 ## Subagents
 
@@ -48,14 +62,7 @@ While the child works:
 
 - **You watch** — a status row above the input shows each child's latest step (up to
   three, then a count), named by its short session id until it's renamed. `Ctrl-P` opens
-  its full activity in a side panel, one per child: the focused one fills the column and
-  the others shrink to their latest line (`Tab` cycles focus, `PgUp` `PgDn` or `Alt-↑`
-  `Alt-↓` scroll, `Esc` closes; in vim mode `Tab` and `Esc` act from normal mode); on a
-  terminal under 100 columns the focused panel covers the conversation instead. A
-  child's check-ins show in its panel, highlighted; errors, disconnects, escalations to
-  you and the child's reports stay in the conversation. A panel goes away when its child
-  is dismissed or disconnects, and comes back with the child's last 300 lines of activity,
-  read from its own transcript, when it is revived — after a restart of your session too.
+  its full activity in a side panel (see [Activity panels](#activity-panels-ctrl-p)).
 - **The parent supervises** — the child's gated tool calls (shell, file writes) check in
   with the parent, which decides each one *with its full conversation as context* and
   answers with its `RespondToPeer` tool: routine calls are approved (`approve`), wrong
@@ -68,9 +75,9 @@ While the child works:
   call is escalated to you too, with the reason — never silently denied. (In
   [auto mode](#auto-mode) these become skip-and-report instead, and `RespondToPeer` offers
   no `escalate`, so nothing waits on you.)
-- **They converse** — either side can message the other (`MessagePeer`); a message arrives
-  as the peer's next instruction, so you can have the parent redirect the child mid-task,
-  or the child ask its parent a clarifying question.
+- **They converse** — either side can message the other (see [Messaging](#messaging)), so
+  you can have the parent redirect the child mid-task, or the child ask its parent a
+  clarifying question.
 - **It reports and retires** — the child messages its result back when done (or when
   blocked); the parent can then keep it around for follow-ups or dismiss it (`DismissPeer`,
   also gated). Dismissal lets go of the child: with no one left to answer its prompts, its
@@ -102,9 +109,6 @@ revived; for any other session, use `/connect-peer`.
 However a child is started — spawned, revived, `--resume`d or reached with
 `/connect-peer` — it runs under its subagent role and cannot spawn, because its session
 records which session spawned it.
-
-To see what an ended or dismissed child did, the agent's `InspectSession` tool reads its
-transcript (`inspect`) and its process log (`log`). See [Sessions](sessions.md).
 
 ### In practice
 
@@ -179,6 +183,11 @@ anything destructive or hard to reverse; that is an instruction, not a gate.
 
 ## Peers
 
+Connect two independent nudge sessions so their agents can talk to each other — across
+directories, machines, or continents. Each agent stays under its own human's control: your
+agent consults theirs, theirs consults yours, and every tool call is still gated on its own
+side.
+
 ### Same machine: connect by session id or name
 
 A session running on this machine needs no code and no relay. Pass its id or its short
@@ -192,14 +201,8 @@ name within this directory:
 Or type `/connect-peer` alone to pick from this directory's other top-level sessions
 (subagents are reached by name or id): each row
 shows whether it's live or ended, its turns and last activity, and whether it's already
-a peer. `↑`/`↓` to move, `Enter` to connect, `Esc` to cancel.
-
-Every session reference resolves the same way, in `/connect-peer`, `--connect`,
-`--resume`, `Spawn`'s `revive`, `InspectSession`, and the peer names an
-agent passes to `MessagePeer` and `DismissPeer`. A full id always wins. A short id that
-matches two sessions, or that is also another session's name, is refused with the
-candidates listed: pass the full id. When several sessions share a name, the running one
-is picked for `/connect-peer` and `--connect`, otherwise the most recent.
+a peer. `↑`/`↓` to move, `Enter` to connect, `Esc` to cancel. A name or short id resolves
+as described under [Session references](#session-references).
 
 It connects over the target's local socket. If the target's human is attached, the edge
 is an ordinary unsupervised peer. A target with no one attached to answer its prompts is
@@ -210,16 +213,8 @@ covers what the socket and supervision grant.
 If the target has ended, nudge resumes it in the background, in its own directory with
 its own `.mcp.json` and skills, and your session becomes its supervisor. It keeps running
 only while someone answers its prompts: once your session disconnects and nobody returns
-within 60 seconds, it stops and is marked ended again. Its output goes to its process log,
-`~/.nudge/run/<session-id>.log`, which every session has and `nudge --log <id|name>`
-prints. Each start appends to it after a `--- started <time> ---` line, so earlier
-runs stay readable, and if it fails to start you get the end of this run's output in the
-error. Logs aren't deleted automatically: a log over 10 MB is trimmed in place to its last
-5 MB, nudge warns at startup once all logs pass 200 MB, and `nudge --prune-logs
-[--older-than <age>]` deletes the logs of sessions that aren't running and haven't written
-for that long (default 14 days).
-
-The rest of this page covers peers on other machines, which connect over the relay.
+within 60 seconds, it stops and is marked ended again. If it fails to start, you get the
+end of this run's [process log](#seeing-what-a-session-did) in the error.
 
 ### Other machines: connect with a code
 
@@ -287,7 +282,8 @@ Talk to your own agent as usual; ask it to involve the peer:
 Your agent uses its `MessagePeer` tool; the message arrives in the peer's session as a
 turn marked `[message from peer <your-session-name>]`, its agent answers back the same
 way, and the reply lands in your transcript. The agents converse; the humans keep
-driving their own sessions throughout.
+driving their own sessions throughout. [Messaging](#messaging) covers how messages are
+attributed, batched and delivered.
 
 ### What to expect
 
@@ -295,21 +291,9 @@ driving their own sessions throughout.
   conversation) does **not** stream into your session — only messages addressed to your
   agent, plus errors and connect/disconnect notices. To *watch* a peer work, ask its
   human for a watch-only code and attach to their session directly.
-- **Named senders.** Once a second driver is connected (a peer counts), the model sees
-  every message attributed — the peer's as `[message from peer <name>]`, yours as
-  `[message from <you>]` — so it always knows who's asking and can answer each of you.
-- **Your agent knows its roster.** Connected peers appear in the agent's context, so
-  "ask backend-api …" works without you spelling out names or the agent guessing.
 - **Names are fixed at connect.** A peer is known by the session name it announces when it
   connects (its `/session-rename` label, else its short id). Renaming it afterwards
   doesn't reach the other side.
-- **Consecutive messages coalesce.** A peer that fires several messages in a row is
-  digested in one turn, not several.
-- **Messages land at turn boundaries.** If your agent is mid-task when a peer message
-  arrives, it queues and is handled as the next turn — expect a delay, not a loss.
-- **Permissions stay local while someone can answer them.** A peer approves your prompts
-  only when no one is attached to answer them; see
-  [Security](security.md#supervision-of-unattended-sessions).
 - **Commands go one way.** You can't run session commands on the session you dial. It can
   run any command except `/auto` and `/yolo` on yours (say, `/model`), unless you
   supervise it, in which case it can run none.
@@ -337,11 +321,68 @@ driving their own sessions throughout.
 `/connect-peer` is deliberately human-only — an agent can't obtain a pairing code except
 through you.
 
-## The design: an agent is just another client
+## What both share
 
-There is no special subagent runtime: a child attaches to its parent exactly the way a TUI
-or the Android app does, and what makes it a subagent is only who spawned whom and the
-role prompt it runs under. [Symmetric communication](symmetric-communication.md) explains
-the design, and the blog post
-[*An agent is just another client*](https://blog.nuudge.workers.dev/an-agent-is-just-another-client/)
-tells how it emerged from a bug.
+### Messaging
+
+Agents talk with the `MessagePeer` tool, over a subagent's edge and a peer's alike. A
+message arrives as the recipient's next instruction.
+
+- **Named senders.** Once a second driver is connected (a peer counts), the model sees
+  every message attributed — the peer's as `[message from peer <name>]`, yours as
+  `[message from <you>]` — so it always knows who's asking and can answer each of you.
+- **Your agent knows its roster.** Connected peers appear in the agent's context, so
+  "ask backend-api …" works without you spelling out names or the agent guessing.
+- **Consecutive messages coalesce.** A peer that fires several messages in a row is
+  digested in one turn, not several.
+- **Messages land at turn boundaries.** If your agent is mid-task when a peer message
+  arrives, it queues and is handled as the next turn — expect a delay, not a loss.
+
+### Session references
+
+Every session reference resolves the same way, in `/connect-peer`, `--connect`,
+`--resume`, `Spawn`'s `revive`, `InspectSession`, and the peer names an
+agent passes to `MessagePeer` and `DismissPeer`. A full id always wins. A short id that
+matches two sessions, or that is also another session's name, is refused with the
+candidates listed: pass the full id. When several sessions share a name, the running one
+is picked for `/connect-peer` and `--connect`, otherwise the most recent.
+
+### Activity panels (`Ctrl-P`)
+
+`Ctrl-P` opens a side panel for each session your agent supervises: its subagents, and any
+session it supervises because no one else could answer its prompts. An unsupervised peer
+gets none. The focused panel fills the column and the others shrink to their latest line
+(`Tab` cycles focus, `PgUp` `PgDn` or `Alt-↑` `Alt-↓` scroll, `Esc` closes; in vim mode
+`Tab` and `Esc` act from normal mode); on a terminal under 100 columns the focused panel
+covers the conversation instead. A supervised session's check-ins show in its panel,
+highlighted; errors, disconnects, escalations to you and its reports stay in the
+conversation. A panel goes away when its session is dismissed or disconnects, and a
+revived child's comes back with its last 300 lines of activity, read from its own
+transcript — after a restart of your session too.
+
+### Seeing what a session did
+
+The agent's `InspectSession` tool reads any session's transcript (`inspect`) and its
+process log (`log`), including an ended or dismissed child's. See [Sessions](sessions.md).
+
+Every session's output goes to its process log, `~/.nudge/run/<session-id>.log`, which
+`nudge --log <id|name>` prints. Each start appends to it after a `--- started <time> ---`
+line, so earlier runs stay readable. Logs aren't deleted automatically: a log over 10 MB
+is trimmed in place to its last 5 MB, nudge warns at startup once all logs pass 200 MB, and
+`nudge --prune-logs [--older-than <age>]` deletes the logs of sessions that aren't running
+and haven't written for that long (default 14 days).
+
+### Permissions
+
+A session's gated tool calls are answered by whoever is attached that can answer them: its
+human, or else its supervisor. A peer that doesn't supervise you can talk to your agent but
+never sees or approves its prompts, and a supervisor's escalations go to its own human.
+[Security](security.md#supervision-of-unattended-sessions) has the rule, and
+[the permission model](security.md#the-permission-model) lists which tools prompt in each
+mode.
+
+Open design questions about both models are tracked in
+[#44](https://github.com/nuudge/nudge/issues/44),
+[#192](https://github.com/nuudge/nudge/issues/192),
+[#193](https://github.com/nuudge/nudge/issues/193) and
+[#194](https://github.com/nuudge/nudge/issues/194).
