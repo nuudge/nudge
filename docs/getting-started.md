@@ -92,7 +92,7 @@ sources, in increasing precedence:
    ```
 
    A key exported only in the current terminal doesn't reach an ended session you
-   [resume from another directory](terminal-agent.md#the-greeting-page), which starts with
+   [resume from another directory](terminal-agent.md#sessions--resuming), which starts with
    a fresh login shell's environment, so prefer `config.env` or your shell's rc files.
 
 ## Global defaults
@@ -107,7 +107,7 @@ disables the relay.
 | `NUDGE_MODEL` | `claude-fable-5` | Model a new session starts on (change live with `/model`) |
 | `NUDGE_THINKING` | `summarized` | Thinking display: `summarized` or `omitted` (the `--thinking` flag overrides) |
 | `NUDGE_MAX_ITERATIONS` | `50` | Model calls allowed per turn before the agent pauses for guidance |
-| `NUDGE_WEB_SEARCH` | `on` | Anthropic's server-side web search and fetch: `on` or `off` (commented out in the generated file) — see [the README](../README.md#a-from-scratch-agent-underneath) |
+| `NUDGE_WEB_SEARCH` | `on` | Anthropic's server-side web search and fetch: `on` or `off` (commented out in the generated file) — see [Web search and fetch](terminal-agent.md#web-search-and-fetch) |
 | `NUDGE_NAME` | `$USER` | Your display name in transcripts (commented out in the generated file) |
 | `NUDGE_THEME` | `auto` | Colors: `auto` (follow the terminal's background), `dark` or `light`; commented out in the generated file — see [Themes](terminal-agent.md#themes) |
 | `NUDGE_RELAY` | the shared relay, in the generated file only; unset means no relay | Relay WebSocket URL for phone handoff and remote peers — see [Remote control & relay](remote-and-relay.md) |

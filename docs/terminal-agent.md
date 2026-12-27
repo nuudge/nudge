@@ -25,7 +25,7 @@ asks how to proceed).
 Code where they overlap, so your muscle memory transfers — only the bill changes.
 
 Anthropic's server-side `web_search` and `web_fetch` tools run inside the API call; see
-[the README](../README.md#a-from-scratch-agent-underneath) for cost, limits and
+[Web search and fetch](#web-search-and-fetch) for cost, limits and
 `NUDGE_WEB_SEARCH=off`. `Spawn` and the peer tools are covered in [Subagents](subagents.md),
 `use_skill` in [Skills](skills.md), and `load_tool` and MCP tools in [MCP servers](mcp.md).
 
@@ -34,6 +34,37 @@ refuses them and yolo mode runs them unprompted (see [Session modes](subagents.m
 Read-only tools auto-allow.
 See [Security](security.md) for the full permission model and the `Edit`/`CreateNew`
 design.
+
+## Web search and fetch
+
+It can also search the web for current information (release versions, docs, advisories)
+through Anthropic's server-side web search tool (`web_search_20260318`). Anthropic bills it
+at about $10 per 1,000 searches plus the result tokens, capped at 5 searches per request.
+Searches run inside the API call, so no permission prompt gates them. Set
+`NUDGE_WEB_SEARCH=off` to disable it (this also disables web fetch).
+
+It can then read a whole page or PDF with Anthropic's server-side web fetch tool
+(`web_fetch_20260318`). Fetch costs nothing beyond the tokens of the fetched content, and
+nudge caps each web page at about 25,000 tokens (longer pages are cut off without a marker).
+That cap doesn't apply to PDFs: they come back whole, up to Anthropic's PDF page and size
+limits (`content_too_large` beyond them), and can cost 100k+ tokens, so nudge steers Claude
+toward HTML pages (e.g. an arXiv abstract page). On models that support context editing,
+Anthropic clears old fetch results server-side once a request passes ~100k input tokens,
+and nudge shows a notice when it does; your stored session keeps them. Fetch only works
+on URLs you typed or that came from a web search or fetch result. nudge refuses URLs that
+appear only in a file or command output: otherwise a prompt injection in your repo could
+make a tool print a URL carrying your secrets and have Anthropic's servers fetch it, past
+any local firewall. Paste such a link into the chat instead. Fetch doesn't run JavaScript,
+can't reach localhost or private pages, and Anthropic caches results, so they can be stale.
+
+On models that support it, search uses dynamic filtering: Claude writes and runs code in an
+Anthropic-hosted sandbox to filter results before they reach its context, which cuts input
+tokens and improves accuracy (that code execution is free when used with web search).
+nudge reads each model's capabilities from the Models API. Models without programmatic tool
+calling (e.g. Haiku 4.5) get plain direct search, and models without web search get none.
+If a model's capabilities can't be read, nudge falls back to direct search and shows a
+notice once. Dynamic filtering is not eligible for Zero Data Retention or HIPAA; turn web
+search off if your organization relies on those.
 
 ## What shows on screen
 
@@ -90,12 +121,9 @@ OPTIONS:
     -V, --version           Show the version
 ```
 
-Every session runs in a process of its own, started by the spawner, a background process
-that the first `nudge` starts and that stays up until reboot or `nudge --spawner-stop`. A
-session gets the cwd and environment of the `nudge` that asked for it, so it behaves as if
-it ran in your shell. Quitting the TUI or closing its terminal still ends the session. If
-the spawner can't be reached, `nudge` exits with an error naming
-`~/.nudge/run/spawner.log`.
+The `--daemon` / `--attach` flags are about headless sessions and remote control — see
+[Remote control & relay](remote-and-relay.md). `--connect` is covered in
+[Peer agents](peers.md).
 
 ## The greeting page
 
@@ -125,33 +153,6 @@ added beside the others, which keep running and stay current while hidden; picki
 that is already open shows it. Quitting closes them all: sessions this TUI started end, and
 ones it joined as a guest keep running. `--resume`, `--attach`, `--connect` and `--thinking`
 skip the greeting and open their session directly.
-
-`--resume` of a session that is already running (open in another terminal, or a headless
-`--daemon`) joins it as a **guest**: the header shows a `guest` badge and the status row
-says leaving keeps the session running. Quitting a guest TUI only detaches; the session
-stays up under whoever owns or supervises it, and nudge prints how to rejoin it.
-`/background` in a guest TUI only pauses your view, since the phone handoff belongs to the
-owner.
-
-`--resume` works from any directory. Pass the id or short id there, since a name only
-matches the current directory's sessions. A session that is running is joined as a guest
-as above. An ended one is started in its own directory, with the environment a new
-terminal there would have: the spawner runs your login shell (bash, zsh or fish, from your
-account's passwd entry) with `-l -i` in that directory, applies `direnv` and `mise` if they
-are installed, and hands the result to the session, with `NUDGE_HOME` kept. The session
-then loads its project `.env` and `~/.nudge/config.env` as usual, so the API key comes from
-your shell's rc files or `config.env`; a key exported only in the current terminal doesn't
-reach it. The login shell gets 10 s; if it fails, times out or prints no environment,
-`--resume` fails with the end of its stderr. Resuming in the same directory skips the
-login shell and passes your current environment, as a fresh `nudge` does.
-
-`--thinking` and `--connect` set up a session as it starts, from any directory. Given for a
-session that is already running, they are an error and nothing attaches: resume it without
-them to join as a guest.
-
-The `--daemon` / `--attach` flags are about headless sessions and remote control — see
-[Remote control & relay](remote-and-relay.md). `--connect` is covered in
-[Peer agents](peers.md).
 
 ## TUI controls
 
@@ -309,7 +310,7 @@ The editor is `$VISUAL`, then `$EDITOR`, otherwise the first of `nvim`, `vim`,
 For a quick selection without the editor, hold `Shift` while dragging (`Option` in iTerm2).
 nudge captures the mouse for scrolling, so a plain drag doesn't select.
 
-## Sessions
+## Sessions & resuming
 
 Every conversation is stored in a SQLite database, `~/.nudge/nudge.db` (under
 `$NUDGE_HOME` when set). `--resume <ref>` restores a session; an unanswered trailing prompt
@@ -321,6 +322,36 @@ lists and how search matches.
 On API failure mid-turn the in-memory conversation rolls back to the last completed turn,
 so it always stays on a valid alternating-role boundary. A turn reaches the store only when
 it completes, so the store matches what the model is sent.
+
+`--resume` of a session that is already running (open in another terminal, or a headless
+`--daemon`) joins it as a **guest**: the header shows a `guest` badge and the status row
+says leaving keeps the session running. Quitting a guest TUI only detaches; the session
+stays up under whoever owns or supervises it, and nudge prints how to rejoin it.
+`/background` in a guest TUI only pauses your view, since the phone handoff belongs to the
+owner.
+
+`--resume` works from any directory. Pass the id or short id there, since a name only
+matches the current directory's sessions. A session that is running is joined as a guest
+as above. An ended one is started in its own directory, with the environment a new
+terminal there would have: the spawner runs your login shell (bash, zsh or fish, from your
+account's passwd entry) with `-l -i` in that directory, applies `direnv` and `mise` if they
+are installed, and hands the result to the session, with `NUDGE_HOME` kept. The session
+then loads its project `.env` and `~/.nudge/config.env` as usual, so the API key comes from
+your shell's rc files or `config.env`; a key exported only in the current terminal doesn't
+reach it. The login shell gets 10 s; if it fails, times out or prints no environment,
+`--resume` fails with the end of its stderr. Resuming in the same directory skips the
+login shell and passes your current environment, as a fresh `nudge` does.
+
+`--thinking` and `--connect` set up a session as it starts, from any directory. Given for a
+session that is already running, they are an error and nothing attaches: resume it without
+them to join as a guest.
+
+Every session runs in a process of its own, started by the spawner, a background process
+that the first `nudge` starts and that stays up until reboot or `nudge --spawner-stop`. A
+session gets the cwd and environment of the `nudge` that asked for it, so it behaves as if
+it ran in your shell. Quitting the TUI or closing its terminal still ends the session. If
+the spawner can't be reached, `nudge` exits with an error naming
+`~/.nudge/run/spawner.log`.
 
 ## Prompt caching
 
