@@ -42,6 +42,40 @@ different direction.
 
 <p align="center"><em>One session, two clients — your laptop and your phone see the same stream, and either can drive.</em></p>
 
+## Quick start
+
+Requires an Anthropic API key.
+
+Install with Homebrew (macOS on Apple Silicon, Linux x86-64) and run:
+
+```bash
+brew install nuudge/tap/nudge      # if brew says "untrusted tap": brew trust nuudge/tap
+nudge      # first run creates ~/.nudge/config.env — add your ANTHROPIC_API_KEY there
+```
+
+Use the full `nuudge/tap/nudge` name — a bare `brew install nudge` resolves to an
+unrelated cask.
+
+All per-user state lives in `~/.nudge`; set `NUDGE_HOME` to an absolute path for a separate
+instance (see [Getting started](docs/getting-started.md#a-separate-nudge-home)).
+
+Or install straight from git (requires Rust, edition 2024, via [rustup](https://rustup.rs)):
+
+```bash
+cargo install --git https://github.com/nuudge/nudge nudge
+```
+
+Or build from a clone:
+
+```bash
+git clone https://github.com/nuudge/nudge.git && cd nudge
+cargo run
+```
+
+Prebuilt builds are on the [releases page](https://github.com/nuudge/nudge/releases). Full
+install matrix, API-key configuration, the relay, and the Android app are in
+**[Getting started](docs/getting-started.md)**.
+
 ## Session modes
 
 Pick a mode by where you'll be while your agent works:
@@ -88,7 +122,7 @@ actions run without asking. Its safety comes from delegation, which your agent i
 rather than forced to: it plans with you, does small fixes itself, and hands larger work to a
 subagent whose risky calls it reviews, passing the scary ones up to you.
 
-→ [How the modes work](docs/subagents.md#session-modes)
+→ [How the modes work](docs/multi-agent.md#session-modes)
 
 ## One connection, every direction
 
@@ -129,11 +163,11 @@ graph LR
   the scary ones to you (or, in [auto mode](#auto-mode-with-a-supervisor), sets them aside
   for your report). The same connection, pointed at a child, plus one pointing back —
   supervision rides *observe*, conversation rides *drive*.
-  → [Subagents](docs/subagents.md)
+  → [Subagents](docs/multi-agent.md#subagents)
 - **Peer agents across machines** — paste one code; your agent consults a colleague's agent
   about the codebase it actually knows. The same connection, on the phone's relay transport
   with the return edge offered — both directions over one socket.
-  → [Peer agents](docs/peers.md)
+  → [Peer agents](docs/multi-agent.md#peers)
 
 The design test behind all of it: if you can't tell whether a human or an agent is on the
 other end of a connection — and nothing behaves differently — the design is right. The full
@@ -168,68 +202,8 @@ It speaks MCP and packages reusable expertise as
 skills. → [Terminal agent](docs/terminal-agent.md), [MCP servers](docs/mcp.md),
 [Skills](docs/skills.md)
 
-It can also search the web for current information (release versions, docs, advisories)
-through Anthropic's server-side web search tool (`web_search_20260318`). Anthropic bills it
-at about $10 per 1,000 searches plus the result tokens, capped at 5 searches per request.
-Searches run inside the API call, so no permission prompt gates them. Set
-`NUDGE_WEB_SEARCH=off` to disable it (this also disables web fetch).
-
-It can then read a whole page or PDF with Anthropic's server-side web fetch tool
-(`web_fetch_20260318`). Fetch costs nothing beyond the tokens of the fetched content, and
-nudge caps each web page at about 25,000 tokens (longer pages are cut off without a marker).
-That cap doesn't apply to PDFs: they come back whole, up to Anthropic's PDF page and size
-limits (`content_too_large` beyond them), and can cost 100k+ tokens, so nudge steers Claude
-toward HTML pages (e.g. an arXiv abstract page). On models that support context editing,
-Anthropic clears old fetch results server-side once a request passes ~100k input tokens,
-and nudge shows a notice when it does; your stored session keeps them. Fetch only works
-on URLs you typed or that came from a web search or fetch result. nudge refuses URLs that
-appear only in a file or command output: otherwise a prompt injection in your repo could
-make a tool print a URL carrying your secrets and have Anthropic's servers fetch it, past
-any local firewall. Paste such a link into the chat instead. Fetch doesn't run JavaScript,
-can't reach localhost or private pages, and Anthropic caches results, so they can be stale.
-
-On models that support it, search uses dynamic filtering: Claude writes and runs code in an
-Anthropic-hosted sandbox to filter results before they reach its context, which cuts input
-tokens and improves accuracy (that code execution is free when used with web search).
-nudge reads each model's capabilities from the Models API. Models without programmatic tool
-calling (e.g. Haiku 4.5) get plain direct search, and models without web search get none.
-If a model's capabilities can't be read, nudge falls back to direct search and shows a
-notice once. Dynamic filtering is not eligible for Zero Data Retention or HIPAA; turn web
-search off if your organization relies on those.
-
-## Quick start
-
-Requires an Anthropic API key.
-
-Install with Homebrew (macOS on Apple Silicon, Linux x86-64) and run:
-
-```bash
-brew install nuudge/tap/nudge      # if brew says "untrusted tap": brew trust nuudge/tap
-nudge      # first run creates ~/.nudge/config.env — add your ANTHROPIC_API_KEY there
-```
-
-Use the full `nuudge/tap/nudge` name — a bare `brew install nudge` resolves to an
-unrelated cask.
-
-All per-user state lives in `~/.nudge`; set `NUDGE_HOME` to an absolute path for a separate
-instance (see [Getting started](docs/getting-started.md#a-separate-nudge-home)).
-
-Or install straight from git (requires Rust, edition 2024, via [rustup](https://rustup.rs)):
-
-```bash
-cargo install --git https://github.com/nuudge/nudge nudge
-```
-
-Or build from a clone:
-
-```bash
-git clone https://github.com/nuudge/nudge.git && cd nudge
-cargo run
-```
-
-Prebuilt builds are on the [releases page](https://github.com/nuudge/nudge/releases). Full
-install matrix, API-key configuration, the relay, and the Android app are in
-**[Getting started](docs/getting-started.md)**.
+It searches the web and reads pages and PDFs through Anthropic's server-side web search and
+fetch tools; `NUDGE_WEB_SEARCH=off` turns both off. → [Web search and fetch](docs/terminal-agent.md#web-search-and-fetch)
 
 ## Components
 
@@ -271,22 +245,13 @@ The canonical design doc is
 - **[Getting started](docs/getting-started.md)** — install and configure the agent.
 - **[Terminal agent](docs/terminal-agent.md)** — CLI, TUI controls, slash commands, the
   greeting page and resume.
-- **[Sessions: catalog and search](docs/sessions.md)** — where sessions are stored, what the
-  catalog lists, and how search matches.
 - **[Remote control & relay](docs/remote-and-relay.md)** — detach, phone handoff, co-op,
   self-hosting a relay.
-- **[Mobile app](docs/mobile-app.md)** — the Android client.
-- **[Subagents](docs/subagents.md)** — spawn, supervise, converse, auto mode, and the design
-  behind them.
-- **[Peer agents](docs/peers.md)** — connect two sessions' agents across machines.
-- **[MCP servers](docs/mcp.md)** — connect external Model Context Protocol servers.
-- **[Skills](docs/skills.md)** — package reusable expertise.
+- **[Multi-agent](docs/multi-agent.md)** — subagents, peer agents, auto and yolo modes.
 - **[Security](docs/security.md)** — encryption, the permission model, safe file tools.
-- **[Roadmap](docs/roadmap.md)** — what's not supported yet and what's coming.
-- **[Architecture](ARCHITECTURE.md)** — the internals (developer-facing).
-- **[Contributing](CONTRIBUTING.md)** — toolchain, checks, and the PR workflow.
 
-The full docs index lives in [`docs/`](docs/README.md).
+Sessions, the mobile app, MCP, skills, the roadmap and the developer docs are
+in the [docs index](docs/README.md).
 
 ## Status
 

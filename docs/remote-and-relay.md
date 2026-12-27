@@ -23,7 +23,7 @@ now a backgrounded or daemon session lives only as long as its launching process
 surviving a closed terminal is planned (see the [Roadmap](roadmap.md)). Subagents, and ended
 sessions that `/connect-peer` resumes in the background, are different: they run under the
 spawner and exit 60 seconds after the last client that can answer their prompts leaves. See
-[Subagents](subagents.md#reviving-a-child).
+[Subagents](multi-agent.md#reviving-a-child).
 
 ## Phone handoff
 
@@ -34,25 +34,15 @@ from the bus or review a stack trace at dinner — the permission prompt finds y
 you're attached. If no relay is configured, `/background` still pauses the session — it just
 shows no QR.
 
-The pairing code (a 128-bit rendezvous secret carried inside the QR) is the whole key to
-the session: anyone you hand it to can join, and no one else — not even the relay — can
-find or decrypt it. See [Security](security.md).
+Anyone holding the pairing code can join the session, so treat it as a secret. See
+[Security](security.md#end-to-end-encryption).
 
 ## Pairing scopes
 
-There are **three** pairing scopes, each code its own room and key — which code you hand
-over decides what its holder can do:
-
-| Scope | Grants | Hand it to |
-| --- | --- | --- |
-| **full-access** | see everything, drive, answer permission prompts | yourself (your phone), a trusted co-driver |
-| **watch-only** | see everything; cannot drive, run commands, or answer prompts | a teammate who should observe, not steer |
-| **agent-peer** | connect another nudge session's *agent* as a peer; if no one attached can answer prompts, that agent answers them | another human, for their session to `/connect-peer` — see [Peer agents](peers.md) |
-
-On the `/background` pair screen, press `w` to cycle which code is shown. Headless, `nudge
---daemon` prints the full-access code; add `--watch` and/or `--peer` for the others. The
-scope is enforced by *which room the connection arrives through* — a code's rights can't be
-upgraded by tampering with it.
+There are three codes: full-access, watch-only and agent-peer. What each grants is in
+[Security](security.md#pairing-scopes). On the `/background` pair screen, press `w` to
+cycle which code is shown. Headless, `nudge --daemon` prints the full-access code; add
+`--watch` and/or `--peer` for the others.
 
 ## Multi-client co-op
 
@@ -66,9 +56,8 @@ senders named too, so it can tell you and your teammate apart and answer each by
 
 ## Attaching on the same machine, without a relay
 
-Every session, TUI or `--daemon`, listens on a local socket at
-`~/.nudge/run/<session-id>.sock` that only your OS user can open. Open it from another
-terminal with `--resume`, which joins a running session as a guest:
+Every session, TUI or `--daemon`, listens on a [local socket](security.md#the-local-socket).
+Open it from another terminal with `--resume`, which joins a running session as a guest:
 
 ```bash
 nudge --daemon --local         # headless, with no relay legs
@@ -82,9 +71,8 @@ there's no phone or off-box handoff.
 
 Phone handoff and cross-machine attach route through a **relay**: a publicly reachable box
 both devices dial *out* to, so they meet even when both sit behind NAT. It's
-ciphertext-blind — every frame is end-to-end encrypted before it leaves your device, so the
-relay only ever forwards opaque bytes and could not read your session if it tried. You have
-two ways to get one.
+ciphertext-blind: it forwards only end-to-end-encrypted bytes (see
+[Security](security.md#end-to-end-encryption)). You have two ways to get one.
 
 ### Use the shared relay
 
