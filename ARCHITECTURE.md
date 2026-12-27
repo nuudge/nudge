@@ -223,6 +223,35 @@ device.
 
 ## The spawner and the owner lease
 
+Plain `nudge` opening a fresh session, then `/background`:
+
+```mermaid
+sequenceDiagram
+  participant C as nudge (TUI client)
+  participant S as spawner
+  participant H as host (nudge --owned)
+  participant R as relay
+
+  C->>S: Hello { version, protocol }
+  S-->>C: Hello { version, protocol, exe_missing }
+  C->>S: Ensure { exe, args: --owned --resume ID, cwd, env, socket, log }
+  Note over S: take the session's slot, probe the socket
+  S->>H: spawn with env_clear + the caller's env, in cwd
+  Note over S,H: poll until the session socket listens
+  S-->>C: Running { started: true }
+  C->>H: Own (lease connection)
+  H-->>C: Owned { codes }
+  C-xS: close the spawner connection, freeing the slot
+  C->>H: Attach { after_seq: None, who } (second connection)
+  H-->>C: Attached, then Event { seq, event } replay and live
+  Note over C: the page's link is an OwnerHandle
+  C->>H: Handoff (on the lease, from /background)
+  H->>R: dial the relay legs
+  H-->>C: Handoff(Connecting / Connected / Failed)
+  C-xH: close the lease (quit or terminal closed)
+  Note over H: the host shuts down
+```
+
 ### Spawner protocol
 
 Every session host is a process of its own, started by the **spawner** (`run/spawner.rs`,
