@@ -32,19 +32,14 @@ pub(super) fn title_from_response(resp: &Response) -> Option<String> {
     (!title.is_empty()).then_some(title)
 }
 
-// A resumed history replays steering check-ins as user lines; they describe a peer's
-// request, not this session's task.
 fn conversation_digest(history: &[ControllerEvent]) -> Option<String> {
     const CAP: usize = 1500;
     let mut out = String::new();
     for ev in history {
         let text = match ev {
-            ControllerEvent::UserMessage { text, .. }
-                if !text.starts_with("[check-in from peer") =>
-            {
+            ControllerEvent::UserMessage { text, .. } | ControllerEvent::AssistantText { text } => {
                 text
             }
-            ControllerEvent::AssistantText { text } => text,
             _ => continue,
         };
         if !text.trim().is_empty() {
@@ -154,16 +149,5 @@ mod tests {
         let prompt = title_prompt(&[user("Please refactor the parser")]).unwrap();
         assert!(prompt.contains("Please refactor the parser"));
         assert!(prompt.contains("kebab-case"));
-    }
-
-    #[test]
-    fn title_prompt_skips_replayed_check_ins() {
-        let prompt = title_prompt(&[
-            user("[check-in from peer ab12] wants to run Bash: ls"),
-            user("Fix the login bug"),
-        ])
-        .unwrap();
-        assert!(!prompt.contains("check-in"), "{prompt}");
-        assert!(prompt.contains("Fix the login bug"));
     }
 }
