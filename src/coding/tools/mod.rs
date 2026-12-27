@@ -10,7 +10,7 @@ mod create_new;
 mod edit;
 mod glob;
 mod grep;
-mod inspect_session;
+pub(crate) mod inspect_session;
 mod read;
 mod todo_write;
 

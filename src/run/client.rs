@@ -2,15 +2,18 @@ use anyhow::{Context, Result};
 use std::cell::RefCell;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
 
+use super::greeting::Greeter;
 use super::{local_identity, peer_name, spawner};
 use crate::cli::{Cli, Thinking};
 use crate::coding;
 use crate::coding::catalog;
 use crate::core::store::{SessionRow, SessionStore};
 use crate::core::{ClientIdentity, Controller, SessionHandle, is_listening};
+use crate::llm::AnthropicProvider;
 use crate::transport::client::{Lease, OwnerHandle};
 use crate::transport::spawner::{HostMode, ThinkingMode};
 use crate::transport::{Pairing, PairingCodes, RelayClient, SocketClient};
@@ -19,8 +22,7 @@ use crate::tui::{self, Listing, OpenTarget, Opened, Opener, Reply};
 // Covers the host's shutdown after the lease closes, so a prompt `--resume` finds it gone.
 const EXIT_WAIT: Duration = Duration::from_secs(10);
 const GREETING_ROWS: usize = 50;
-// Until phase 5's describe-to-find agent (#183).
-const AGENT_STUB: &str = "The greeting agent is not available yet.";
+const NO_KEY: &str = "Set ANTHROPIC_API_KEY (shell env, project .env, or ~/.nudge/config.env) to describe a session.";
 
 // Plain `nudge` opens the greeting; a flag that names what to open skips it. Each session
 // this TUI starts it owns: the spawner runs its host, and holding the lease keeps it up. A
@@ -124,15 +126,31 @@ pub struct ClientOpener {
     theme: tui::Theme,
     // For the exit hints, in open order.
     visits: RefCell<Vec<Visit>>,
+    // None without an API key.
+    greeter: Option<Greeter<AnthropicProvider>>,
 }
 
 impl ClientOpener {
     fn new() -> Result<Self> {
+        let cwd = std::env::current_dir().context("could not determine cwd")?;
+        let greeter = std::env::var("ANTHROPIC_API_KEY")
+            .ok()
+            .filter(|key| !key.trim().is_empty())
+            .map(|key| {
+                Greeter::new(
+                    AnthropicProvider::new(key),
+                    crate::config::greeting_model(),
+                    cwd.display().to_string(),
+                    Arc::new(coding::open_store),
+                    coding::is_live,
+                )
+            });
         Ok(Self {
-            cwd: std::env::current_dir().context("could not determine cwd")?,
+            cwd,
             who: local_identity(),
             theme: tui::Theme::load(crate::config::theme_mode()?)?,
             visits: RefCell::new(Vec::new()),
+            greeter,
         })
     }
 
@@ -319,10 +337,20 @@ impl Opener for ClientOpener {
         async move { self.open_with(target, &options).await }
     }
 
-    fn ask(&self, _message: String) -> impl Future<Output = Result<Reply>> {
-        std::future::ready(Ok(Reply {
-            message: AGENT_STUB.into(),
-        }))
+    async fn ask(&self, message: String) -> Result<Reply> {
+        match &self.greeter {
+            Some(greeter) => greeter.ask(message).await,
+            None => Ok(Reply {
+                message: NO_KEY.into(),
+                ..Reply::default()
+            }),
+        }
+    }
+
+    fn reset_ask(&self) {
+        if let Some(greeter) = &self.greeter {
+            greeter.reset();
+        }
     }
 
     // Off the UI thread: a transcript search over a large store takes a noticeable while.

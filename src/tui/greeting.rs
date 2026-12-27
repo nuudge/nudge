@@ -211,7 +211,11 @@ pub(super) struct Greeting {
     // The agent's latest reply.
     pub(super) reply: Option<String>,
     pub(super) asking: bool,
+    // Set on each showing; the run loop drops the agent's conversation.
+    pub(super) reset_ask: bool,
     rows: Vec<Listing>,
+    // The rows are the agent's candidates, not the catalog's.
+    suggested: bool,
     total: usize,
     // 0 is Fresh; i + 1 is rows[i].
     pub(super) selected: usize,
@@ -237,7 +241,9 @@ impl Greeting {
             message: Field::default(),
             reply: None,
             asking: false,
+            reset_ask: false,
             rows: Vec::new(),
+            suggested: false,
             total: 0,
             selected: 0,
             top: 0,
@@ -253,12 +259,15 @@ impl Greeting {
     }
 
     // Each showing starts over in the catalog, unfiltered and reloaded, so liveness and new
-    // sessions are current.
+    // sessions are current, and with a new agent conversation.
     pub(super) fn reset(&mut self) {
         self.focus = Focus::Catalog;
         self.filter.clear();
         self.message.clear();
         self.reply = None;
+        self.asking = false;
+        self.reset_ask = true;
+        self.suggested = false;
         self.error = None;
         self.refilter = true;
     }
@@ -267,13 +276,36 @@ impl Greeting {
     pub(super) fn set_rows(&mut self, rows: Vec<Listing>, total: usize) {
         self.selected = usize::from(!self.filter.text.trim().is_empty() && !rows.is_empty());
         self.rows = rows;
+        self.suggested = false;
         self.total = total;
         self.top = 0;
     }
 
+    // Candidates replace the list, their top one selected; an open opens as a picked row does.
     pub(super) fn answered(&mut self, reply: Reply) {
         self.asking = false;
         self.reply = Some(reply.message);
+        if let Some(target) = reply.open {
+            if self.opening.is_none() {
+                self.opening = Some(match &target {
+                    OpenTarget::Resume { id } => self
+                        .rows
+                        .iter()
+                        .find(|r| &r.card.id == id)
+                        .map_or_else(|| id.chars().take(8).collect(), card_label),
+                    _ => "a new session".into(),
+                });
+                self.request = Some(Request::Open(target));
+            }
+        } else if !reply.candidates.is_empty() {
+            self.filter.clear();
+            self.total = reply.candidates.len();
+            self.rows = reply.candidates;
+            self.suggested = true;
+            self.selected = 1;
+            self.top = 0;
+            self.focus = Focus::Catalog;
+        }
     }
 
     pub(super) fn selected_target(&self) -> OpenTarget {
@@ -369,6 +401,7 @@ impl Greeting {
                 self.filter.clear();
                 self.refilter = true;
             }
+            KeyCode::Esc if self.suggested => self.refilter = true,
             KeyCode::Esc => self.request = Some(Request::Back),
             _ => self.refilter |= self.filter.edit(key),
         }
@@ -462,7 +495,12 @@ impl Greeting {
         f.render_widget(Paragraph::new(said_line), said);
         let message_cursor = self.input_line(f, typed, "> ", Focus::Agent);
 
-        let block = self.pane("Sessions", Focus::Catalog);
+        let title = if self.suggested {
+            "Suggested"
+        } else {
+            "Sessions"
+        };
+        let block = self.pane(title, Focus::Catalog);
         let inner = block.inner(catalog);
         f.render_widget(block, catalog);
         let [list, filter] =
@@ -496,6 +534,9 @@ impl Greeting {
                 String::new()
             };
             let hint = match self.focus {
+                Focus::Catalog if self.suggested => {
+                    " ↑↓ select · Enter open · Esc all sessions · Ctrl-C quit"
+                }
                 Focus::Catalog => " ↑↓ select · Enter open · Tab ask · Esc back · Ctrl-C quit",
                 Focus::Agent => " Enter send · Tab sessions · Esc clear · Ctrl-C quit",
             };
@@ -850,16 +891,81 @@ mod tests {
         let mut g = greeting();
         press(&mut g, KeyCode::Tab);
         press(&mut g, KeyCode::Enter);
+        typed(&mut g, "  ");
+        press(&mut g, KeyCode::Enter);
+        press(&mut g, KeyCode::Down);
         assert_eq!(g.request, None, "nothing to send");
+        g.message.clear();
         typed(&mut g, "find it");
         press(&mut g, KeyCode::Enter);
         assert_eq!(g.request, Some(Request::Ask("find it".into())));
         assert!(g.message.text.is_empty() && g.asking);
         g.answered(Reply {
-            message: "not yet".into(),
+            message: "Which project?".into(),
+            ..Reply::default()
         });
-        assert_eq!(g.reply.as_deref(), Some("not yet"));
+        assert_eq!(g.reply.as_deref(), Some("Which project?"));
         assert!(!g.asking);
+        assert!(!g.suggested, "no candidates leave the list alone");
+    }
+
+    #[test]
+    fn candidates_replace_the_list_with_their_reasons_and_esc_restores_it() {
+        let mut g = greeting();
+        press(&mut g, KeyCode::Tab);
+        let mut candidate = listing("cccccccc-dddd", Some("tap-setup"), false);
+        candidate.note = Some("set up the homebrew tap".into());
+        g.answered(Reply {
+            message: "One of these?".into(),
+            candidates: vec![candidate],
+            open: None,
+        });
+        assert_eq!(g.focus, Focus::Catalog, "focus moves to the list");
+        assert_eq!(
+            g.selected_target(),
+            OpenTarget::Resume {
+                id: "cccccccc-dddd".into()
+            }
+        );
+        let text = screen(&mut g, 80, 24).join("\n");
+        assert!(text.contains("╭ Suggested"), "{text}");
+        assert!(text.contains("set up the homebrew tap"), "{text}");
+        assert!(!text.contains("relay-fix"), "{text}");
+        assert!(text.contains("Esc all sessions"), "{text}");
+
+        g.refilter = false;
+        press(&mut g, KeyCode::Esc);
+        assert!(g.refilter && g.request.is_none(), "Esc reloads the list");
+        g.set_rows(vec![listing("0e1b8a08-aaaa", Some("relay-fix"), true)], 1);
+        let text = screen(&mut g, 80, 24).join("\n");
+        assert!(
+            text.contains("╭ Sessions") && text.contains("relay-fix"),
+            "{text}"
+        );
+        press(&mut g, KeyCode::Esc);
+        assert_eq!(g.request, Some(Request::Back));
+    }
+
+    #[test]
+    fn the_agents_open_opens_the_session_and_showing_again_resets_the_agent() {
+        let mut g = greeting();
+        g.answered(Reply {
+            open: Some(OpenTarget::Resume {
+                id: "0e1b8a08-aaaa".into(),
+            }),
+            ..Reply::default()
+        });
+        assert_eq!(
+            g.request,
+            Some(Request::Open(OpenTarget::Resume {
+                id: "0e1b8a08-aaaa".into()
+            }))
+        );
+        assert_eq!(g.opening.as_deref(), Some("relay-fix"));
+
+        g.asking = true;
+        g.reset();
+        assert!(g.reset_ask && !g.asking);
     }
 
     #[test]

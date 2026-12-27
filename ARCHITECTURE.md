@@ -179,10 +179,14 @@ interactive run to `run::client::run`, the only caller of `tui::run<O: Opener>`.
 time. A page owns its `App`, its controller channels and a link to its session. Every page
 keeps draining its events, so a hidden page stays current, and only the shown page
 redraws. Pages come from an `Opener` (`open(OpenTarget)`, `find(query)` for the greeting's
-list, `ask(message)` for the greeting's agent pane), whose `Link` type must implement
+list, `ask(message)` and `reset_ask()` for the greeting's agent pane), whose `Link` type must implement
 `SessionHandle`, so the tui names no transport. `run/client.rs` implements it as
 `ClientOpener`, whose `Link` is `Owner(OwnerHandle)`, `Guest(SocketClient)` or
-`Relay(RelayClient)`. Dropping a page drops
+`Relay(RelayClient)`. Its `ask` drives the **greeting agent** (`run/greeting.rs`), a small
+tool loop of its own over `llm::Provider` rather than `run_agent`, since it runs before any
+session exists and writes nothing: it searches and inspects the catalog, then ends each round
+with `open` or with `ask`, whose candidates the greeting shows as suggestions. Its
+conversation ends on `open` and on every showing of the greeting. Dropping a page drops
 its link: an owner page's lease closes and its session ends, a guest page only detaches.
 A page whose session ends closes, and the TUI exits when the last one does.
 
@@ -394,7 +398,8 @@ and records a marker only once it succeeds.
 
 `coding::catalog` reads the store for every session list: `recent` (top-level sessions,
 newest first, optionally one project's) and `search` (fuzzy metadata match, then FTS
-transcript fallback). Its consumers are the greeting page (`run/client.rs`), `nudge --list`
+transcript fallback). Its consumers are the greeting page (`run/client.rs`) and its agent
+(`run/greeting.rs`), `nudge --list`
 (`sessions.rs`), the `/connect-peer` picker (the broker's lister, wired in `run/mod.rs`) and
 the `InspectSession` tool. The matching and ranking rules are in
 [docs/sessions.md](docs/sessions.md).

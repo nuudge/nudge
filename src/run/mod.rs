@@ -1,5 +1,6 @@
 pub mod client;
 mod daemon;
+mod greeting;
 mod local_peer;
 mod login_env;
 mod owned;

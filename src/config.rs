@@ -7,6 +7,7 @@ use crate::run::MAX_ITERATIONS;
 
 // Only for configs lacking NUDGE_MODEL; the template sets it explicitly.
 const FALLBACK_MODEL: &str = "claude-fable-5";
+const GREETING_MODEL: &str = "claude-haiku-5-5";
 
 /// Precedence: shell env > project `.env` > `config.env` in the nudge home (dotenvy never
 /// overrides a set var), so `NUDGE_HOME` itself comes from the shell or a project `.env`.
@@ -90,6 +91,10 @@ impl Config {
 /// A free function so the keyless guest `--attach` path resolves it identically.
 pub fn default_model() -> String {
     nonempty_var("NUDGE_MODEL").unwrap_or_else(|| FALLBACK_MODEL.into())
+}
+
+pub fn greeting_model() -> String {
+    nonempty_var("NUDGE_GREETING_MODEL").unwrap_or_else(|| GREETING_MODEL.into())
 }
 
 /// CLI flag > `NUDGE_THINKING` > "summarized".

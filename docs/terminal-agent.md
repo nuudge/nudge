@@ -141,9 +141,15 @@ the highlighted border takes your typing; `Tab` moves between them.
   (`PgUp` `PgDn`, `Ctrl-P` `Ctrl-N`, the wheel) move, `Enter` opens, `Esc` clears the
   filter and, on an empty one, goes back to the session you came from. Opening a session
   works as [`--resume`](#sessions--resuming) does.
-- **Ask** takes a message describing a session, for an agent that finds it. The agent
-  isn't built yet: sending a message answers "The greeting agent is not available yet."
-  `Enter` sends, `Esc` clears the message.
+- **Ask** takes a message describing a session, such as "the relay reconnect fix", for an
+  agent that finds it. The agent searches and inspects your sessions, then opens the one
+  you mean or, when it isn't sure, asks: up to three candidates replace the list as
+  **Suggested**, each noted with why it may be the one. `Enter` there opens the selected
+  one, and `Esc` brings back the full list. Typing in Ask again answers its question.
+  `Enter` sends, `Esc` clears the message. The agent runs on `claude-haiku-5-5`
+  (`NUDGE_GREETING_MODEL` picks another) with your `ANTHROPIC_API_KEY`, and makes a few
+  model calls per message; the list, its `/` filter and an empty message make none. Each
+  showing of the greeting starts a new conversation.
 
 `Ctrl-C` quits from either pane, as does `Ctrl-D` when the focused pane's input is empty.
 

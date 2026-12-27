@@ -33,10 +33,13 @@ pub struct Listing {
     pub note: Option<String>,
 }
 
-// The greeting agent's answer to one message. Phase 5 adds the agent's `ask` candidates
-// (shown in the catalog as suggested) and its `open` action.
+// The greeting agent's answer to one message: what it says, the sessions it suggests (each
+// noted with why), or the session it opens.
+#[derive(Default)]
 pub struct Reply {
     pub message: String,
+    pub candidates: Vec<Listing>,
+    pub open: Option<OpenTarget>,
 }
 
 // How the TUI reaches sessions. The front-end names no transport, so the link type is
@@ -48,6 +51,8 @@ pub trait Opener {
     fn find(&self, query: &str) -> impl Future<Output = Result<(Vec<Listing>, usize)>> + 'static;
     // The greeting's agent pane: one user message, one reply.
     fn ask(&self, message: String) -> impl Future<Output = Result<Reply>>;
+    // Drops the agent's conversation; the next message starts a new one.
+    fn reset_ask(&self);
 }
 
 // Dropping a page drops its link, so an owner page's lease closes and its session ends,
@@ -253,6 +258,19 @@ impl<L: SessionHandle> Workspace<L> {
                 self.quit = true;
                 None
             }
+        }
+    }
+
+    // A reply that lands after the user left the greeting is dropped: its open would pull
+    // them off their page, and its suggestions would be stale by the next showing.
+    pub(super) fn answered(&mut self, reply: Result<Reply>) {
+        self.greeting.asking = false;
+        if self.active.is_some() {
+            return;
+        }
+        match reply {
+            Ok(reply) => self.greeting.answered(reply),
+            Err(e) => self.greeting.error = Some(format!("{e:#}")),
         }
     }
 
@@ -548,6 +566,31 @@ pub(super) mod tests {
         let (a_dropped, b_dropped) = (a.dropped.clone(), b.dropped.clone());
         drop(ws);
         assert!(a_dropped.load(Ordering::SeqCst) && b_dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn an_agent_reply_after_leaving_the_greeting_is_dropped() {
+        let mut ws = workspace();
+        let _a = open(&mut ws, "a");
+        ws.handle_input(ctrl('t'));
+        ws.greeting.asking = true;
+        ws.handle_input(key(KeyCode::Esc, KeyModifiers::NONE));
+        ws.take_request();
+        assert_eq!(ws.active, Some(0), "back on the page");
+        ws.answered(Ok(Reply {
+            open: Some(OpenTarget::Resume { id: "b".into() }),
+            ..Reply::default()
+        }));
+        assert!(!ws.greeting.asking);
+        assert_eq!(ws.take_request(), None, "the late open went nowhere");
+        assert_eq!(ws.active, Some(0));
+
+        ws.handle_input(ctrl('t'));
+        ws.answered(Ok(Reply {
+            open: Some(OpenTarget::Fresh),
+            ..Reply::default()
+        }));
+        assert_eq!(ws.take_request(), Some(Request::Open(OpenTarget::Fresh)));
     }
 
     #[tokio::test]

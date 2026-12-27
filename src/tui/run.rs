@@ -75,6 +75,10 @@ async fn run_loop<O: Opener>(
             Some(Request::Ask(message)) => asking = Some(Box::pin(opener.ask(message))),
             _ => {}
         }
+        if std::mem::take(&mut ws.greeting.reset_ask) {
+            asking = None;
+            opener.reset_ask();
+        }
         if std::mem::take(&mut ws.greeting.refilter) {
             finding = Some(Box::pin(opener.find(&ws.greeting.filter.text)));
         }
@@ -143,13 +147,7 @@ async fn run_loop<O: Opener>(
             }
             reply = settled(&mut asking) => {
                 asking = None;
-                match reply {
-                    Ok(reply) => ws.greeting.answered(reply),
-                    Err(e) => {
-                        ws.greeting.asking = false;
-                        ws.greeting.error = Some(format!("{e:#}"));
-                    }
-                }
+                ws.answered(reply);
                 redraw = ws.active.is_none();
             }
             result = settled(&mut opening) => {
