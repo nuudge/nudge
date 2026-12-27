@@ -49,6 +49,39 @@ graph TD
   transport -. wss .-> relay
 ```
 
+## Module map
+
+Two long-lived tokio tasks in each host process, connected by channels: the **agent task**
+runs the loop and emits typed events (`AssistantText`, `ToolUseStart`, `ToolResult`,
+`PermissionRequest`, …); a **broker task** (the control plane) sits between the loop and the
+front-ends — it buffers the event stream, fans it out to **every attached client** (your
+terminal, your phone, a peer agent — each announces an identity at attach, and the shared
+transcript shows who said what), answers commands, and keeps the loop alive while clients
+come and go. The TUI is a separate client process that renders events and sends user
+messages back over the session socket. Because the loop talks only to the broker, the
+session outlives any one front-end — you can detach and reattach, locally or from another
+machine over the relay — and the agent never touches stdin/stdout directly, so the UI is
+swappable. The same connection works in reverse: a
+session's broker can itself attach to *other agents'* brokers as a client, which is all a
+subagent is.
+
+The code is layered into six main areas with a downward dependency direction — `coding → core
+→ llm`, plus `transport → core`, `tui` on top, and `run/` composing them — so each layer can
+be understood (and swapped) on its own:
+
+| Module | Role |
+|---|---|
+| `src/main.rs`, `src/cli.rs`, `src/run/` | the composition root: CLI parsing, session create/resume, run-mode wiring (TUI client / owned host / daemon / connect), the spawner, and the subagent factory |
+| `src/llm/` | provider-agnostic LLM API: a neutral message model + `Provider` trait, with `AnthropicProvider` owning all Anthropic wire shaping (cache-breakpoint placement, the floating breakpoint, the HTTP calls) |
+| `src/core/` | the generic harness: the turn executor (build request → call provider → dispatch tools → repeat) + a `Backend` trait, the agent↔UI event contract, the multi-client broker that is each session's control plane (session state, commands, MCP control, peer edges, summaries — `core/control/`), the peer system (holding/steering/messaging other agents), and the session mechanism (persistence; resume marks unanswered trailing prompts superseded and closes an interrupted turn with an error `tool_result`) — knows nothing about concrete tools or prompts |
+| `src/coding/` | the coding agent: implements `Backend` — system prompt, project/env context, the tool registry + dispatch + permission classification, the MCP client, file-state tracking, and the sessions: opening the store (with the one-time legacy JSONL import), resolving a session by id, short id or name, and the session catalog and search (`catalog.rs`) |
+| `src/transport/` | lets a front-end drive a session from another process: a small framed wire protocol over a local socket or the relay, with daemon (host) and client ends that implement `SessionHandle` |
+| `src/tui/` | ratatui app, always a client process: the workspace of session pages and the greeting, semantic log entries, collapsed/expanded rendering, permission modal, session replay |
+| support modules | `config.rs` (env and `.env` loading, model and theme settings), `models.rs` (the model list), `sessions.rs` (`--list`, `--log`, `--prune-logs`), `logging.rs` (the tracing process log), `coding/skills/` (`use_skill`), `coding/import.rs` (legacy JSONL import), `core/store.rs` (the SQLite store), `core/reference.rs` (resolving a session or peer by id, short id or name), `core/profile.rs` (per-client rights), `core/identity.rs` (client identity and attribution) |
+
+The `core` loop is generic over both the `Provider` and the `Backend`, so a different model
+backend or a non-coding agent could reuse it untouched.
+
 ## Runtime: the session host, broker, and front-ends
 
 A `SessionHost` owns two long-lived tokio tasks, plus the channels between them:
@@ -130,6 +163,32 @@ graph LR
   `Notice`s are never delivered to agent-kind controllers, and `Quit` is gated to
   human clients. Each `UserMessage` echo carries a `SenderRole` (supervisor,
   supervised or peer) that the broker assigned when the sender attached.
+
+## The coding agent (`coding/`)
+
+`CodingBackend` implements `core::Backend` — the only thing the loop knows about
+tools. It owns:
+
+- **`tools/`** - `Bash`, `Read`, `Edit`, `CreateNew`, `Grep`, `Glob`,
+  `TodoWrite`, `InspectSession`, dispatched by name. Read-only tools (`Read`/`Grep`/`Glob`/
+  `TodoWrite`/`InspectSession`) auto-allow; the rest gate on a per-call permission prompt.
+  The peer tools (`Spawn`, `MessagePeer`, `DismissPeer`, `RespondToPeer`) live in
+  `core/agent/peer_tools.rs`.
+- **`skills/`** - the `use_skill` tool: skill names and descriptions sit in its schema,
+  and a skill's body comes back as a tool result.
+- **`mcp/`** - one lazy catalog of built-in servers and those from layered
+  `.mcp.json` files (`~/.nudge/`, then `/` down to the cwd); nothing connects
+  until `load_tool` or `/mcp load`. The loop's backend and the broker (through
+  the core `McpControl` trait) share one registry, which never holds its lock
+  across a connect or a tool call, so an unload lets an in-flight call finish.
+- **`prompt` / `context`** - assembles the system prompt with fresh env, git,
+  and directory context each turn.
+- **`file_state`** - tracks read files to enforce the read-before-edit
+  invariant.
+
+Outside the backend, `coding` holds the session plumbing: `open_store` with the legacy
+import (`import.rs`) and the catalog (`catalog.rs`), described in
+[Session store and catalog](#session-store-and-catalog).
 
 ## How a front-end reaches the session: `SessionHandle`
 
@@ -359,65 +418,6 @@ Each pairing scope is a distinct room + key mapped daemon-side to a `ClientProfi
 socket (the duplex `ReverseAttach`/`ReverseEvent`/`ReverseCommand` frames, offered at
 attach and invisible to non-offering clients like the phone), and the finished edge is
 handed to the running session through its broker's peer registrar.
-
-## The coding agent (`coding/`)
-
-`CodingBackend` implements `core::Backend` — the only thing the loop knows about
-tools. It owns:
-
-- **`tools/`** - `Bash`, `Read`, `Edit`, `CreateNew`, `Grep`, `Glob`,
-  `TodoWrite`, `InspectSession`, dispatched by name. Read-only tools (`Read`/`Grep`/`Glob`/
-  `TodoWrite`/`InspectSession`) auto-allow; the rest gate on a per-call permission prompt.
-  The peer tools (`Spawn`, `MessagePeer`, `DismissPeer`, `RespondToPeer`) live in
-  `core/agent/peer_tools.rs`.
-- **`skills/`** - the `use_skill` tool: skill names and descriptions sit in its schema,
-  and a skill's body comes back as a tool result.
-- **`mcp/`** - one lazy catalog of built-in servers and those from layered
-  `.mcp.json` files (`~/.nudge/`, then `/` down to the cwd); nothing connects
-  until `load_tool` or `/mcp load`. The loop's backend and the broker (through
-  the core `McpControl` trait) share one registry, which never holds its lock
-  across a connect or a tool call, so an unload lets an in-flight call finish.
-- **`prompt` / `context`** - assembles the system prompt with fresh env, git,
-  and directory context each turn.
-- **`file_state`** - tracks read files to enforce the read-before-edit
-  invariant.
-
-Outside the backend, `coding` holds the session plumbing: `open_store` with the legacy
-import (`import.rs`) and the catalog (`catalog.rs`), described in
-[Session store and catalog](#session-store-and-catalog).
-
-## Module map
-
-Two long-lived tokio tasks in each host process, connected by channels: the **agent task**
-runs the loop and emits typed events (`AssistantText`, `ToolUseStart`, `ToolResult`,
-`PermissionRequest`, …); a **broker task** (the control plane) sits between the loop and the
-front-ends — it buffers the event stream, fans it out to **every attached client** (your
-terminal, your phone, a peer agent — each announces an identity at attach, and the shared
-transcript shows who said what), answers commands, and keeps the loop alive while clients
-come and go. The TUI is a separate client process that renders events and sends user
-messages back over the session socket. Because the loop talks only to the broker, the
-session outlives any one front-end — you can detach and reattach, locally or from another
-machine over the relay — and the agent never touches stdin/stdout directly, so the UI is
-swappable. The same connection works in reverse: a
-session's broker can itself attach to *other agents'* brokers as a client, which is all a
-subagent is.
-
-The code is layered into six main areas with a downward dependency direction — `coding → core
-→ llm`, plus `transport → core`, `tui` on top, and `run/` composing them — so each layer can
-be understood (and swapped) on its own:
-
-| Module | Role |
-|---|---|
-| `src/main.rs`, `src/cli.rs`, `src/run/` | the composition root: CLI parsing, session create/resume, run-mode wiring (TUI client / owned host / daemon / connect), the spawner, and the subagent factory |
-| `src/llm/` | provider-agnostic LLM API: a neutral message model + `Provider` trait, with `AnthropicProvider` owning all Anthropic wire shaping (cache-breakpoint placement, the floating breakpoint, the HTTP calls) |
-| `src/core/` | the generic harness: the turn executor (build request → call provider → dispatch tools → repeat) + a `Backend` trait, the agent↔UI event contract, the multi-client broker that is each session's control plane (session state, commands, MCP control, peer edges, summaries — `core/control/`), the peer system (holding/steering/messaging other agents), and the session mechanism (persistence; resume marks unanswered trailing prompts superseded and closes an interrupted turn with an error `tool_result`) — knows nothing about concrete tools or prompts |
-| `src/coding/` | the coding agent: implements `Backend` — system prompt, project/env context, the tool registry + dispatch + permission classification, the MCP client, file-state tracking, and the sessions: opening the store (with the one-time legacy JSONL import), resolving a session by id, short id or name, and the session catalog and search (`catalog.rs`) |
-| `src/transport/` | lets a front-end drive a session from another process: a small framed wire protocol over a local socket or the relay, with daemon (host) and client ends that implement `SessionHandle` |
-| `src/tui/` | ratatui app, always a client process: the workspace of session pages and the greeting, semantic log entries, collapsed/expanded rendering, permission modal, session replay |
-| support modules | `config.rs` (env and `.env` loading, model and theme settings), `models.rs` (the model list), `sessions.rs` (`--list`, `--log`, `--prune-logs`), `logging.rs` (the tracing process log), `coding/skills/` (`use_skill`), `coding/import.rs` (legacy JSONL import), `core/store.rs` (the SQLite store), `core/reference.rs` (resolving a session or peer by id, short id or name), `core/profile.rs` (per-client rights), `core/identity.rs` (client identity and attribution) |
-
-The `core` loop is generic over both the `Provider` and the `Backend`, so a different model
-backend or a non-coding agent could reuse it untouched.
 
 ## Selected design decisions
 
