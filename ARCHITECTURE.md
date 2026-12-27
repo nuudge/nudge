@@ -72,7 +72,7 @@ graph LR
   subgraph host [SessionHost · one process]
     loop["agent loop · run_agent<br/>OUTER: per user turn<br/>INNER: model + tool calls<br/>until non-tool stop"]
     broker["broker task (control plane)<br/>replay buffer · fan-out<br/>AgentEvent → ControllerEvent<br/>session state · settings commands · summarizer"]
-    session["Session<br/>append-only JSONL log<br/>~/.nudge/projects/&lt;cwd&gt;/"]
+    session["Session<br/>SQLite session store<br/>~/.nudge/nudge.db"]
   end
 
   backend["CodingBackend<br/>tools · permissions · MCP<br/>system prompt + context"]
@@ -367,7 +367,7 @@ swapped) on its own:
 | `src/main.rs`, `src/cli.rs`, `src/run/` | the composition root: CLI parsing, session create/resume, run-mode wiring (TUI client / owned host / daemon / connect), the spawner, and the subagent factory |
 | `src/llm/` | provider-agnostic LLM API: a neutral message model + `Provider` trait, with `AnthropicProvider` owning all Anthropic wire shaping (cache-breakpoint placement, the floating breakpoint, the HTTP calls) |
 | `src/core/` | the generic harness: the turn executor (build request → call provider → dispatch tools → repeat) + a `Backend` trait, the agent↔UI event contract, the multi-client broker that is each session's control plane (session state, commands, MCP control, peer edges, summaries — `core/control/`), the peer system (holding/steering/messaging other agents), and the session mechanism (persistence, resume with strict truncation) — knows nothing about concrete tools or prompts |
-| `src/coding/` | the coding agent: implements `Backend` — system prompt, project/env context, the tool registry + dispatch + permission classification, the MCP client, file-state tracking, and the cwd-keyed session path policy |
+| `src/coding/` | the coding agent: implements `Backend` — system prompt, project/env context, the tool registry + dispatch + permission classification, the MCP client, file-state tracking, and the sessions: opening the store (with the one-time legacy JSONL import), resolving a session by id, short id or name, and the session catalog and search (`catalog.rs`) |
 | `src/transport/` | lets a front-end drive a session from another process: a small framed wire protocol over a local socket, with daemon (host) and client ends behind a `SessionHandle` the TUI is generic over — so the same TUI code runs in-process or attached to a remote host |
 | `src/tui/` | ratatui app: semantic log entries, collapsed/expanded rendering, permission modal, session replay |
 
@@ -386,8 +386,8 @@ backend or a non-coding agent could reuse it untouched.
   model hasn't read would let it silently destroy content.
 - **Crash-safe conversation state.** On API failure mid-turn, the in-memory message vec
   rolls back to the last completed turn so the conversation always stays on a valid
-  alternating-role boundary. The JSONL log is independent and append-only — it's the audit
-  trail, not the API payload.
+  alternating-role boundary. The turn's messages are staged and reach the session store
+  only when the turn completes, so the store never holds a half-finished turn.
 - **Floating cache breakpoint.** Model output never changes once emitted, so each request
   moves a `cache_control` marker to the latest assistant message; the entire stable history
   is then a cache read (~0.1× input price) and only the newest messages pay full price.
