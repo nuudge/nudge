@@ -90,7 +90,8 @@ pub enum AgentEvent {
         cache_write: u64,
         cache_read: u64,
     },
-    // A resumed transcript's size, counted before its first response.
+    // Context size with no usage line: a resumed transcript before its first response, or
+    // a check-in decision.
     ContextTokens {
         tokens: u64,
     },
