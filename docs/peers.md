@@ -48,10 +48,14 @@ and the target reports to it when it stalls.
 If the target has ended, nudge resumes it in the background, in its own directory with
 its own `.mcp.json` and skills, and your session becomes its supervisor. It keeps running
 only while someone answers its prompts: once your session disconnects and nobody returns
-within 60 seconds, it stops and is marked ended again. Its output goes to `~/.nudge/run/<session-id>.log` (logs older than 7 days
-are deleted). Each start appends to it after a `--- started <time> ---` line, so earlier
+within 60 seconds, it stops and is marked ended again. Its output goes to its process log,
+`~/.nudge/run/<session-id>.log`, which every session has and `nudge --log <id|name>`
+prints. Each start appends to it after a `--- started <time> ---` line, so earlier
 runs stay readable, and if it fails to start you get the end of this run's output in the
-error.
+error. Logs aren't deleted automatically: a log over 10 MB is trimmed in place to its last
+5 MB, nudge warns at startup once all logs pass 200 MB, and `nudge --prune-logs
+[--older-than <age>]` deletes the logs of sessions that aren't running and haven't written
+for that long (default 14 days).
 
 The rest of this page covers peers on other machines, which connect over the relay.
 
@@ -136,11 +140,13 @@ driving their own sessions throughout.
 - **Messages land at turn boundaries.** If your agent is mid-task when a peer message
   arrives, it queues and is handled as the next turn — expect a delay, not a loss.
 - **Permissions stay local while someone can answer them.** While you're attached, a
-  peer never approves (or even sees) your tool prompts, can't end your session, and
-  can't run its session commands. A session with no one attached, like a headless
+  peer never approves (or even sees) your tool prompts and can't end your session. A
+  session with no one attached, like a headless
   `--daemon --peer`, is supervised by its first dialer, which approves its prompts —
-  hand the code to people you trust accordingly. The session you dial can run commands
-  like `/model` on yours, unless you supervise it.
+  hand the code to people you trust accordingly.
+- **Commands go one way.** You can't run session commands on the session you dial. It can
+  run any command except `/auto` and `/yolo` on yours (say, `/model`), unless you
+  supervise it, in which case it can run none.
 - **Disconnects are reaped, not repaired.** If the peer exits or the link drops you get
   `[peer <name>] disconnected` and the roster updates. There's no auto-reconnect yet:
   re-run `/connect-peer` with the same code (it stays valid until the target daemon

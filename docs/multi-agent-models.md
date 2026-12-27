@@ -23,9 +23,9 @@ differ on almost every axis:
 |  | 1. Subagent | 2. Peer |
 | --- | --- | --- |
 | Created by | `Spawn` — one side creates the other | `/connect-peer` — two existing sessions consent |
-| Edge type | supervised (trust-by-wiring, direction of creation) | unsupervised, both directions |
-| Lifecycle | parent owns the child's `SessionHost`; dismissal ends it | independent lifetimes; disconnect ≠ death |
-| Permission flow | check-ins steered by the parent; escalation up the tree | each agent's **own human** gates it — no cross-agent authority |
+| Edge type | supervised (trust-by-wiring, direction of creation) | unsupervised, both directions — unless the target has no answerer, in which case the first dialer supervises it |
+| Lifecycle | the child is its own process, started by the spawner; it outlives the parent, exits 60 s after losing its last answerer, and can be revived | independent lifetimes; disconnect ≠ death |
+| Permission flow | check-ins steered by the parent; escalation up the tree | each agent's **own human** gates it — no cross-agent authority, unless the target has no answerer, in which case the first dialer supervises it |
 | Human contact | only via the parent — mediated, by design | each peer already has its own human driver |
 | Economics | **buy the conclusion, not the context** | **buy the context, not the conclusion** |
 | Exists today? | yes (the `Spawn` tool, `docs/subagents.md`) | yes (`/connect-peer` over a duplex relay edge, `docs/peers.md`) |
@@ -79,7 +79,8 @@ peer has its own human.
 2. **May a human ever attach directly to a subagent?** The machinery nearly allows it (a
    child has a broker; pairing to it is conceivable). It would break the mediation contract
    and invite micromanaging the thing you delegated — but it might be the honest answer for
-   debugging ("wtf did that subagent just do" — though the session DB may serve that better).
+   debugging ("wtf did that subagent just do"). The `Ctrl-P` activity panels and the
+   `InspectSession` tool already answer much of that without attaching.
 3. **What does "buying context" mean mechanically for peers?** Consulting via
    `MessagePeer` is conversation; is that enough, or do peers eventually need a richer
    exchange (transcript excerpts, file-state summaries, capability discovery across the
@@ -87,7 +88,7 @@ peer has its own human.
 4. **Supervision cycles among headless sessions.** Supervision is granted, not only created
    by spawning, so sessions with no human in them could supervise each other in a ring
    (A supervises B, B supervises C, C supervises A), approving each other's tool calls
-   with no human in the loop. Only one edge per session pair is kept (#112), which rules
+   with no human in the loop. Only one edge per session pair is kept (PR [#112](https://github.com/nuudge/nudge/pull/112)), which rules
    out a two-session cycle; longer rings are possible if every member is headless. Should
    the broker refuse a grant that would close a cycle?
 5. **Peer-edge policy.** Model-2 edges carry `UserMessage` both ways between autonomous
@@ -113,8 +114,9 @@ peer has its own human.
 - **Peer activity visibility**: an unsupervised peer's activity (tool calls, narration,
   permission prompts) stays entirely in its own session — only MessagePeer turns, errors,
   and lifecycle cross the edge. Watching a peer = attaching to *its* session with a
-  watch-only code. Supervised children remain narrated (clipped) — the parent's only live
-  view until question 2 is settled.
+  watch-only code. Supervised children remain narrated (clipped) to the parent; you see a
+  child's full activity in its `Ctrl-P` panel, backfilled from its transcript when it is
+  revived, and `InspectSession` reads an ended child's transcript and process log.
 
 ## Related
 

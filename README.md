@@ -28,9 +28,9 @@ different direction.
 <table align="center">
   <tr>
     <td width="50%" align="center" valign="top">
-      <img src="docs/assets/tui_screenshot_basic.png" alt="the nudge TUI overview: the header shows model, git branch, cwd, and session id; a per-turn line shows token usage (input, output, cache read/write); tool calls render as collapsed action groups">
+      <img src="docs/assets/tui_screenshot_basic.png" alt="the nudge TUI overview: a header line above the conversation; a per-turn line shows token usage (input, output, cache read/write); tool calls render as collapsed action groups">
       <br>
-      <em>On your laptop — the TUI: model, branch, cwd, and session id in the header; per-turn token usage; collapsed tool-call groups.</em>
+      <em>On your laptop — the TUI: session and model in the header; per-turn token usage; collapsed tool-call groups.</em>
     </td>
     <td width="50%" align="center" valign="top">
       <img src="docs/assets/phone_basic.png" alt="the nudge Android app: waiting to attach before pairing, then attached and streaming the same live conversation as the terminal">
@@ -137,7 +137,7 @@ graph LR
 
 The design test behind all of it: if you can't tell whether a human or an agent is on the
 other end of a connection — and nothing behaves differently — the design is right. The full
-write-up is [Symmetric communications](docs/symmetric-communication.md); the story of how it
+write-up is [Symmetric agent communications](docs/symmetric-communication.md); the story of how it
 emerged from a bug is
 [on the blog](https://blog.nuudge.workers.dev/an-agent-is-just-another-client/).
 
@@ -162,8 +162,9 @@ persistence, permission gating. No 50-layer call stack to trace at 2am; just rea
 easy to see when and where it decides to `rm -rf` your weekend.
 
 It keeps the key numbers upfront — token consumption on every turn (input, output, cache
-read, cache write), plus the model, git branch, cwd, and session id in the header; thinking
-is shown (truncated) and expandable. It speaks MCP and packages reusable expertise as
+read, cache write), the session and model in the header, and the directory, git branch and
+context use on a session card a keypress away; thinking is shown (truncated) and expandable.
+It speaks MCP and packages reusable expertise as
 skills. → [Terminal agent](docs/terminal-agent.md), [MCP servers](docs/mcp.md),
 [Skills](docs/skills.md)
 
@@ -200,7 +201,7 @@ search off if your organization relies on those.
 
 Requires an Anthropic API key.
 
-Install with Homebrew (macOS & Linux x86-64) and run:
+Install with Homebrew (macOS on Apple Silicon, Linux x86-64) and run:
 
 ```bash
 brew install nuudge/tap/nudge      # if brew says "untrusted tap": brew trust nuudge/tap
@@ -262,13 +263,16 @@ nudge is built in public; the design story reads best in order:
    — case study: two peer agents porting a dev environment across machines and operating systems.
 
 The canonical design doc is
-[Symmetric communications](docs/symmetric-communication.md); the internals are in
+[Symmetric agent communications](docs/symmetric-communication.md); the internals are in
 [Architecture](ARCHITECTURE.md).
 
 ## Documentation
 
 - **[Getting started](docs/getting-started.md)** — install and configure the agent.
-- **[Terminal agent](docs/terminal-agent.md)** — CLI, TUI controls, slash commands, sessions.
+- **[Terminal agent](docs/terminal-agent.md)** — CLI, TUI controls, slash commands, the
+  greeting page and resume.
+- **[Sessions: catalog and search](docs/sessions.md)** — where sessions are stored, what the
+  catalog lists, and how search matches.
 - **[Remote control & relay](docs/remote-and-relay.md)** — detach, phone handoff, co-op,
   self-hosting a relay.
 - **[Mobile app](docs/mobile-app.md)** — the Android client.

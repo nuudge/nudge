@@ -22,8 +22,9 @@ impl Thinking {
 
 /// A Claude-Code-style coding agent for your terminal.
 ///
-/// With no mode flag it runs an interactive TUI in-process; /background then dials
-/// the relay from $NUDGE_RELAY and shows a QR for a phone to attach. `--daemon` hosts
+/// With no mode flag it opens a greeting page to start or open a session; each session
+/// runs in its own process, started by a background spawner. In a session, /background
+/// dials the relay from $NUDGE_RELAY and shows a QR for a phone to attach. `--daemon` hosts
 /// the session headless on its local session socket and over that relay, or only on the
 /// socket with `--local`. `--attach` opens a TUI on a remote session by pairing code.
 /// `--connect` makes another session a peer of this one at startup.

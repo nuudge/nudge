@@ -6,7 +6,7 @@ on its own — everything else (relay, phone, subagents) just removes your remai
 excuses.
 
 <p align="center">
-  <img src="assets/tui_screenshot_basic.png" alt="the nudge TUI overview: the header shows model, git branch, cwd, and session id; a per-turn line shows token usage (input, output, cache read/write); tool calls render as collapsed action groups" width="800">
+  <img src="assets/tui_screenshot_basic.png" alt="the nudge TUI overview: a header line above the conversation; a per-turn line shows token usage (input, output, cache read/write); tool calls render as collapsed action groups" width="800">
   <br>
   <em>Key info upfront: the header, per-turn token usage, and collapsed tool-call groups.</em>
 </p>
@@ -20,11 +20,17 @@ asks how to proceed).
 ## Tool surface
 
 `Bash`, `Read`, `Edit` (modify + append modes), `CreateNew`, `Grep` (structured ripgrep),
-`Glob`, `TodoWrite`. Tool names and field shapes are wire-compatible with Claude Code where
-they overlap, so your muscle memory transfers — only the bill changes.
+`Glob`, `TodoWrite`, and `InspectSession`, which lists, searches and reads past sessions
+(see [Sessions](sessions.md)). Tool names and field shapes are wire-compatible with Claude
+Code where they overlap, so your muscle memory transfers — only the bill changes.
+
+Anthropic's server-side `web_search` and `web_fetch` tools run inside the API call; see
+[the README](../README.md#a-from-scratch-agent-underneath) for cost, limits and
+`NUDGE_WEB_SEARCH=off`. `Spawn` and the peer tools are covered in [Subagents](subagents.md),
+`use_skill` in [Skills](skills.md), and `load_tool` and MCP tools in [MCP servers](mcp.md).
 
 Shell-executing and file-mutating tools prompt before running in normal mode; auto mode
-refuses them and yolo mode runs them unprompted (see [Session modes](../README.md#session-modes)).
+refuses them and yolo mode runs them unprompted (see [Session modes](subagents.md#session-modes)).
 Read-only tools auto-allow.
 See [Security](security.md) for the full permission model and the `Edit`/`CreateNew`
 design.
@@ -34,7 +40,15 @@ design.
 The TUI keeps key information upfront so you always know what the agent is doing and what
 it's costing you.
 
-- **Header** — session id, cwd, git branch, model, and platform, all in the title bar.
+- **Header** — an `owner` or `guest` badge, `AUTO` / `YOLO` badges when those modes are
+  on, then `nudge · <session name, or id if unnamed> · <model>`.
+- **Session card** — `Ctrl-S` opens it over the log: name, id, your role and the mode; the
+  model, thinking display and context use; the directory, git branch and platform; and
+  connected peers.
+- **Status row** — just above the input box: a context-usage pill (a bar and the percentage
+  of the model's window used, or the token count when the window is unknown), any activity,
+  and right-aligned pills for `thinking: <mode>`, `expanded` (after `Ctrl-O`), and, in a
+  guest TUI, `guest: leaving keeps the session running`.
 - **Per-turn token consumption** — input, output, cache read, and cache write shown on
   every turn, so you know what you're spending.
 - **Collapsed-by-default actions** — each tool call is one compact group with a live
@@ -50,21 +64,30 @@ it's costing you.
 nudge [OPTIONS]
 
 OPTIONS:
-    --resume <ref>       Resume a session by id, short id, or name (this directory),
-                         from any directory; the id is shown in the TUI title bar
-    --list               List this project's saved sessions (name, id, branch, state,
-                         turns, last used, subagents), most-recent-first, then exit
-    --thinking <mode>    Thinking display: summarized (default) or omitted
-    --daemon             Run the session headless (no TUI) on its local socket and
-                         over $NUDGE_RELAY, which must be set unless --local is given
-    --local              (--daemon) Serve only the local socket; open no relay legs
-    --attach <code>      Attach a TUI to a remote session by the pairing code from its
-                         host's QR
-    --connect <target>   At startup, make another session a peer of this one (an id,
-                         name, or pairing code, as with /connect-peer)
-    --watch, --peer      (--daemon) Also mint a watch-only / agent-peer pairing code
-    --spawner-stop       Stop the background spawner; running sessions keep running
-    -h, --help           Show help
+    --resume <id-or-name>   Resume a session by id, short id, or name (this directory),
+                            from any directory; the id is on the session card (Ctrl-S)
+    --list                  List this project's saved sessions (name, id, branch, state,
+                            turns, last used, subagents), most-recent-first, then exit
+    --thinking <mode>       Thinking display: summarized (default) or omitted
+    --print-prompt          Print the system prompt, tool schemas and their token cost,
+                            then exit
+    --daemon                Run the session headless (no TUI) on its local socket and
+                            over $NUDGE_RELAY, which must be set unless --local is given
+    --attach <pairing-code> Attach a TUI to a remote session by the pairing code from its
+                            host's QR
+    --connect <id|name|pairing-code>
+                            At startup, make another session a peer of this one (as with
+                            /connect-peer)
+    --watch, --peer         (--daemon) Also mint a watch-only / agent-peer pairing code
+    --local                 (--daemon) Serve only the local socket; open no relay legs
+    --prune-logs            Delete the logs of sessions that aren't running and haven't
+                            written for --older-than, then exit
+    --older-than <age>      (--prune-logs) Minimum log age, e.g. 7d or 12h (default 14d;
+                            0d takes them all)
+    --log <id|name>         Print the current run's log of a session, then exit
+    --spawner-stop          Stop the background spawner; running sessions keep running
+    -h, --help              Show help
+    -V, --version           Show the version
 ```
 
 Every session runs in a process of its own, started by the spawner, a background process
@@ -97,7 +120,7 @@ the highlighted border takes your typing; `Tab` moves between them.
 `Ctrl-C` quits from either pane, as does `Ctrl-D` when the focused pane's input is empty.
 
 One TUI can hold several sessions. `Ctrl-T` or `/sessions` shows the greeting again without
-leaving the current session, and `Esc` there goes back to it. A session opened from there is
+leaving the current session, and `Esc` or `Ctrl-T` there goes back to it. A session opened from there is
 added beside the others, which keep running and stay current while hidden; picking one
 that is already open shows it. Quitting closes them all: sessions this TUI started end, and
 ones it joined as a guest keep running. `--resume`, `--attach`, `--connect` and `--thinking`
@@ -152,6 +175,7 @@ uses vim's, and the rows below note the other differences.
 | mouse wheel / `PgUp` `PgDn` | — | `PgUp` `PgDn` scroll the session card if open, else the focused subagent panel if open, else the log; the wheel scrolls whichever is under the pointer |
 | `Home` / `End` | — | jump to the top / resume following the tail (vim: start / end of line; `PgUp` / `PgDn` still scroll the log) |
 | `Ctrl-O` | — | expand / collapse tool results and thinking |
+| `Ctrl-S` | — | show / hide the [session card](#what-shows-on-screen); `Alt-↑` `Alt-↓` scroll it a row at a time, `Esc` closes (vim: in normal mode) |
 | `Ctrl-G` / `Ctrl-Shift-G` | `/view` | open the conversation in your editor — see [Copying text](#copying-text) |
 | `Ctrl-P` | — | show / hide the subagent activity panels; `Tab` focuses the next (vim: in normal mode), `Alt-↑` `Alt-↓` scroll the focused one a row at a time, `Esc` closes — see [Subagents](subagents.md) |
 | `y` / `n`, `Esc` or `Enter` | — | allow / deny the pending tool call; `Enter` denies (the prompt replaces the input box; `↑` `↓` `PgUp` `PgDn` and the mouse wheel scroll its detail) |
@@ -161,11 +185,11 @@ uses vim's, and the rows below note the other differences.
 | — | `/session-rename [name]` | rename the session; bare, the agent derives a name (git branch + short id in a repo, else an LLM-suggested summary) |
 | — | `/peers` | list connected peer agents and spawned subagents |
 | — | `/connect-peer [id\|name\|code]` | connect a peer: a local session by id, short id or name, a remote one by pairing code; bare, pick one of this directory's other sessions (`↑` `↓`, `Enter` / `Esc`) — see [Peer agents](peers.md) |
-| — | `/auto` | toggle auto mode, for stepping away: work is delegated to a supervised subagent and nothing waits on you — see [Session modes](../README.md#session-modes) |
-| — | `/yolo` | toggle yolo mode, for when you're present and want speed: your agent's own calls stop asking, and it's told to delegate larger work — see [Session modes](../README.md#session-modes) |
+| — | `/auto` | toggle auto mode, for stepping away: work is delegated to a supervised subagent and nothing waits on you — see [Session modes](subagents.md#session-modes) |
+| — | `/yolo` | toggle yolo mode, for when you're present and want speed: your agent's own calls stop asking, and it's told to delegate larger work — see [Session modes](subagents.md#session-modes) |
 | — | `/background` (alias `/bg`) | detach and run the agent headless; with `NUDGE_RELAY` set, also shows a pairing QR. While backgrounded: `Enter` returns to the foreground, `w` cycles full-access → watch-only → agent-peer, `Ctrl-C` quits |
 | — | `/vim` | switch the input box between vim and standard mode in this terminal; the choice is remembered for new and resumed sessions — see [Vim input mode](#vim-input-mode) |
-| `Ctrl-T` | `/sessions` | show the [greeting page](#the-greeting-page) to start or open another session; this one stays open, `Tab` there moves between its panes, and `Esc` returns here |
+| `Ctrl-T` | `/sessions` | show the [greeting page](#the-greeting-page) to start or open another session; this one stays open, `Tab` there moves between its panes, and `Esc` or `Ctrl-T` returns here |
 | — | `/help` | list the slash commands and keys in a popup; `Esc` closes it |
 | `Ctrl-C` (or `Ctrl-D` on empty input) | — | quit (every open session); `Ctrl-C` works from anywhere, including an open prompt or picker. Typing `exit` and `Enter` also quits |
 

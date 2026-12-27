@@ -115,7 +115,7 @@ pub(super) fn permission_summary(name: &str, input: &Value) -> String {
         }
         DISMISS_PEER => {
             let peer = input.get("peer").and_then(Value::as_str).unwrap_or("?");
-            format!("dismiss subagent {peer} (it exits a minute later; log persists)")
+            format!("dismiss subagent {peer} (it exits a minute later; transcript persists)")
         }
         _ => summary(name, input),
     }
@@ -230,7 +230,7 @@ pub(super) fn schemas(peers: &PeerSet, factory: &Option<PeerFactory>, auto: bool
             "name": DISMISS_PEER,
             "description": "Let go of a subagent you spawned. With no one left to \
                 supervise it, it exits about a minute later (any in-flight work stops); \
-                its session log persists on disk, and Spawn with 'revive' reclaims it. \
+                its transcript persists on disk, and Spawn with 'revive' reclaims it. \
                 Use it when the subagent's task is done and you no longer need it, or \
                 when it is stuck beyond redirection. Only subagents you spawned can be \
                 dismissed.",
@@ -412,7 +412,7 @@ pub(super) async fn execute(
             }
             peers.remove(id);
             Ok(format!(
-                "dismissed {peer}; it exits within a minute unless revived (the session log persists on disk)"
+                "dismissed {peer}; it exits within a minute unless revived (the transcript persists on disk)"
             ))
         }
         _ => {

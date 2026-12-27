@@ -1,23 +1,27 @@
 # Architecture
 
 `nudge` is a from-scratch coding agent in Rust — the loop, the tool-use protocol,
-and the wire protocol all hand-rolled, no agent SDK underneath. It's organized as strict
-dependency layers: every arrow points **down**, and no lower layer ever names a
-higher one. The agent loop (`core`) is UI- and tool-agnostic; the concrete
-coding behavior (`coding`) and the wire protocol (`transport`) are both built on
-top of it, and the front-end (`tui`) is generic over how it reaches a session.
+and the wire protocol all hand-rolled, no agent SDK underneath. It's organized in
+dependency layers. The bottom two are strict: `llm` names nothing in the crate, and
+`core` names only `llm` (outside its tests). The agent loop (`core`) is UI- and
+tool-agnostic; the concrete coding behavior (`coding`) and the wire protocol
+(`transport`) are both built on top of it, and the front-end (`tui`) is generic over
+how it reaches a session. Above `core` a few edges cross sideways: `tui` uses
+`coding`'s tool display rules and `config`'s theme mode, `coding` reads process logs
+through `logging`, and `config` takes its iteration cap from `run`.
 
 ## Layered module dependencies
 
 ```mermaid
 graph TD
-  main["main.rs<br/>composition root · CLI (clap)<br/>wires everything, picks run mode"]
+  main["main.rs + run/<br/>composition root · CLI (clap)<br/>wires everything, picks run mode<br/>spawner · TUI client · hosts"]
 
-  tui["tui/<br/>ratatui + crossterm front-end<br/>generic over SessionHandle"]
+  tui["tui/<br/>ratatui + crossterm front-end<br/>generic over Opener / SessionHandle"]
   transport["transport/<br/>wire protocol · daemon · client<br/>encryption · pairing (QR)"]
-  coding["coding/<br/>CodingBackend · tools · mcp<br/>prompt · context · file_state"]
-  core["core/<br/>agent loop · SessionHost/broker<br/>session log · event types · traits"]
+  coding["coding/<br/>CodingBackend · tools · mcp<br/>prompt · context · file_state · catalog"]
+  core["core/<br/>agent loop · SessionHost/broker<br/>session + SQLite store · event types · traits"]
   llm["llm/<br/>Provider trait<br/>AnthropicProvider · Message model"]
+  support["config · logging<br/>(support modules)"]
 
   main --> tui
   main --> transport
@@ -25,9 +29,13 @@ graph TD
   main --> core
 
   tui --> core
+  tui --> coding
+  tui --> support
   transport --> core
   coding --> core
   coding --> llm
+  coding --> support
+  support -. "config: MAX_ITERATIONS" .-> main
   core --> llm
 
   subgraph external [external processes]
@@ -86,8 +94,8 @@ graph LR
   broker -->|"user messages, Quit, check-ins, alerts"| loop
   broker -->|"SessionMeta: model, mode (watch)"| loop
 
-  subgraph fe [front-end · same or remote process]
-    controller["Controller<br/>events: Receiver&lt;ControllerEvent&gt;<br/>ui_tx: Sender&lt;UiEvent&gt;"]
+  subgraph fe [front-end · a separate client process]
+    controller["Controller<br/>events: mpsc::UnboundedReceiver&lt;ControllerEvent&gt;<br/>ui_tx: Sender&lt;UiEvent&gt;"]
     ui["tui::run (ratatui)"]
   end
 
@@ -125,32 +133,33 @@ graph LR
 
 ## How a front-end reaches the session: `SessionHandle`
 
-`tui::run` is generic over the `SessionHandle` trait, so the front-end code is
-byte-for-byte identical whether it drives the loop in-process or across a wire. It holds a
+Every TUI is a client process of a host the spawner starts: `main.rs` hands every
+interactive run to `run::client::run`, the only caller of `tui::run<O: Opener>`. The TUI holds a
 **workspace** (`tui/workspace.rs`): session pages and the greeting page, one shown at a
 time. A page owns its `App`, its controller channels and a link to its session. Every page
 keeps draining its events, so a hidden page stays current, and only the shown page
 redraws. Pages come from an `Opener` (`open(OpenTarget)`, `find(query)` for the greeting's
-list), which `run/client.rs` implements, so the tui names no transport: its `Link` is
-`Owner(OwnerHandle)`, `Guest(SocketClient)` or `Relay(RelayClient)`. Dropping a page drops
+list, `ask(message)` for the greeting's agent pane), whose `Link` type must implement
+`SessionHandle`, so the tui names no transport. `run/client.rs` implements it as
+`ClientOpener`, whose `Link` is `Owner(OwnerHandle)`, `Guest(SocketClient)` or
+`Relay(RelayClient)`. Dropping a page drops
 its link: an owner page's lease closes and its session ends, a guest page only detaches.
 A page whose session ends closes, and the TUI exits when the last one does.
 
 ```mermaid
 graph TD
-  tuirun["tui::run&lt;H: SessionHandle&gt;"]
+  tuirun["tui::run&lt;O: Opener&gt;"]
 
-  tuirun --> sh{SessionHandle}
+  tuirun --> link{"ClientOpener's Link: SessionHandle"}
 
-  sh --> inproc["SessionHost / BrokerHandle<br/>direct channels to broker"]
-  sh --> owner["OwnerHandle<br/>(plain nudge)<br/>socket attach + owner lease"]
-  sh --> sock["SocketClient<br/>(--resume of a running session)<br/>local session socket"]
-  sh --> relayc["RelayClient<br/>(--attach pairing-code)<br/>E2E-encrypted WebSocket"]
+  link --> owner["OwnerHandle<br/>(plain nudge)<br/>socket attach + owner lease"]
+  link --> sock["SocketClient<br/>(--resume of a running session)<br/>local session socket"]
+  link --> relayc["RelayClient<br/>(--attach pairing-code)<br/>E2E-encrypted WebSocket"]
 
   owner -. "newline-JSON frames" .-> daemon
   sock -. "newline-JSON frames" .-> daemon["session socket<br/>(every host)"]
   relayc -. "sealed Ws frames" .-> relaybox["relay binary"]
-  relaybox -. "sealed Ws frames" .-> daemonr["transport relay daemon<br/>(--daemon / $NUDGE_RELAY)"]
+  relaybox -. "sealed Ws frames" .-> daemonr["transport relay daemon<br/>(--daemon / $NUDGE_RELAY,<br/>or an owned host after /background)"]
   daemon --> brokerd["broker_handle()"]
   daemonr --> brokerd
 ```
@@ -160,7 +169,7 @@ The `SessionHandle` trait exposes three operations:
 - **`attach`** — bind a front-end; every attach is admitted and starts with a full
   replay. `None` means the transport or broker is gone.
 - **`attach_force`** — same as `attach` today; an inert seam for a future
-  local-TUI reclaim policy, called by `tui::run` on foreground.
+  local-TUI reclaim policy, called by the workspace when a page is foregrounded.
 - **`detach`** — release the front-end without ending the session (`/background`);
   the loop keeps running headless and buffers events for the next `attach`.
 
@@ -204,7 +213,7 @@ waits for the slot, gets `started: false`, and dials second. The spawner holds n
 session state and no credentials, so sessions outlive it, and a restarted spawner finds
 them by their sockets.
 
-`EnsureInDir { session, cwd, host }` (protocol 3) is the request a caller with no shell of
+`EnsureInDir { session, cwd, host }` is the request a caller with no shell of
 its own may send, and the one a relayed request will use; raw `Ensure` runs whatever the
 caller names, so it stays on the local socket. The caller names only the session, its
 directory and a `HostMode`: `Owned { thinking, connect }` becomes `--owned --resume <id>`
@@ -285,7 +294,32 @@ the `Spawn` tool to register. A session whose row has `spawned_by` is hosted wit
 factory and with the subagent role note, however it was started. The note names no one:
 the roster marks the spawner edge as "your parent", so a rename can't make them disagree.
 
-## Session logs
+## Session store and catalog
+
+Every session's transcript and metadata live in one SQLite database, `~/.nudge/nudge.db`
+(`core/store.rs`), opened in WAL mode so hosts, clients and the spawner's children read
+while one writes. `SCHEMA_VERSION` guards it: `open` refuses a database written by a newer
+schema, and defaulted columns are added in place. The store is append-only (a resume marks
+unanswered trailing rows `superseded` rather than deleting them), keeps each message's
+`content` byte-exact, and has one writer per session (a second fails on the primary key).
+`core/session.rs` wraps it for the loop: `Session::open` marks an unanswered trailing
+prompt superseded and closes an interrupted tool turn with an error `tool_result`, so the
+transcript is one the Messages API accepts.
+
+Transcript search uses `message_fts`, a contentless FTS5 table. Nothing indexes on append;
+`index_messages` catches the index up from a watermark in batches before each search, so
+rows written by older binaries are covered too. `coding::open_store` (`coding/mod.rs`) runs
+a one-time import of the legacy JSONL sessions under `~/.nudge/projects` (`coding/import.rs`)
+and records a marker only once it succeeds.
+
+`coding::catalog` reads the store for every session list: `recent` (top-level sessions,
+newest first, optionally one project's) and `search` (fuzzy metadata match, then FTS
+transcript fallback). Its consumers are the greeting page (`run/client.rs`), `nudge --list`
+(`sessions.rs`), the `/connect-peer` picker (the broker's lister, wired in `run/mod.rs`) and
+the `InspectSession` tool. The matching and ranking rules are in
+[docs/sessions.md](docs/sessions.md).
+
+## Process logs
 
 Every session host writes one log, `~/.nudge/run/<id>.log`, through `tracing`
 (`src/logging.rs`, installed by `logging::init` once the session id is known). The
@@ -316,6 +350,7 @@ sessions that aren't running.
 | `nudge --attach <pairing-code>`              | Front-end only (`RelayClient`) over the relay; the code carries relay + room + key.               |
 | `nudge [--resume <a>] --connect <target>`    | Modifier on a TUI or `--daemon` run: once the host starts, it issues `/connect-peer <target>` to its own broker, so the dial runs in the background and a failure is a Notice. |
 | `nudge --print-prompt`                       | Standalone one-shot action, then exit.                                                            |
+| `nudge --list` / `--log <id\|name>` / `--prune-logs [--older-than <age>]` | One-shot actions that need no API key or session (`sessions.rs`): list sessions, print a session's current process log, delete logs of sessions that aren't running. |
 | `nudge --spawner-stop`                       | Stops the spawner; running sessions keep running.                                                 |
 
 Each pairing scope is a distinct room + key mapped daemon-side to a `ClientProfile`
@@ -331,8 +366,12 @@ handed to the running session through its broker's peer registrar.
 tools. It owns:
 
 - **`tools/`** - `Bash`, `Read`, `Edit`, `CreateNew`, `Grep`, `Glob`,
-  `TodoWrite`, dispatched by name. Read-only tools (`Read`/`Grep`/`Glob`/
-  `TodoWrite`) auto-allow; the rest gate on a per-call permission prompt.
+  `TodoWrite`, `InspectSession`, dispatched by name. Read-only tools (`Read`/`Grep`/`Glob`/
+  `TodoWrite`/`InspectSession`) auto-allow; the rest gate on a per-call permission prompt.
+  The peer tools (`Spawn`, `MessagePeer`, `DismissPeer`, `RespondToPeer`) live in
+  `core/agent/peer_tools.rs`.
+- **`skills/`** - the `use_skill` tool: skill names and descriptions sit in its schema,
+  and a skill's body comes back as a tool result.
 - **`mcp/`** - one lazy catalog of built-in servers and those from layered
   `.mcp.json` files (`~/.nudge/`, then `/` down to the cwd); nothing connects
   until `load_tool` or `/mcp load`. The loop's backend and the broker (through
@@ -343,33 +382,39 @@ tools. It owns:
 - **`file_state`** - tracks read files to enforce the read-before-edit
   invariant.
 
+Outside the backend, `coding` holds the session plumbing: `open_store` with the legacy
+import (`import.rs`) and the catalog (`catalog.rs`), described in
+[Session store and catalog](#session-store-and-catalog).
+
 ## Module map
 
-Three long-lived tokio tasks connected by channels: the **agent task** runs the loop
-and emits typed events (`AssistantText`, `ToolUseStart`, `ToolResult`, `PermissionRequest`,
-…); a **broker task** (the control plane) sits between the loop and the front-ends — it
-buffers the event stream, fans it out to **every attached client** (your terminal, your
-phone, a peer agent — each announces an identity at attach, and the shared transcript shows
-who said what), answers commands, and keeps the loop alive while clients come and go; the
-**front-end task** (the TUI) renders events and sends user messages back. Because the loop
-talks only to the broker, the session outlives any one front-end — you can detach and
-reattach, locally or from another process over a socket — and the agent never touches
-stdin/stdout directly, so the UI is swappable. The same connection works in reverse: a
+Two long-lived tokio tasks in each host process, connected by channels: the **agent task**
+runs the loop and emits typed events (`AssistantText`, `ToolUseStart`, `ToolResult`,
+`PermissionRequest`, …); a **broker task** (the control plane) sits between the loop and the
+front-ends — it buffers the event stream, fans it out to **every attached client** (your
+terminal, your phone, a peer agent — each announces an identity at attach, and the shared
+transcript shows who said what), answers commands, and keeps the loop alive while clients
+come and go. The TUI is a separate client process that renders events and sends user
+messages back over the session socket. Because the loop talks only to the broker, the
+session outlives any one front-end — you can detach and reattach, locally or from another
+machine over the relay — and the agent never touches stdin/stdout directly, so the UI is
+swappable. The same connection works in reverse: a
 session's broker can itself attach to *other agents'* brokers as a client, which is all a
 subagent is.
 
-The code is layered into five modules with a downward dependency direction — `coding → core
-→ llm`, plus `transport → core` and `tui` on top — so each layer can be understood (and
-swapped) on its own:
+The code is layered into six main areas with a downward dependency direction — `coding → core
+→ llm`, plus `transport → core`, `tui` on top, and `run/` composing them — so each layer can
+be understood (and swapped) on its own:
 
 | Module | Role |
 |---|---|
 | `src/main.rs`, `src/cli.rs`, `src/run/` | the composition root: CLI parsing, session create/resume, run-mode wiring (TUI client / owned host / daemon / connect), the spawner, and the subagent factory |
 | `src/llm/` | provider-agnostic LLM API: a neutral message model + `Provider` trait, with `AnthropicProvider` owning all Anthropic wire shaping (cache-breakpoint placement, the floating breakpoint, the HTTP calls) |
-| `src/core/` | the generic harness: the turn executor (build request → call provider → dispatch tools → repeat) + a `Backend` trait, the agent↔UI event contract, the multi-client broker that is each session's control plane (session state, commands, MCP control, peer edges, summaries — `core/control/`), the peer system (holding/steering/messaging other agents), and the session mechanism (persistence, resume with strict truncation) — knows nothing about concrete tools or prompts |
+| `src/core/` | the generic harness: the turn executor (build request → call provider → dispatch tools → repeat) + a `Backend` trait, the agent↔UI event contract, the multi-client broker that is each session's control plane (session state, commands, MCP control, peer edges, summaries — `core/control/`), the peer system (holding/steering/messaging other agents), and the session mechanism (persistence; resume marks unanswered trailing prompts superseded and closes an interrupted turn with an error `tool_result`) — knows nothing about concrete tools or prompts |
 | `src/coding/` | the coding agent: implements `Backend` — system prompt, project/env context, the tool registry + dispatch + permission classification, the MCP client, file-state tracking, and the sessions: opening the store (with the one-time legacy JSONL import), resolving a session by id, short id or name, and the session catalog and search (`catalog.rs`) |
-| `src/transport/` | lets a front-end drive a session from another process: a small framed wire protocol over a local socket, with daemon (host) and client ends behind a `SessionHandle` the TUI is generic over — so the same TUI code runs in-process or attached to a remote host |
-| `src/tui/` | ratatui app: semantic log entries, collapsed/expanded rendering, permission modal, session replay |
+| `src/transport/` | lets a front-end drive a session from another process: a small framed wire protocol over a local socket or the relay, with daemon (host) and client ends that implement `SessionHandle` |
+| `src/tui/` | ratatui app, always a client process: the workspace of session pages and the greeting, semantic log entries, collapsed/expanded rendering, permission modal, session replay |
+| support modules | `config.rs` (env and `.env` loading, model and theme settings), `models.rs` (the model list), `sessions.rs` (`--list`, `--log`, `--prune-logs`), `logging.rs` (the tracing process log), `coding/skills/` (`use_skill`), `coding/import.rs` (legacy JSONL import), `core/store.rs` (the SQLite store), `core/reference.rs` (resolving a session or peer by id, short id or name), `core/profile.rs` (per-client rights), `core/identity.rs` (client identity and attribution) |
 
 The `core` loop is generic over both the `Provider` and the `Backend`, so a different model
 backend or a non-coding agent could reuse it untouched.

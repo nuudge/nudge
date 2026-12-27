@@ -5,14 +5,14 @@ then dive into whichever component you're using.
 
 ## Getting started
 
-- **[Getting started](getting-started.md)** — install the agent (from source, `cargo
-  install`, or a prebuilt binary), configure your API key, and run your first session.
+- **[Getting started](getting-started.md)** — install the agent (Homebrew, from source,
+  `cargo install`, or a prebuilt binary), configure your API key, and run your first session.
 
 ## Components
 
 - **[Terminal agent](terminal-agent.md)** — the core binary: CLI flags, TUI controls,
-  slash commands, the header (model / branch / cwd / session id) and per-turn token
-  display, thinking modes, and sessions/resume.
+  slash commands, the header (session and model), the session card (directory, branch,
+  context use), per-turn token display, thinking modes, and the greeting page and resume.
 - **[Sessions: catalog and search](sessions.md)** — where sessions are stored, what the
   catalog lists in each view, and how search matches metadata and transcripts.
 - **[Remote control & relay](remote-and-relay.md)** — detach a session, hand it off to
@@ -31,7 +31,7 @@ then dive into whichever component you're using.
 
 - **[Security](security.md)** — end-to-end encryption, the ciphertext-blind relay, the
   permission model, and the tool-design choices that keep edits safe.
-- **[Symmetric communication](symmetric-communication.md)** — the design philosophy behind
+- **[Symmetric agent communications](symmetric-communication.md)** — the design philosophy behind
   remote control, multi-client co-op, and multi-agent: a human, a phone, and an agent are
   the same client.
 
