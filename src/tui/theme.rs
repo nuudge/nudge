@@ -273,7 +273,7 @@ mod tests {
         assert_eq!(
             mocha.sender_supervisor,
             Style::default()
-                .fg(rgb(0x89b4fa))
+                .fg(rgb(0xcba6f7))
                 .add_modifier(Modifier::BOLD)
         );
         assert_eq!(
@@ -291,7 +291,7 @@ mod tests {
         );
         assert_eq!(
             mocha.gradient,
-            [[0x74, 0xc7, 0xec], [0x89, 0xb4, 0xfa], [0xcb, 0xa6, 0xf7]]
+            [[0xcb, 0xa6, 0xf7], [0xf5, 0xc2, 0xe7], [0xfa, 0xb3, 0x87]]
         );
 
         let latte = Theme::builtin(false);
@@ -301,9 +301,9 @@ mod tests {
         assert_eq!(latte.badge_owner.bg, Some(rgb(0x40a02b)));
 
         let bold = |hex| Style::default().fg(rgb(hex)).add_modifier(Modifier::BOLD);
-        assert_eq!(mocha.sender_supervisor, bold(0x89b4fa));
-        assert_eq!(mocha.sender_supervised, bold(0x94e2d5));
-        assert_eq!(mocha.sender_peer, bold(0xf5c2e7));
+        assert_eq!(mocha.sender_supervisor, bold(0xcba6f7));
+        assert_eq!(mocha.sender_supervised, bold(0xf5c2e7));
+        assert_eq!(mocha.sender_peer, bold(0xeba0ac));
         assert_eq!(latte.sender_supervisor, bold(0x1e66f5));
         assert_eq!(latte.sender_supervised, bold(0x179299));
         assert_eq!(latte.sender_peer, bold(0xea76cb));

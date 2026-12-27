@@ -8,20 +8,20 @@
 #   bold, italic, dim, underline    true or false
 
 # The startup logo's left-to-right gradient on truecolor terminals: two or more "#rrggbb".
-gradient = ["#74c7ec", "#89b4fa", "#cba6f7"]
+gradient = ["#cba6f7", "#f5c2e7", "#fab387"]
 
 # Conversation log
 # Sender prefixes, by the sender's relationship to this session
 [sender_supervisor]  # you, any other human, or the agent supervising this session
-fg = "#89b4fa"
+fg = "#cba6f7"
 bold = true
 
 [sender_supervised]  # an agent this session supervises
-fg = "#94e2d5"
+fg = "#f5c2e7"
 bold = true
 
 [sender_peer]  # any other agent
-fg = "#f5c2e7"
+fg = "#eba0ac"
 bold = true
 
 [thinking]
@@ -52,11 +52,11 @@ italic = true
 fg = "#fab387"
 
 [md_heading]
-fg = "#b4befe"
+fg = "#f9e2af"
 bold = true
 
 [md_marker]  # list and task markers
-fg = "#89dceb"
+fg = "#f2cdcd"
 
 [md_quote]
 fg = "#7f849c"
@@ -69,7 +69,7 @@ bold = true
 
 [badge_guest]
 fg = "#11111b"
-bg = "#74c7ec"
+bg = "#f5e0dc"
 bold = true
 
 [badge_auto]
@@ -134,7 +134,7 @@ fg = "#cba6f7"
 bold = true
 
 [pair_label]
-fg = "#74c7ec"
+fg = "#f5e0dc"
 
 [keys]  # key hints in the background panel
 fg = "#f9e2af"
