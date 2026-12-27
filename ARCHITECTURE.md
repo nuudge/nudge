@@ -489,3 +489,13 @@ handed to the running session through its broker's peer registrar.
   Supervision is context-frugal by design: the parent decides a child's permission check-ins
   with one inference over its own (cached) transcript, and records only a one-line verdict —
   a subagent's whole value is that you buy its conclusion without buying its context.
+- **Authority never crosses an edge to a session that has an answerer.** A supervised edge
+  comes only from spawning, or from a target with no attached answerer granting its first
+  dialer. A session with a human or a supervisor attached keeps its own permission flow, so
+  a peer can talk to it but never approve its tool calls.
+- **No human verb relays speech into a child.** A `/message <child> <text>` would reach the
+  child on the parent's edge, indistinguishable from the parent agent and unseen by it. You
+  ask the parent agent to tell the child instead; a peer needs no such verb, since it has its
+  own human.
+- **Subagents don't spawn.** A child is hosted with no peer factory (`run/mod.rs`), so the
+  tree is one level deep; recursive spawn with a depth budget was declined (#54).
