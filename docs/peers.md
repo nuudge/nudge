@@ -10,7 +10,12 @@ nudge has two multi-agent models, and it helps to know which one you want:
 | | Subagent | Peer |
 | --- | --- | --- |
 | What it is | your agent spawns a child and supervises it | two sessions you and a colleague each run, laterally connected |
+| Created by | `Spawn` — one side creates the other | `/connect-peer` — two existing sessions consent |
+| Edge type | supervised (trust-by-wiring, direction of creation) | unsupervised, both directions — unless the target has no answerer, in which case the first dialer supervises it |
+| Lifecycle | the child is its own process, started by the spawner; it outlives the parent, exits 60 s after losing its last answerer, and can be revived | independent lifetimes; disconnect ≠ death |
 | Who gates its tools | the parent agent (escalating the scary ones to you) | each session's own human |
+| Permission flow | check-ins steered by the parent; escalation up the tree | each agent's **own human** gates it — no cross-agent authority, unless the target has no answerer, in which case the first dialer supervises it |
+| Human contact | only via the parent — mediated, by design | each peer already has its own human driver |
 | What you buy | the child's **conclusion** — delegate a task, get a result | the peer's **context** — consult an agent that knows its own codebase |
 | How it starts | ask your agent to spawn one ([Subagents](subagents.md)) | `/connect-peer`, below |
 
@@ -135,15 +140,13 @@ driving their own sessions throughout.
   `[message from <you>]` — so it always knows who's asking and can answer each of you.
 - **Your agent knows its roster.** Connected peers appear in the agent's context, so
   "ask backend-api …" works without you spelling out names or the agent guessing.
+- **Identity across machines**: a peer announces its **session name**
+  (the `/session-rename` label, else the short session id) at attach; the far side records
+  it as-is, never derives it. Rename-after-connect doesn't propagate — acceptable, documented.
 - **Consecutive messages coalesce.** A peer that fires several messages in a row is
   digested in one turn, not several.
 - **Messages land at turn boundaries.** If your agent is mid-task when a peer message
   arrives, it queues and is handled as the next turn — expect a delay, not a loss.
-- **Permissions stay local while someone can answer them.** While you're attached, a
-  peer never approves (or even sees) your tool prompts and can't end your session. A
-  session with no one attached, like a headless
-  `--daemon --peer`, is supervised by its first dialer, which approves its prompts —
-  hand the code to people you trust accordingly.
 - **Commands go one way.** You can't run session commands on the session you dial. It can
   run any command except `/auto` and `/yolo` on yours (say, `/model`), unless you
   supervise it, in which case it can run none.

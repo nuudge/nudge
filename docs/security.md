@@ -23,10 +23,46 @@ encryption boundary — so even the machine you own never sees your plaintext.
 
 What each way in grants: the local socket, `~/.nudge/run/<session-id>.sock`, opens only to
 your OS user. A pairing code grants its scope — full access, watch-only, or agent peer (see
-[Pairing scopes](remote-and-relay.md#pairing-scopes)). The first agent to dial a session
+[Pairing scopes](#pairing-scopes)). The first agent to dial a session
 with no one attached to answer its prompts becomes its supervisor and approves its tool
 calls. And a `.mcp.json` in a parent directory can define stdio commands that run on your
 machine when the server is loaded (see [MCP servers](mcp.md)).
+
+## Pairing scopes
+
+There are **three** pairing scopes, each code its own room and key — which code you hand
+over decides what its holder can do:
+
+| Scope | Grants | Hand it to |
+| --- | --- | --- |
+| **full-access** | see everything, drive, answer permission prompts | yourself (your phone), a trusted co-driver |
+| **watch-only** | see everything; cannot drive, run commands, or answer prompts | a teammate who should observe, not steer |
+| **agent-peer** | connect another nudge session's *agent* as a peer; if no one attached can answer prompts, that agent answers them | another human, for their session to `/connect-peer` — see [Peer agents](peers.md) |
+
+The
+scope is enforced by *which room the connection arrives through* — a code's rights can't be
+upgraded by tampering with it.
+
+## Supervision of unattended sessions
+
+- **Permissions stay local while someone can answer them.** While you're attached, a
+  peer never approves (or even sees) your tool prompts and can't end your session. A
+  session with no one attached, like a headless
+  `--daemon --peer`, is supervised by its first dialer, which approves its prompts —
+  hand the code to people you trust accordingly.
+- **Cross-machine supervision**: connecting to a session that has no
+  one to answer its prompts makes you its supervisor, over the local socket or the relay.
+  Start `nudge --daemon --peer` on a server and `/connect-peer <agent code>` from your
+  laptop, and your session approves the daemon's tool calls. That gives supervised remote
+  delegation without spawning children on another machine. The trust it requires is
+  holding the agent pairing code.
+
+## MCP config
+
+A `.mcp.json` in a parent directory can define stdio commands, and they run on your
+machine with your privileges when the server is loaded. Nothing runs at startup, but in
+yolo mode the model can call `load_tool` on its own, so review `.mcp.json` files above the
+directories you work in.
 
 ## The permission model
 

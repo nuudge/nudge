@@ -50,11 +50,6 @@ get started:
 cp .mcp.example.json .mcp.json
 ```
 
-A `.mcp.json` in a parent directory can define stdio commands, and they run on your
-machine with your privileges when the server is loaded. Nothing runs at startup, but in
-yolo mode the model can call `load_tool` on its own, so review `.mcp.json` files above the
-directories you work in.
-
 The MCP *protocol* is standardized, but **how a client is configured is not** — there is
 no spec for the config file, so each client (Claude Desktop, Cursor, this one) has its own
 schema. The top-level shape follows the de-facto `mcpServers` convention, so server

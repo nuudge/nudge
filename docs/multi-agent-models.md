@@ -20,15 +20,7 @@ what remains open.
 There appear to be two genuinely different things people mean by "multi-agent", and they
 differ on almost every axis:
 
-|  | 1. Subagent | 2. Peer |
-| --- | --- | --- |
-| Created by | `Spawn` — one side creates the other | `/connect-peer` — two existing sessions consent |
-| Edge type | supervised (trust-by-wiring, direction of creation) | unsupervised, both directions — unless the target has no answerer, in which case the first dialer supervises it |
-| Lifecycle | the child is its own process, started by the spawner; it outlives the parent, exits 60 s after losing its last answerer, and can be revived | independent lifetimes; disconnect ≠ death |
-| Permission flow | check-ins steered by the parent; escalation up the tree | each agent's **own human** gates it — no cross-agent authority, unless the target has no answerer, in which case the first dialer supervises it |
-| Human contact | only via the parent — mediated, by design | each peer already has its own human driver |
-| Economics | **buy the conclusion, not the context** | **buy the context, not the conclusion** |
-| Exists today? | yes (the `Spawn` tool, `docs/subagents.md`) | yes (`/connect-peer` over a duplex relay edge, `docs/peers.md`) |
+see the comparison table in [Peer agents](peers.md).
 
 **Model 1 — subagents.** A main agent spawns a child and delegates a task. The parent
 supervises: approves the child's tool calls, steers its decisions, escalates to the human
@@ -98,15 +90,6 @@ peer has its own human.
 
 ## Resolved since first written
 
-- **Cross-machine supervision** (was open question 4): connecting to a session that has no
-  one to answer its prompts makes you its supervisor, over the local socket or the relay.
-  Start `nudge --daemon --peer` on a server and `/connect-peer <agent code>` from your
-  laptop, and your session approves the daemon's tool calls. That gives supervised remote
-  delegation without spawning children on another machine. The trust it requires is
-  holding the agent pairing code.
-- **Identity across machines** (was open question 6): a peer announces its **session name**
-  (the `/session-rename` label, else the short session id) at attach; the far side records
-  it as-is, never derives it. Rename-after-connect doesn't propagate — acceptable, documented.
 - **Recursive spawn**: deferred indefinitely
   ([#54](https://github.com/nuudge/nudge/issues/54), closed not-planned) — the flat tree
   plus lateral peer edges covers every workflow met so far; `factory: None` for children
