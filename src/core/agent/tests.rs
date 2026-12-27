@@ -894,7 +894,7 @@ async fn supervised_check_in_is_steered_to_approval() {
     let seen_tools = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let provider = ScriptedProvider {
         responses: std::sync::Mutex::new(vec![
-            tool_use_response("RespondToPeer", serde_json::json!({"verdict": "approve"})),
+            steering_verdict(serde_json::json!({"verdict": "approve"})),
             end_turn_response("ok"),
         ]),
         seen_messages: seen_messages.clone(),
@@ -941,7 +941,7 @@ async fn supervised_check_in_is_steered_to_approval() {
     }
     assert_eq!(
         closing_activity(&mut agent_rx, "Approved").await,
-        "Approved child-1's Bash call."
+        ("Approved child-1's Bash call.".to_string(), Some(4_321))
     );
 
     let transcript = seen_messages.lock().unwrap().clone();
@@ -1020,8 +1020,7 @@ async fn steering_deny_redirects_the_peer() {
     let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_tools = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let provider = ScriptedProvider {
-        responses: std::sync::Mutex::new(vec![tool_use_response(
-            "RespondToPeer",
+        responses: std::sync::Mutex::new(vec![steering_verdict(
             serde_json::json!({"verdict": "deny", "message": "use Grep instead"}),
         )]),
         seen_messages: seen_messages.clone(),
@@ -1064,7 +1063,10 @@ async fn steering_deny_redirects_the_peer() {
     }
     assert_eq!(
         closing_activity(&mut agent_rx, "Denied").await,
-        "Denied child-1's Bash call and redirected it: use Grep instead"
+        (
+            "Denied child-1's Bash call and redirected it: use Grep instead".to_string(),
+            Some(4_321)
+        )
     );
 
     ui_tx.send((None, UiEvent::Quit)).unwrap();
@@ -1072,20 +1074,39 @@ async fn steering_deny_redirects_the_peer() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-// The verdict's closing line goes to the peer's panel, never the main log.
-async fn closing_activity(agent_rx: &mut mpsc::Receiver<AgentEvent>, verb: &str) -> String {
+// The verdict's closing line goes to the peer's panel, never the main log; the steering
+// turn's usage only updates the context size. Returns the closing and that size.
+async fn closing_activity(
+    agent_rx: &mut mpsc::Receiver<AgentEvent>,
+    verb: &str,
+) -> (String, Option<u64>) {
+    let mut context_tokens = None;
     loop {
         match agent_rx.recv().await {
             Some(AgentEvent::PeerActivity { peer, text }) if text.starts_with(verb) => {
                 assert_eq!(peer, "child-1");
-                return text;
+                return (text, context_tokens);
             }
             Some(AgentEvent::Notice { text, .. }) => {
                 assert!(!text.starts_with(verb), "closing in the main log: {text}")
             }
+            Some(AgentEvent::ContextTokens { tokens }) => context_tokens = Some(tokens),
+            Some(ev @ AgentEvent::Usage { .. }) => panic!("usage line in the main log: {ev:?}"),
             Some(_) => {}
             None => panic!("loop ended before the closing line"),
         }
+    }
+}
+
+fn steering_verdict(input: Value) -> Response {
+    Response {
+        usage: Usage {
+            input_tokens: 1,
+            output_tokens: 20,
+            cache_creation_input_tokens: 300,
+            cache_read_input_tokens: 4_000,
+        },
+        ..tool_use_response("RespondToPeer", input)
     }
 }
 

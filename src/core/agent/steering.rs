@@ -92,12 +92,13 @@ pub(super) async fn run_steering_turn<P: Provider, B: Backend>(
     for _ in 0..VERDICT_ATTEMPTS {
         match provider.complete(&req).await {
             Ok(resp) => {
+                let u = &resp.usage;
                 let _ = agent_tx
-                    .send(AgentEvent::Usage {
-                        in_tokens: resp.usage.input_tokens,
-                        out_tokens: resp.usage.output_tokens,
-                        cache_write: resp.usage.cache_creation_input_tokens,
-                        cache_read: resp.usage.cache_read_input_tokens,
+                    .send(AgentEvent::ContextTokens {
+                        tokens: u.input_tokens
+                            + u.cache_read_input_tokens
+                            + u.cache_creation_input_tokens
+                            + u.output_tokens,
                     })
                     .await;
                 verdict = parse_verdict(&resp.content, auto);
