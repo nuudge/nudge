@@ -355,8 +355,9 @@ gets none. The focused panel fills the column and the others shrink to their lat
 (`Tab` cycles focus, `PgUp` `PgDn` or `Alt-↑` `Alt-↓` scroll, `Esc` closes; in vim mode
 `Tab` and `Esc` act from normal mode); on a terminal under 100 columns the focused panel
 covers the conversation instead. A supervised session's check-ins show in its panel,
-highlighted; errors, disconnects, escalations to you and its reports stay in the
-conversation. A panel goes away when its session is dismissed or disconnects, and a
+highlighted, each followed by your agent's verdict; neither shows in the conversation,
+live or after a resume. Errors, disconnects, escalations to you and its reports stay in
+the conversation. A panel goes away when its session is dismissed or disconnects, and a
 revived child's comes back with its last 300 lines of activity, read from its own
 transcript — after a restart of your session too.
 

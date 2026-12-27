@@ -939,6 +939,10 @@ async fn supervised_check_in_is_steered_to_approval() {
         }
         other => panic!("expected the approve routed to the peer, got {other:?}"),
     }
+    assert_eq!(
+        closing_activity(&mut agent_rx, "Approved").await,
+        "Approved child-1's Bash call."
+    );
 
     let transcript = seen_messages.lock().unwrap().clone();
     let checkin = match &transcript[0].content[0] {
@@ -1029,7 +1033,7 @@ async fn steering_deny_redirects_the_peer() {
     peers.register(supervised_reg(peer_ctrl, agent_who("child-1")));
 
     let (ui_tx, ui_rx) = mpsc::unbounded_channel();
-    let (agent_tx, _agent_rx) = mpsc::channel(16);
+    let (agent_tx, mut agent_rx) = mpsc::channel(16);
     let task = tokio::spawn(run_agent(
         mk_cfg(),
         provider,
@@ -1058,10 +1062,31 @@ async fn steering_deny_redirects_the_peer() {
         Some(UiEvent::UserMessage { text }) => assert_eq!(text, "use Grep instead"),
         other => panic!("expected the redirect message, got {other:?}"),
     }
+    assert_eq!(
+        closing_activity(&mut agent_rx, "Denied").await,
+        "Denied child-1's Bash call and redirected it: use Grep instead"
+    );
 
     ui_tx.send((None, UiEvent::Quit)).unwrap();
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// The verdict's closing line goes to the peer's panel, never the main log.
+async fn closing_activity(agent_rx: &mut mpsc::Receiver<AgentEvent>, verb: &str) -> String {
+    loop {
+        match agent_rx.recv().await {
+            Some(AgentEvent::PeerActivity { peer, text }) if text.starts_with(verb) => {
+                assert_eq!(peer, "child-1");
+                return text;
+            }
+            Some(AgentEvent::Notice { text, .. }) => {
+                assert!(!text.starts_with(verb), "closing in the main log: {text}")
+            }
+            Some(_) => {}
+            None => panic!("loop ended before the closing line"),
+        }
+    }
 }
 
 #[tokio::test]
@@ -2374,16 +2399,19 @@ fn resume_messages_applies_attribution_from_persisted_sender() {
                 session_id: None,
                 task: None,
             }),
+            checkin: false,
         },
         LoggedMessage {
             message: user("hello"),
             sender_role: None,
             sender: Some(ClientIdentity::human("alice")),
+            checkin: false,
         },
         LoggedMessage {
             message: user("[message from peer old]\nlegacy"),
             sender_role: None,
             sender: None,
+            checkin: false,
         },
     ];
 
@@ -2405,11 +2433,13 @@ fn resume_messages_applies_attribution_from_persisted_sender() {
             message: user("just me"),
             sender_role: None,
             sender: Some(ClientIdentity::human("alice")),
+            checkin: false,
         },
         LoggedMessage {
             message: user("still me"),
             sender_role: None,
             sender: Some(ClientIdentity::human("alice")),
+            checkin: false,
         },
     ];
     let msgs = super::resume_messages(&solo);
@@ -3511,6 +3541,7 @@ fn resuming_a_prompt_after_tool_results_merges_them() {
         message,
         sender: None,
         sender_role: None,
+        checkin: false,
     };
     let entries = vec![
         entry(Message {

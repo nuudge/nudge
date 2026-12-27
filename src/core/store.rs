@@ -6,6 +6,8 @@ use crate::core::events::SenderRole;
 use crate::core::identity::{Author, ClientIdentity, ClientKind};
 use crate::core::session::SessionMode;
 
+mod checkin_backfill;
+
 // Bump only for changes an older binary can't safely ignore: `open` refuses a newer
 // version. Defaulted columns don't count — every query names its columns, so they're
 // added in place by `add_missing_columns`.
@@ -87,6 +89,8 @@ pub struct MessageRow {
     pub content: String,
     pub sender: Option<ClientIdentity>,
     pub sender_role: Option<SenderRole>,
+    // Part of a turn that decided a supervised peer's check-in.
+    pub checkin: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -441,6 +445,7 @@ impl SessionStore {
         role: &str,
         content_json: &str,
         sender: Option<&Author>,
+        checkin: bool,
     ) -> Result<i64> {
         let now = now();
         let tx = self
@@ -457,8 +462,8 @@ impl SessionStore {
         tx.execute(
             "INSERT INTO messages
                (session_id, ordinal, timestamp, role, content,
-                sender_kind, sender_name, sender_session_id, sender_task, sender_role)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                sender_kind, sender_name, sender_session_id, sender_task, sender_role, checkin)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 session_id,
                 ordinal,
@@ -470,6 +475,7 @@ impl SessionStore {
                 sender.and_then(|s| s.who.session_id.as_deref()),
                 sender.and_then(|s| s.who.task.as_deref()),
                 sender.map(|s| role_str(s.role)),
+                checkin,
             ],
         )
         .with_context(|| format!("appending message to session {session_id}"))?;
@@ -487,7 +493,8 @@ impl SessionStore {
             .conn
             .prepare(
                 "SELECT ordinal, timestamp, content,
-                        sender_kind, sender_name, sender_session_id, sender_task, sender_role
+                        sender_kind, sender_name, sender_session_id, sender_task, sender_role,
+                        checkin
                  FROM messages
                  WHERE session_id = ?1 AND superseded = 0
                  ORDER BY ordinal",
@@ -513,7 +520,7 @@ impl SessionStore {
             .prepare(
                 "SELECT ordinal, timestamp, content,
                         sender_kind, sender_name, sender_session_id, sender_task, sender_role,
-                        role, superseded
+                        checkin, role, superseded
                  FROM messages
                  WHERE session_id = ?1 AND (?3 OR superseded = 0)
                  ORDER BY ordinal DESC LIMIT ?2",
@@ -523,8 +530,8 @@ impl SessionStore {
             .query_map(params![session_id, limit, include_superseded], |r| {
                 Ok(InspectRow {
                     row: message_row(r)?,
-                    role: r.get(8)?,
-                    superseded: r.get::<_, i64>(9)? != 0,
+                    role: r.get(9)?,
+                    superseded: r.get::<_, i64>(10)? != 0,
                 })
             })
             .context("querying transcript tail")?
@@ -547,7 +554,7 @@ impl SessionStore {
             .prepare(
                 "SELECT ordinal, timestamp, content,
                         sender_kind, sender_name, sender_session_id, sender_task, sender_role,
-                        role, superseded
+                        checkin, role, superseded
                  FROM messages
                  WHERE session_id = ?1 AND ordinal >= ?2 AND (?4 OR superseded = 0)
                  ORDER BY ordinal ASC LIMIT ?3",
@@ -557,8 +564,8 @@ impl SessionStore {
             .query_map(params![session_id, start, limit, include_superseded], |r| {
                 Ok(InspectRow {
                     row: message_row(r)?,
-                    role: r.get(8)?,
-                    superseded: r.get::<_, i64>(9)? != 0,
+                    role: r.get(9)?,
+                    superseded: r.get::<_, i64>(10)? != 0,
                 })
             })
             .context("querying transcript window")?
@@ -891,6 +898,7 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
         content: r.get(2)?,
         sender,
         sender_role,
+        checkin: r.get(8)?,
     })
 }
 
@@ -901,6 +909,7 @@ fn add_missing_columns(conn: &Connection) -> Result<()> {
         ("sessions", "yolo", "INTEGER NOT NULL DEFAULT 0"),
         ("sessions", "summary", "TEXT"),
         ("messages", "sender_role", "TEXT"),
+        ("messages", "checkin", "INTEGER NOT NULL DEFAULT 0"),
     ];
     for (table, name, decl) in ADDED {
         let exists: bool = conn
@@ -953,6 +962,7 @@ CREATE TABLE messages (
     sender_task       TEXT,
     sender_role       TEXT,
     superseded        INTEGER NOT NULL DEFAULT 0,
+    checkin           INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session_id, ordinal)
 );
 ";
@@ -1093,7 +1103,7 @@ mod tests {
             who: ClientIdentity::human("alice"),
             role: SenderRole::Supervisor,
         };
-        s.append_message("old", "user", "{}", Some(&author))
+        s.append_message("old", "user", "{}", Some(&author), false)
             .unwrap();
         let rows = s.load_transcript("old").unwrap();
         assert_eq!(rows[0].sender.as_ref().unwrap().name, "child");
@@ -1101,6 +1111,36 @@ mod tests {
         assert_eq!(rows[1].sender_role, Some(SenderRole::Supervisor));
         drop(s);
         SessionStore::open(&path).expect("reopening after the column exists is a no-op");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn open_adds_checkin_and_old_rows_read_as_unmarked() {
+        let path = temp_db();
+        {
+            let conn = Connection::open(&path).unwrap();
+            let without_checkin =
+                SCHEMA.replace("    checkin           INTEGER NOT NULL DEFAULT 0,\n", "");
+            assert_ne!(without_checkin, SCHEMA, "the replace must strip the column");
+            conn.execute_batch(&without_checkin).unwrap();
+            conn.execute_batch(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', '1');
+                 INSERT INTO sessions (id, cwd, created, last_activity) VALUES ('old', '/p', 't', 't');
+                 INSERT INTO messages (session_id, ordinal, timestamp, role, content)
+                 VALUES ('old', 0, 't', 'user', '{}');",
+            )
+            .unwrap();
+        }
+        let mut s = SessionStore::open(&path).unwrap();
+        s.append_message("old", "assistant", "{}", None, true)
+            .unwrap();
+        let marks: Vec<bool> = s
+            .load_transcript("old")
+            .unwrap()
+            .iter()
+            .map(|r| r.checkin)
+            .collect();
+        assert_eq!(marks, [false, true]);
         std::fs::remove_file(&path).ok();
     }
 
@@ -1227,7 +1267,8 @@ mod tests {
         // Key order and spacing differ from serde_json's canonical output.
         let content =
             r#"{"role":"assistant",  "content":[{"type":"text","text":"héllo \u0000"}],"zz":1}"#;
-        s.append_message("a", "assistant", content, None).unwrap();
+        s.append_message("a", "assistant", content, None, false)
+            .unwrap();
 
         let rows = s.load_transcript("a").unwrap();
         assert_eq!(rows.len(), 1);
@@ -1249,10 +1290,15 @@ mod tests {
             role: SenderRole::Supervised,
         };
         assert_eq!(
-            s.append_message("a", "user", "{}", Some(&author)).unwrap(),
+            s.append_message("a", "user", "{}", Some(&author), false)
+                .unwrap(),
             0
         );
-        assert_eq!(s.append_message("a", "assistant", "{}", None).unwrap(), 1);
+        assert_eq!(
+            s.append_message("a", "assistant", "{}", None, false)
+                .unwrap(),
+            1
+        );
 
         let rows = s.load_transcript("a").unwrap();
         let sender = rows[0].sender.as_ref().expect("sender persisted");
@@ -1270,7 +1316,7 @@ mod tests {
         let mut s = store();
         s.insert_session("a", "/proj", None, None).unwrap();
         for i in 0..4 {
-            s.append_message("a", "user", &format!("{{\"n\":{i}}}"), None)
+            s.append_message("a", "user", &format!("{{\"n\":{i}}}"), None, false)
                 .unwrap();
         }
         s.mark_superseded_after("a", 1).unwrap();
@@ -1289,7 +1335,7 @@ mod tests {
             .unwrap();
         assert_eq!(total, 4);
 
-        assert_eq!(s.append_message("a", "user", "{}", None).unwrap(), 4);
+        assert_eq!(s.append_message("a", "user", "{}", None, false).unwrap(), 4);
         let live = s.load_transcript("a").unwrap();
         assert_eq!(live.len(), 3);
         assert_eq!(live.last().unwrap().ordinal, 4);
@@ -1325,7 +1371,7 @@ mod tests {
         s.set_name("old", "dup", None).unwrap();
         s.insert_session("new", "/proj", None, None).unwrap();
         s.set_name("new", "dup", None).unwrap();
-        s.append_message("new", "user", "{}", None).unwrap();
+        s.append_message("new", "user", "{}", None, false).unwrap();
         s.insert_session("elsewhere", "/other", None, None).unwrap();
         s.set_name("elsewhere", "dup", None).unwrap();
         assert_eq!(
@@ -1362,7 +1408,7 @@ mod tests {
         let mut s = store();
         s.insert_session("a", "/proj", None, None).unwrap();
         for _ in 0..20 {
-            s.append_message("a", "user", "{}", None).unwrap();
+            s.append_message("a", "user", "{}", None, false).unwrap();
         }
 
         let ordinals = |rows: &[InspectRow]| rows.iter().map(|e| e.row.ordinal).collect::<Vec<_>>();
@@ -1386,9 +1432,12 @@ mod tests {
         let mut s = store();
         s.insert_session("a", "/proj", None, None).unwrap();
         s.insert_session("b", "/proj", None, None).unwrap();
-        s.append_message("a", "user", "needle one", None).unwrap();
-        s.append_message("a", "user", "needle two", None).unwrap();
-        s.append_message("b", "user", "needle three", None).unwrap();
+        s.append_message("a", "user", "needle one", None, false)
+            .unwrap();
+        s.append_message("a", "user", "needle two", None, false)
+            .unwrap();
+        s.append_message("b", "user", "needle three", None, false)
+            .unwrap();
         s.index_messages(str::to_string).unwrap();
 
         let hits = s.search_messages("needle", "a", 10).unwrap();
@@ -1431,7 +1480,8 @@ mod tests {
         drop(s);
 
         let mut s = SessionStore::open(&path).unwrap();
-        s.append_message("a", "user", "late needle", None).unwrap();
+        s.append_message("a", "user", "late needle", None, false)
+            .unwrap();
         calls.set(0);
         s.index_messages(|c| {
             calls.set(calls.get() + 1);
@@ -1450,18 +1500,25 @@ mod tests {
         for id in ["a", "b", "c"] {
             s.insert_session(id, "/proj", None, None).unwrap();
         }
-        s.append_message("a", "user", "relay once among many other words here", None)
-            .unwrap();
-        s.append_message("a", "user", "relay relay reconnect", None)
+        s.append_message(
+            "a",
+            "user",
+            "relay once among many other words here",
+            None,
+            false,
+        )
+        .unwrap();
+        s.append_message("a", "user", "relay relay reconnect", None, false)
             .unwrap();
         s.append_message(
             "b",
             "user",
             "relay mentioned in passing with filler words",
             None,
+            false,
         )
         .unwrap();
-        s.append_message("c", "user", "relay relay relay", None)
+        s.append_message("c", "user", "relay relay relay", None, false)
             .unwrap();
         s.mark_superseded_after("c", -1).unwrap();
         s.index_messages(str::to_string).unwrap();
@@ -1480,13 +1537,13 @@ mod tests {
         let mut s = store();
         s.insert_session("a", "/proj", None, None).unwrap();
         s.insert_session("kid", "/proj", Some("a"), None).unwrap();
-        s.append_message("a", "assistant", "relay intro", None)
+        s.append_message("a", "assistant", "relay intro", None, false)
             .unwrap();
-        s.append_message("a", "user", "fix the relay reconnect", None)
+        s.append_message("a", "user", "fix the relay reconnect", None, false)
             .unwrap();
-        s.append_message("a", "user", "relay reconnect again", None)
+        s.append_message("a", "user", "relay reconnect again", None, false)
             .unwrap();
-        s.append_message("kid", "user", "dropped relay reconnect", None)
+        s.append_message("kid", "user", "dropped relay reconnect", None, false)
             .unwrap();
         s.mark_superseded_after("kid", -1).unwrap();
         s.set_summary("a", "Relay work.").unwrap();

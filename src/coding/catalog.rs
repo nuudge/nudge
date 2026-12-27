@@ -552,7 +552,7 @@ mod tests {
 
     fn session(s: &mut SessionStore, id: &str, cwd: &str, parent: Option<&str>, prompt: &str) {
         s.insert_session(id, cwd, parent, None).unwrap();
-        s.append_message(id, "user", &text("user", prompt), None)
+        s.append_message(id, "user", &text("user", prompt), None, false)
             .unwrap();
         // RFC 3339 timestamps order lexically; space them so recency is unambiguous.
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -579,6 +579,7 @@ mod tests {
             "assistant",
             &text("assistant", "the Relay keeps dropping"),
             None,
+            false,
         )
         .unwrap();
         session(&mut s, "by-prompt", "/p", None, "fix the relay please");
@@ -688,6 +689,7 @@ mod tests {
             "assistant",
             &text("assistant", "relay down"),
             None,
+            false,
         )
         .unwrap();
         // The transcript fallback matches the atoms' bare text, so look at metadata hits.
@@ -720,7 +722,7 @@ mod tests {
         session(&mut s, "newer", "/p", None, "the reconnect of the RELAY");
         session(&mut s, "partial", "/p", None, "relay only");
         session(&mut s, "touched", "/p", None, "relay reconnect, again");
-        s.append_message("older", "user", &text("user", "later"), None)
+        s.append_message("older", "user", &text("user", "later"), None, false)
             .unwrap();
 
         assert_eq!(
@@ -813,7 +815,7 @@ mod tests {
         let mut s = SessionStore::open_in_memory().unwrap();
         let long = format!("{} {}", "word".repeat(30), "tail ".repeat(60));
         session(&mut s, "plain", "/p", None, &long);
-        s.append_message("plain", "assistant", &text("assistant", "ok"), None)
+        s.append_message("plain", "assistant", &text("assistant", "ok"), None, false)
             .unwrap();
         session(&mut s, "summed", "/p", None, "first ask");
         s.set_summary("summed", "Shipping the catalog.").unwrap();
@@ -885,6 +887,7 @@ mod tests {
             "assistant",
             &serde_json::to_string(&msg).unwrap(),
             None,
+            false,
         )
         .unwrap();
         let transcript = |q: &str| {
@@ -928,8 +931,14 @@ mod tests {
             }],
         };
         for msg in [&call, &result] {
-            s.append_message("a", &msg.role, &serde_json::to_string(msg).unwrap(), None)
-                .unwrap();
+            s.append_message(
+                "a",
+                &msg.role,
+                &serde_json::to_string(msg).unwrap(),
+                None,
+                false,
+            )
+            .unwrap();
         }
         let excerpt = |q: &str| {
             search(&s, q, None, 10, |_| false)
@@ -972,8 +981,14 @@ mod tests {
 
         let mut s = SessionStore::open_in_memory().unwrap();
         session(&mut s, "a", "/p", None, "unrelated");
-        s.append_message("a", "assistant", &text("assistant", "relay is up"), None)
-            .unwrap();
+        s.append_message(
+            "a",
+            "assistant",
+            &text("assistant", "relay is up"),
+            None,
+            false,
+        )
+        .unwrap();
         s.set_name("a", "x-y", None).unwrap();
         let hits = search(&s, "relay -", None, 10, |_| false).unwrap();
         assert_eq!(hits.items[0].field, Field::Transcript);
@@ -993,21 +1008,35 @@ mod tests {
                 "the relay came up once in a long and wordy message",
             ),
             None,
+            false,
         )
         .unwrap();
         session(&mut s, "strong", "/p", None, "unrelated");
-        s.append_message("strong", "assistant", &text("assistant", "filler"), None)
-            .unwrap();
+        s.append_message(
+            "strong",
+            "assistant",
+            &text("assistant", "filler"),
+            None,
+            false,
+        )
+        .unwrap();
         s.append_message(
             "strong",
             "assistant",
             &text("assistant", "relay relay"),
             None,
+            false,
         )
         .unwrap();
         session(&mut s, "dropped", "/p", None, "unrelated");
-        s.append_message("dropped", "assistant", &text("assistant", "relay"), None)
-            .unwrap();
+        s.append_message(
+            "dropped",
+            "assistant",
+            &text("assistant", "relay"),
+            None,
+            false,
+        )
+        .unwrap();
         s.mark_superseded_after("dropped", 0).unwrap();
 
         let hits = search(&s, "relay", None, 10, |_| false).unwrap();
@@ -1025,7 +1054,7 @@ mod tests {
             s.insert_session(&id, "/p", None, None).unwrap();
             for j in 0..200 {
                 let body = format!("message {j} of session {i} about topic{} and more", j % 97);
-                s.append_message(&id, "user", &text("user", &body), None)
+                s.append_message(&id, "user", &text("user", &body), None, false)
                     .unwrap();
             }
         }

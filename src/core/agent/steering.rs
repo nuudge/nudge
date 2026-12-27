@@ -68,7 +68,7 @@ pub(super) async fn run_steering_turn<P: Provider, B: Backend>(
         role: "user".into(),
         content: vec![ContentBlock::Text { text }],
     };
-    session.stage(&prompt, None);
+    session.stage_checkin(&prompt);
     push_user(messages, prompt);
 
     let (mut tools, tool_cache_boundary) = backend.tool_schemas();
@@ -223,14 +223,14 @@ pub(super) async fn run_steering_turn<P: Provider, B: Backend>(
         },
     ] {
         messages.push(msg);
-        session.stage(messages.last().unwrap(), None);
+        session.stage_checkin(messages.last().unwrap());
     }
     *last_good_snapshot = Snapshot::of(messages);
     session.commit()?;
 
     let _ = agent_tx
-        .send(AgentEvent::Notice {
-            log: false,
+        .send(AgentEvent::PeerActivity {
+            peer: name,
             text: closing,
         })
         .await;

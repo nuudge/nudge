@@ -551,6 +551,7 @@ mod tests {
                 who: who("parent-1"),
                 role: SenderRole::Supervisor,
             }),
+            false,
         )
         .unwrap();
         s.append_message(
@@ -558,6 +559,7 @@ mod tests {
             "assistant",
             &text_content("assistant", "done"),
             None,
+            false,
         )
         .unwrap();
 
@@ -593,7 +595,7 @@ mod tests {
         let mut s = store();
         s.insert_session("abc", "/proj", None, None).unwrap();
         s.set_name("abc", "my-work", None).unwrap();
-        s.append_message("abc", "user", &text_content("user", "hi"), None)
+        s.append_message("abc", "user", &text_content("user", "hi"), None, false)
             .unwrap();
 
         let out = run(
@@ -618,8 +620,14 @@ mod tests {
         let mut s = store();
         s.insert_session("a", "/proj", None, None).unwrap();
         for i in 0..5 {
-            s.append_message("a", "user", &text_content("user", &format!("msg{i}")), None)
-                .unwrap();
+            s.append_message(
+                "a",
+                "user",
+                &text_content("user", &format!("msg{i}")),
+                None,
+                false,
+            )
+            .unwrap();
         }
         let out = run(
             &json!({"mode": "inspect", "session": "a", "last_n": 2}),
@@ -636,16 +644,17 @@ mod tests {
     fn include_superseded_shows_the_flagged_audit_tail() {
         let mut s = store();
         s.insert_session("a", "/proj", None, None).unwrap();
-        s.append_message("a", "user", &text_content("user", "kept-user"), None)
+        s.append_message("a", "user", &text_content("user", "kept-user"), None, false)
             .unwrap();
         s.append_message(
             "a",
             "assistant",
             &text_content("assistant", "kept-reply"),
             None,
+            false,
         )
         .unwrap();
-        s.append_message("a", "user", &text_content("user", "orphaned"), None)
+        s.append_message("a", "user", &text_content("user", "orphaned"), None, false)
             .unwrap();
         s.mark_superseded_after("a", 1).unwrap();
 
@@ -672,7 +681,7 @@ mod tests {
         s.insert_session("kid", "/proj", Some("here"), Some("subtask"))
             .unwrap();
         s.insert_session("elsewhere", "/other", None, None).unwrap();
-        s.append_message("here", "user", &text_content("user", "hi"), None)
+        s.append_message("here", "user", &text_content("user", "hi"), None, false)
             .unwrap();
         s.set_summary("older", "Older work.").unwrap();
 
@@ -730,6 +739,7 @@ mod tests {
             "user",
             &text_content("user", "progress: 100% done"),
             None,
+            false,
         )
         .unwrap();
         s.append_message(
@@ -737,11 +747,18 @@ mod tests {
             "user",
             &text_content("user", "progress: 100x done"),
             None,
+            false,
         )
         .unwrap();
         s.insert_session("b", "/other", None, None).unwrap();
-        s.append_message("b", "user", &text_content("user", "100% elsewhere"), None)
-            .unwrap();
+        s.append_message(
+            "b",
+            "user",
+            &text_content("user", "100% elsewhere"),
+            None,
+            false,
+        )
+        .unwrap();
 
         // `%` matches only itself — the `100x` row must not hit.
         let out = run(&json!({"mode": "search", "query": "100%"}), &s, "/proj").unwrap();
@@ -766,7 +783,7 @@ mod tests {
         );
 
         // `_` is likewise literal: "a_b" must not match "axb".
-        s.append_message("a", "user", &text_content("user", "axb"), None)
+        s.append_message("a", "user", &text_content("user", "axb"), None, false)
             .unwrap();
         let out = run(&json!({"mode": "search", "query": "a_b"}), &s, "/proj").unwrap();
         assert!(out.contains("(no matches)"), "{out}");
@@ -777,7 +794,7 @@ mod tests {
         let mut s = store();
         s.insert_session("a", "/proj", None, None).unwrap();
         let long = format!("{} NEEDLE {}", "before ".repeat(100), "after ".repeat(100));
-        s.append_message("a", "user", &text_content("user", &long), None)
+        s.append_message("a", "user", &text_content("user", &long), None, false)
             .unwrap();
 
         let out = run(&json!({"mode": "search", "query": "NEEDLE"}), &s, "/proj").unwrap();
@@ -803,10 +820,22 @@ mod tests {
         s.insert_session("a", "/proj", None, None).unwrap();
         s.set_name("a", "alpha", None).unwrap();
         s.insert_session("b", "/proj", None, None).unwrap();
-        s.append_message("a", "user", &text_content("user", "NEEDLE in a"), None)
-            .unwrap();
-        s.append_message("b", "user", &text_content("user", "NEEDLE in b"), None)
-            .unwrap();
+        s.append_message(
+            "a",
+            "user",
+            &text_content("user", "NEEDLE in a"),
+            None,
+            false,
+        )
+        .unwrap();
+        s.append_message(
+            "b",
+            "user",
+            &text_content("user", "NEEDLE in b"),
+            None,
+            false,
+        )
+        .unwrap();
 
         let scoped = run(
             &json!({"mode": "search", "query": "NEEDLE", "session": "alpha"}),
@@ -819,8 +848,14 @@ mod tests {
 
         // A session filter reaches by id even across projects.
         s.insert_session("c", "/other", None, None).unwrap();
-        s.append_message("c", "user", &text_content("user", "NEEDLE in c"), None)
-            .unwrap();
+        s.append_message(
+            "c",
+            "user",
+            &text_content("user", "NEEDLE in c"),
+            None,
+            false,
+        )
+        .unwrap();
         let by_id = run(
             &json!({"mode": "search", "query": "NEEDLE", "session": "c"}),
             &s,
@@ -844,7 +879,7 @@ mod tests {
         let mut s = store();
         s.insert_session("a", "/proj", None, None).unwrap();
         for text in ["relay draft", "unrelated", "the relay reconnects", "relays"] {
-            s.append_message("a", "user", &text_content("user", text), None)
+            s.append_message("a", "user", &text_content("user", text), None, false)
                 .unwrap();
         }
         s.mark_superseded_after("a", 2).unwrap();
@@ -871,7 +906,7 @@ mod tests {
     fn search_hits_carry_the_entry_timestamp() {
         let mut s = store();
         s.insert_session("a", "/proj", None, None).unwrap();
-        s.append_message("a", "user", &text_content("user", "NEEDLE"), None)
+        s.append_message("a", "user", &text_content("user", "NEEDLE"), None, false)
             .unwrap();
         let stored_ts = s.transcript_tail("a", 1, false).unwrap()[0]
             .row
@@ -892,8 +927,14 @@ mod tests {
         let mut s = store();
         s.insert_session("a", "/proj", None, None).unwrap();
         for i in 0..30 {
-            s.append_message("a", "user", &text_content("user", &format!("msg{i}")), None)
-                .unwrap();
+            s.append_message(
+                "a",
+                "user",
+                &text_content("user", &format!("msg{i}")),
+                None,
+                false,
+            )
+            .unwrap();
         }
 
         let out = run(
@@ -945,6 +986,7 @@ mod tests {
             "user",
             &text_content("user", "line1\nline2 \"quoted\""),
             None,
+            false,
         )
         .unwrap();
 
@@ -958,7 +1000,7 @@ mod tests {
         let mut s = store();
         for id in ["a", "b", "c"] {
             s.insert_session(id, "/proj", None, None).unwrap();
-            s.append_message(id, "user", &text_content("user", "NEEDLE"), None)
+            s.append_message(id, "user", &text_content("user", "NEEDLE"), None, false)
                 .unwrap();
         }
 
@@ -983,13 +1025,20 @@ mod tests {
         s.insert_session("kid", "/proj", Some("root"), Some("changelog"))
             .unwrap();
         s.set_name("kid", "changelog", None).unwrap();
-        s.append_message("kid", "user", &text_content("user", "write it"), None)
-            .unwrap();
+        s.append_message(
+            "kid",
+            "user",
+            &text_content("user", "write it"),
+            None,
+            false,
+        )
+        .unwrap();
         s.append_message(
             "kid",
             "assistant",
             &text_content("assistant", "bumped the relay crate"),
             None,
+            false,
         )
         .unwrap();
 
