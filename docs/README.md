@@ -13,6 +13,8 @@ then dive into whichever component you're using.
 - **[Terminal agent](terminal-agent.md)** — the core binary: CLI flags, TUI controls,
   slash commands, the header (model / branch / cwd / session id) and per-turn token
   display, thinking modes, and sessions/resume.
+- **[Sessions: catalog and search](sessions.md)** — where sessions are stored, what the
+  catalog lists in each view, and how search matches metadata and transcripts.
 - **[Remote control & relay](remote-and-relay.md)** — detach a session, hand it off to
   your phone, run multi-client co-op, and use the shared relay or host your own.
 - **[Mobile app (Android)](mobile-app.md)** — turn your phone into a live front-end:

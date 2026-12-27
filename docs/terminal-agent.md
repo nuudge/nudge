@@ -84,7 +84,8 @@ the highlighted border takes your typing; `Tab` moves between them.
   newest first: name (or short id), `●` running or `○` ended, when it was last active, its
   directory, the branch it was last seen on, how many subagents it spawned, and its summary
   (or first prompt). Typing goes to the `/` filter line at the bottom of the pane, which
-  matches name, branch, summary or message text and selects the best match. `↑` `↓`
+  [searches](sessions.md#session-search) session metadata, then transcripts, and selects
+  the best match. `↑` `↓`
   (`PgUp` `PgDn`, `Ctrl-P` `Ctrl-N`, the wheel) move, `Enter` opens, `Esc` clears the
   filter and, on an empty one, goes back to the session you came from. Opening a session
   works as `--resume` does: an ended one is started in its own directory, and a running one
@@ -286,14 +287,16 @@ nudge captures the mouse for scrolling, so a plain drag doesn't select.
 
 ## Sessions
 
-Every conversation is appended to a JSONL log under
-`~/.nudge/projects/<flattened-cwd>/<uuid>.jsonl`. `--resume <id>` restores it, with strict
-truncation of any incomplete trailing turn. `--list` shows this project's saved sessions,
-most-recent-first.
+Every conversation is stored in a SQLite database, `~/.nudge/nudge.db` (under
+`$NUDGE_HOME` when set). `--resume <ref>` restores a session; an unanswered trailing prompt
+is marked superseded, and tool calls an interrupted turn left unanswered get error results,
+so the transcript is one the API accepts. `--list` shows this directory's sessions,
+most-recent-first. See [Sessions: catalog and search](sessions.md) for what the catalog
+lists and how search matches.
 
 On API failure mid-turn the in-memory conversation rolls back to the last completed turn,
-so it always stays on a valid alternating-role boundary; the JSONL log is independent and
-append-only — it's the audit trail, not the API payload.
+so it always stays on a valid alternating-role boundary. A turn reaches the store only when
+it completes, so the store matches what the model is sent.
 
 ## Prompt caching
 
