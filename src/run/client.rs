@@ -22,6 +22,7 @@ use crate::tui::{self, Listing, OpenTarget, Opened, Opener, Reply};
 // Covers the host's shutdown after the lease closes, so a prompt `--resume` finds it gone.
 const EXIT_WAIT: Duration = Duration::from_secs(10);
 const GREETING_ROWS: usize = 50;
+const GREETING_LOG: &str = "greeting.log";
 const NO_KEY: &str = "Set ANTHROPIC_API_KEY (shell env, project .env, or ~/.nudge/config.env) to describe a session.";
 
 // Plain `nudge` opens the greeting; a flag that names what to open skips it. Each session
@@ -143,6 +144,7 @@ impl ClientOpener {
                     cwd.display().to_string(),
                     Arc::new(coding::open_store),
                     coding::is_live,
+                    open_greeting_log,
                 )
             });
         Ok(Self {
@@ -367,6 +369,14 @@ impl Opener for ClientOpener {
             .await?
         }
     }
+}
+
+fn open_greeting_log() -> Result<Box<dyn std::io::Write>> {
+    let path = coding::run_dir()?.join(GREETING_LOG);
+    Ok(Box::new(crate::logging::open_run_log(
+        &path,
+        chrono::Local::now(),
+    )?))
 }
 
 // Global, top-level sessions: recent ones for an empty query, else catalog matches.

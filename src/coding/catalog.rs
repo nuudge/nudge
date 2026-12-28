@@ -94,6 +94,19 @@ pub fn recent(
     })
 }
 
+// The card of the top-level session `id` belongs to: its own, or its root's for a child.
+pub fn root_card(
+    store: &SessionStore,
+    id: &str,
+    live: impl Fn(&str) -> bool,
+) -> Result<Option<SessionCard>> {
+    let catalog = Catalog::load(store)?;
+    let Some(i) = catalog.rows.iter().position(|r| r.row.id == id) else {
+        return Ok(None);
+    };
+    catalog.card(store, catalog.roots[i], &live).map(Some)
+}
+
 // Matches the query (fzf syntax) against each session's metadata as one bag: every positive
 // atom must match some field, no negated atom any (`Term` says how each field matches).
 // Sessions without a metadata hit fall back to their best transcript message by bm25

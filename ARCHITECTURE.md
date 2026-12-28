@@ -184,8 +184,12 @@ list, `ask(message)` and `reset_ask()` for the greeting's agent pane), whose `Li
 `ClientOpener`, whose `Link` is `Owner(OwnerHandle)`, `Guest(SocketClient)` or
 `Relay(RelayClient)`. Its `ask` drives the **greeting agent** (`run/greeting.rs`), a small
 tool loop of its own over `llm::Provider` rather than `run_agent`, since it runs before any
-session exists and writes nothing: it searches and inspects the catalog, then ends each round
-with `open` or with `ask`, whose candidates the greeting shows as suggestions. Its
+session exists and writes nothing but its log, `~/.nudge/run/greeting.log` (one line per
+model call, tool call and reply). Its tools are `InspectSession`, with the main agent's schema
+and `inspect_session::run` but every project unless the model asks otherwise, and its own
+`open` and `ask`, which end each round; the greeting shows `ask`'s candidates as
+suggestions. `open` and `ask` take only ids a tool result showed, a child's standing for its
+root. Summarized thinking reaches the Ask pane through the activity channel. Its
 conversation ends on `open` and on every showing of the greeting. Dropping a page drops
 its link: an owner page's lease closes and its session ends, a guest page only detaches.
 A page whose session ends closes, and the TUI exits when the last one does.

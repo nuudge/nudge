@@ -371,7 +371,7 @@ impl Greeting {
         }
     }
 
-    // What the agent is doing while it works, e.g. `searching "relay"`.
+    // What the agent is doing or thinking while it works, e.g. `searching "relay"`.
     pub(super) fn activity(&mut self, line: String) {
         self.said(Said::Activity(line));
     }
@@ -1375,18 +1375,20 @@ mod tests {
         press(&mut g, KeyCode::Tab);
         typed(&mut g, "the tap");
         press(&mut g, KeyCode::Enter);
+        g.activity("thinking: Look for a tap repo.".into());
         g.activity("searching \"homebrew tap\"".into());
         g.activity("inspecting 9dc6b45f".into());
         let rows = screen(&mut g, 120, 40);
         let order = [
             "> the tap",
+            "· thinking: Look for a tap repo.",
             "· searching \"homebrew tap\"",
             "· inspecting 9dc6b45f",
         ]
         .map(|needle| row_of(&rows, needle));
         assert!(order.is_sorted(), "{}", rows.join("\n"));
         let spin = SPINNER_FRAMES[0];
-        assert!(row_of(&rows, &format!("{spin} …")) > order[2]);
+        assert!(row_of(&rows, &format!("{spin} …")) > order[3]);
         g.answered(Reply {
             message: "Opening it.".into(),
             ..Reply::default()
