@@ -226,6 +226,8 @@ pub(super) struct Greeting {
     rows: Vec<Listing>,
     // The rows are the agent's candidates, not the catalog's.
     suggested: bool,
+    // The agent's candidates, which the filter narrows while they're shown.
+    suggestions: Vec<Listing>,
     total: usize,
     // 0 is Fresh; i + 1 is rows[i].
     pub(super) selected: usize,
@@ -257,6 +259,7 @@ impl Greeting {
             reset_ask: false,
             rows: Vec::new(),
             suggested: false,
+            suggestions: Vec::new(),
             total: 0,
             selected: 0,
             top: 0,
@@ -315,12 +318,56 @@ impl Greeting {
             }
         } else if !reply.candidates.is_empty() {
             self.filter.clear();
-            self.total = reply.candidates.len();
-            self.rows = reply.candidates;
+            self.suggestions = reply.candidates;
             self.suggested = true;
-            self.selected = 1;
-            self.top = 0;
+            self.narrow();
             self.focus = Focus::Catalog;
+        }
+    }
+
+    // The suggestions holding every word of the filter, case-insensitively, anywhere in
+    // their card or the agent's reason.
+    fn narrow(&mut self) {
+        let words: Vec<String> = self
+            .filter
+            .text
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        self.rows = self
+            .suggestions
+            .iter()
+            .filter(|l| {
+                let c = &l.card;
+                let text = [
+                    Some(c.id.as_str()),
+                    c.name.as_deref(),
+                    c.branch.as_deref(),
+                    Some(c.cwd.as_str()),
+                    c.summary.as_deref(),
+                    c.first_prompt.as_deref(),
+                    l.note.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+                words.iter().all(|w| text.contains(w.as_str()))
+            })
+            .cloned()
+            .collect();
+        self.total = self.rows.len();
+        self.selected = usize::from(!self.rows.is_empty());
+        self.top = 0;
+    }
+
+    // A filter edit narrows the suggestions in place, or else asks the catalog again.
+    fn filtered(&mut self) {
+        if self.suggested {
+            self.narrow();
+        } else {
+            self.refilter = true;
         }
     }
 
@@ -366,7 +413,9 @@ impl Greeting {
             Event::Paste(text) => {
                 self.focused()
                     .insert(&sanitize_span_text(text.lines().next().unwrap_or("")));
-                self.refilter |= self.focus == Focus::Catalog;
+                if self.focus == Focus::Catalog {
+                    self.filtered();
+                }
                 true
             }
             Event::Mouse(m) => {
@@ -441,11 +490,15 @@ impl Greeting {
             }
             KeyCode::Esc if !self.filter.text.is_empty() => {
                 self.filter.clear();
-                self.refilter = true;
+                self.filtered();
             }
             KeyCode::Esc if self.suggested => self.refilter = true,
             KeyCode::Esc => self.request = Some(Request::Back),
-            _ => self.refilter |= self.filter.edit(key),
+            _ => {
+                if self.filter.edit(key) {
+                    self.filtered();
+                }
+            }
         }
     }
 
@@ -993,6 +1046,45 @@ mod tests {
         assert!(row_of(&rows, "> find it") < row_of(&rows, "Which project?"));
         assert!(!g.asking);
         assert!(!g.suggested, "no candidates leave the list alone");
+    }
+
+    #[test]
+    fn the_filter_narrows_the_suggestions_without_searching_the_catalog() {
+        let mut g = greeting();
+        let mut tap = listing("cccccccc-dddd", Some("tap-setup"), false);
+        tap.note = Some("set up the homebrew tap".into());
+        let relay = listing("0e1b8a08-aaaa", Some("relay-fix"), false);
+        g.answered(Reply {
+            message: "One of these?".into(),
+            candidates: vec![tap, relay],
+            open: None,
+        });
+
+        typed(&mut g, "HOMEBREW tap");
+        assert!(!g.refilter, "the catalog isn't searched");
+        let text = screen(&mut g, 80, 24).join("\n");
+        assert!(
+            text.contains("tap-setup") && !text.contains("relay-fix"),
+            "{text}"
+        );
+        assert_eq!(
+            g.selected_target(),
+            OpenTarget::Resume {
+                id: "cccccccc-dddd".into()
+            }
+        );
+
+        press(&mut g, KeyCode::Esc);
+        assert!(g.filter.text.is_empty() && !g.refilter);
+        let text = screen(&mut g, 80, 24).join("\n");
+        assert!(
+            text.contains("╭ Suggested")
+                && text.contains("tap-setup")
+                && text.contains("relay-fix"),
+            "{text}"
+        );
+        press(&mut g, KeyCode::Esc);
+        assert!(g.refilter, "a second Esc goes back to all sessions");
     }
 
     #[test]

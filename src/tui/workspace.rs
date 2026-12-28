@@ -28,6 +28,7 @@ pub struct Opened<L> {
 }
 
 // A session row on the greeting; `note` says why a search matched it.
+#[derive(Clone)]
 pub struct Listing {
     pub card: SessionCard,
     pub note: Option<String>,

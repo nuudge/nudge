@@ -145,7 +145,8 @@ the highlighted border takes your typing; `Tab` moves between them.
   agent that finds it. The agent searches and inspects your sessions, then opens the one
   you mean or, when it isn't sure, asks: up to three candidates replace the list as
   **Suggested**, each noted with why it may be the one. `Enter` there opens the selected
-  one, and `Esc` brings back the full list. Typing in Ask again answers its question.
+  one. Typing in the filter narrows the suggestions; `Esc` clears it, then brings back the
+  full list. Typing in Ask again answers its question.
   `Enter` sends, `Esc` clears the message. Above the message line, the pane keeps the
   conversation: your messages, the agent's replies, and dimmed lines for each step it takes
   (`searching "homebrew tap"`, `inspecting 9dc6b45f`). It follows the newest line; `PgUp`
