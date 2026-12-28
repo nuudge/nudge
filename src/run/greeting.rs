@@ -5,6 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::coding::catalog::{self, SessionCard, one_line, truncate};
 use crate::coding::tools::inspect_session::{self, render_card, render_hit};
@@ -99,10 +100,11 @@ impl<P: Provider> Greeter<P> {
     }
 
     // The conversation ends when the agent opens a session. A failed message drops it too,
-    // since the failure may leave it half-written.
-    pub async fn ask(&self, message: String) -> Result<Reply> {
+    // since the failure may leave it half-written. Each read the agent makes is described to
+    // `activity` as it starts.
+    pub async fn ask(&self, message: String, activity: &UnboundedSender<String>) -> Result<Reply> {
         let mut chat = self.chat.take();
-        let reply = self.converse(&mut chat, message).await?;
+        let reply = self.converse(&mut chat, message, activity).await?;
         if reply.open.is_none() {
             self.chat.replace(chat);
         }
@@ -113,7 +115,12 @@ impl<P: Provider> Greeter<P> {
         self.chat.take();
     }
 
-    async fn converse(&self, chat: &mut Chat, message: String) -> Result<Reply> {
+    async fn converse(
+        &self,
+        chat: &mut Chat,
+        message: String,
+        activity: &UnboundedSender<String>,
+    ) -> Result<Reply> {
         chat.rounds += 1;
         if chat.rounds > MAX_ROUNDS {
             *chat = Chat::default();
@@ -187,6 +194,12 @@ impl<P: Provider> Greeter<P> {
                     &text
                 }));
             }
+            for (_, name, input) in &calls {
+                if let Some(line) = describe(name, input) {
+                    // The greeting may have stopped listening.
+                    _ = activity.send(line);
+                }
+            }
             let seen = std::mem::take(&mut chat.seen);
             let (results, end, seen) = self
                 .read(move |store| {
@@ -226,6 +239,20 @@ fn said(message: &str) -> Reply {
     Reply {
         message: message.into(),
         ..Reply::default()
+    }
+}
+
+// A read call as the user sees it; `open` and `ask` show as their outcome instead.
+fn describe(name: &str, input: &Value) -> Option<String> {
+    let arg = |key| input.get(key).and_then(Value::as_str).unwrap_or_default();
+    match name {
+        "find_sessions" => Some(format!("searching \"{}\"", arg("query"))),
+        "recent" => Some("listing recent sessions".into()),
+        "inspect" => Some(format!(
+            "inspecting {}",
+            arg("id").chars().take(8).collect::<String>()
+        )),
+        _ => None,
     }
 }
 
@@ -419,9 +446,14 @@ mod tests {
     use super::*;
     use crate::llm::{Response, Usage};
     use std::sync::Mutex;
+    use tokio::sync::mpsc;
 
     const RELAY: &str = "11111111-relay";
     const TAP: &str = "22222222-tap";
+
+    fn quiet() -> UnboundedSender<String> {
+        mpsc::unbounded_channel().0
+    }
 
     // Panics once its script runs out, so an unexpected model call fails the test.
     #[derive(Default)]
@@ -519,7 +551,7 @@ mod tests {
                 json!({"message": "This one?", "candidates": [{"id": RELAY, "reason": "fixed the relay"}]}),
             ),
         ]);
-        let reply = g.ask("the relay fix".into()).await.unwrap();
+        let reply = g.ask("the relay fix".into(), &quiet()).await.unwrap();
         assert_eq!(reply.message, "This one?");
         assert!(reply.open.is_none());
         let picked: Vec<(&str, Option<&str>)> = reply
@@ -544,8 +576,11 @@ mod tests {
             call("open", json!({"id": TAP})),
             text("new conversation"),
         ]);
-        assert_eq!(g.ask("the tap".into()).await.unwrap().message, "Which one?");
-        let reply = g.ask("the homebrew one".into()).await.unwrap();
+        assert_eq!(
+            g.ask("the tap".into(), &quiet()).await.unwrap().message,
+            "Which one?"
+        );
+        let reply = g.ask("the homebrew one".into(), &quiet()).await.unwrap();
         assert_eq!(reply.open, Some(OpenTarget::Resume { id: TAP.into() }));
         let requests = script.requests();
         let ContentBlock::ToolUse { id: ask_id, .. } = &requests[1][1].content[0] else {
@@ -562,7 +597,7 @@ mod tests {
         assert_eq!(tool_use_id, ask_id);
         assert_eq!(content, "user replied: the homebrew one");
 
-        g.ask("again".into()).await.unwrap();
+        g.ask("again".into(), &quiet()).await.unwrap();
         assert_eq!(
             script.requests()[2].len(),
             1,
@@ -580,7 +615,7 @@ mod tests {
             ),
             call("open", json!({"id": "fresh"})),
         ]);
-        let reply = g.ask("relay".into()).await.unwrap();
+        let reply = g.ask("relay".into(), &quiet()).await.unwrap();
         assert_eq!(reply.open, Some(OpenTarget::Fresh));
         let requests = script.requests();
         for (i, id) in [(1, RELAY), (2, "ghost")] {
@@ -595,10 +630,10 @@ mod tests {
     #[tokio::test]
     async fn plain_text_is_an_ask_without_candidates() {
         let (g, script) = greeter(vec![text("Which project?"), text(" ")]);
-        let reply = g.ask("that one".into()).await.unwrap();
+        let reply = g.ask("that one".into(), &quiet()).await.unwrap();
         assert_eq!(reply.message, "Which project?");
         assert!(reply.candidates.is_empty() && reply.open.is_none());
-        let empty = g.ask("nudge".into()).await.unwrap();
+        let empty = g.ask("nudge".into(), &quiet()).await.unwrap();
         assert_eq!(empty.message, UNCLEAR, "an empty answer gets a fallback");
         let sent = &script.requests()[1];
         assert!(
@@ -611,19 +646,19 @@ mod tests {
         let mut script = vec![call("recent", json!({})); MAX_CALLS];
         script.push(text("fresh start"));
         let (g, script) = greeter(script);
-        let reply = g.ask("anything".into()).await.unwrap();
+        let reply = g.ask("anything".into(), &quiet()).await.unwrap();
         assert_eq!(reply.message, OUT_OF_CALLS);
         assert_eq!(script.requests().len(), MAX_CALLS);
-        g.ask("again".into()).await.unwrap();
+        g.ask("again".into(), &quiet()).await.unwrap();
         assert_eq!(script.requests()[MAX_CALLS].len(), 1, "it started over");
     }
 
     #[tokio::test]
     async fn reset_and_the_round_cap_start_the_conversation_over() {
         let (g, script) = greeter(vec![text("a"), text("b")]);
-        g.ask("one".into()).await.unwrap();
+        g.ask("one".into(), &quiet()).await.unwrap();
         g.reset();
-        g.ask("two".into()).await.unwrap();
+        g.ask("two".into(), &quiet()).await.unwrap();
         assert_eq!(
             script.requests()[1].len(),
             1,
@@ -631,8 +666,38 @@ mod tests {
         );
 
         g.chat.borrow_mut().rounds = MAX_ROUNDS;
-        assert_eq!(g.ask("three".into()).await.unwrap().message, OUT_OF_ROUNDS);
+        assert_eq!(
+            g.ask("three".into(), &quiet()).await.unwrap().message,
+            OUT_OF_ROUNDS
+        );
         assert_eq!(script.requests().len(), 2, "no model call");
         assert!(g.chat.borrow().messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn each_read_is_reported_as_activity_in_order() {
+        let (g, _) = greeter(vec![
+            call("find_sessions", json!({"query": "homebrew tap"})),
+            [
+                call("recent", json!({})),
+                call("inspect", json!({"id": TAP})),
+            ]
+            .concat(),
+            call("open", json!({"id": TAP})),
+        ]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        g.ask("the tap".into(), &tx).await.unwrap();
+        let mut lines = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            lines.push(line);
+        }
+        assert_eq!(
+            lines,
+            [
+                "searching \"homebrew tap\"",
+                "listing recent sessions",
+                "inspecting 22222222"
+            ]
+        );
     }
 }

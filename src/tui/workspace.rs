@@ -49,8 +49,13 @@ pub trait Opener {
     fn open(&self, target: OpenTarget) -> impl Future<Output = Result<Opened<Self::Link>>>;
     // Recent sessions for an empty query, else the matches; with the total available.
     fn find(&self, query: &str) -> impl Future<Output = Result<(Vec<Listing>, usize)>> + 'static;
-    // The greeting's agent pane: one user message, one reply.
-    fn ask(&self, message: String) -> impl Future<Output = Result<Reply>>;
+    // The greeting's agent pane: one user message, one reply, and what the agent does on the
+    // way as lines sent to `activity`.
+    fn ask(
+        &self,
+        message: String,
+        activity: mpsc::UnboundedSender<String>,
+    ) -> impl Future<Output = Result<Reply>>;
     // Drops the agent's conversation; the next message starts a new one.
     fn reset_ask(&self);
 }
@@ -271,6 +276,13 @@ impl<L: SessionHandle> Workspace<L> {
         match reply {
             Ok(reply) => self.greeting.answered(reply),
             Err(e) => self.greeting.error = Some(format!("{e:#}")),
+        }
+    }
+
+    // Dropped once the user left the greeting, as its reply will be.
+    pub(super) fn activity(&mut self, line: String) {
+        if self.active.is_none() {
+            self.greeting.activity(line);
         }
     }
 

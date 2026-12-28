@@ -337,9 +337,13 @@ impl Opener for ClientOpener {
         async move { self.open_with(target, &options).await }
     }
 
-    async fn ask(&self, message: String) -> Result<Reply> {
+    async fn ask(
+        &self,
+        message: String,
+        activity: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Result<Reply> {
         match &self.greeter {
-            Some(greeter) => greeter.ask(message).await,
+            Some(greeter) => greeter.ask(message, &activity).await,
             None => Ok(Reply {
                 message: NO_KEY.into(),
                 ..Reply::default()
