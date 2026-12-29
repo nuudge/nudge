@@ -380,7 +380,7 @@ fn list(
     Ok(out)
 }
 
-fn render_card(card: &SessionCard, with_cwd: bool) -> String {
+pub(crate) fn render_card(card: &SessionCard, with_cwd: bool) -> String {
     let mut out = format!("{}  {}", card.id, card.name.as_deref().unwrap_or("-"));
     if let Some(branch) = &card.branch {
         out.push_str(&format!("  last seen on {branch}"));
@@ -444,7 +444,7 @@ fn search(
     Ok(out)
 }
 
-fn render_hit(hit: &Hit, with_cwd: bool) -> String {
+pub(crate) fn render_hit(hit: &Hit, with_cwd: bool) -> String {
     let field = match hit.field {
         Field::Name => "name",
         Field::Branch => "branch",

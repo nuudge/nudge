@@ -138,12 +138,28 @@ the highlighted border takes your typing; `Tab` moves between them.
   (or first prompt). Typing goes to the `/` filter line at the bottom of the pane, which
   [searches](sessions.md#session-search) session metadata, then transcripts, and selects
   the best match. `↑` `↓`
-  (`PgUp` `PgDn`, `Ctrl-P` `Ctrl-N`, the wheel) move, `Enter` opens, `Esc` clears the
+  (`PgUp` `PgDn`, `Ctrl-P` `Ctrl-N`, the wheel over the list) move, `Enter` opens, `Esc` clears the
   filter and, on an empty one, goes back to the session you came from. Opening a session
   works as [`--resume`](#sessions--resuming) does.
-- **Ask** takes a message describing a session, for an agent that finds it. The agent
-  isn't built yet: sending a message answers "The greeting agent is not available yet."
-  `Enter` sends, `Esc` clears the message.
+- **Ask** takes a message describing a session, such as "the relay reconnect fix", for an
+  agent that finds it. The agent reads your sessions in every project with the
+  [`InspectSession`](sessions.md) tool: it searches across them, searches inside a likely
+  one, and reads the transcript around a hit. Then it opens the one you mean or, when it
+  isn't sure, asks: up to three candidates replace the list as
+  **Suggested**, each noted with why it may be the one. When nothing convincing turns up, it
+  asks for something concrete instead, such as the project or roughly when. A subagent's
+  session stands for the session that spawned it. `Enter` there opens the selected
+  one. Typing in the filter narrows the suggestions; `Esc` clears it, then brings back the
+  full list. Typing in Ask again answers its question.
+  `Enter` sends, `Esc` clears the message. Above the message line, the pane keeps the
+  conversation: your messages, the agent's replies, and dimmed lines for each step it takes
+  (`searching "homebrew tap"`, `inspecting 9ffcddaa around 466`) and for a summary of its
+  thinking (`thinking: …`). It follows the newest line; `PgUp`
+  `PgDn` or the wheel over the pane scroll back. The agent runs on `claude-haiku-5-5`
+  (`NUDGE_GREETING_MODEL` picks another) with your `ANTHROPIC_API_KEY`, and makes up to
+  eight model calls per message; the list, its `/` filter and an empty message make none.
+  Each showing of the greeting starts a new conversation. Its model calls (latency and
+  tokens), tool calls and replies are logged to `~/.nudge/run/greeting.log`.
 
 `Ctrl-C` quits from either pane, as does `Ctrl-D` when the focused pane's input is empty.
 

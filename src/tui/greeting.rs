@@ -19,50 +19,48 @@ pub(super) enum Request {
     Quit,
 }
 
-const COLUMN_MAX: u16 = 86;
+const COLUMN_MAX: u16 = 120;
 const BADGE_HEIGHT: u16 = LOGO.len() as u16 + 1;
-const ASK_HEIGHT: u16 = 4;
-// Session list items, New session included; each is two rows.
-const MAX_ITEMS: usize = 6;
-const MIN_ITEMS: usize = 3;
+// Ask transcript lines, and session list items (New session included; each is two rows).
+const MIN_ASK: u16 = 3;
+const MIN_ITEMS: u16 = 3;
+// Spacing stays while it leaves the two panes this many rows.
+const ROOMY: u16 = 16;
 const MAX_ERROR_LINES: usize = 4;
+const WHEEL_LINES: isize = 3;
 
-// Where the greeting's column goes: bounded, centered both ways. A short terminal gives up
-// spacing first, then list items, then the full badge; the inputs always get their rows.
+// Where the greeting's column goes: bounded in width, filling the height, the transcript and
+// the list sharing what the fixed rows leave. A short terminal gives up spacing first, then
+// list items, then the full badge; the inputs always get their rows.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Plan {
     pub(super) column: Rect,
     pub(super) full_badge: bool,
     pub(super) gap: u16,
-    pub(super) items: usize,
+    pub(super) ask: u16,
+    pub(super) items: u16,
 }
 
 // `footer` is the status rows under Sessions: one, or a wrapped error's.
 pub(super) fn plan(area: Rect, footer: u16) -> Plan {
     let width = column_width(area);
-    let height = |full: bool, gap: u16, items: usize| {
-        (if full { BADGE_HEIGHT } else { 1 }) + ASK_HEIGHT + 3 + 2 * items as u16 + footer + 3 * gap
-    };
-    let badges: &[bool] = if width as usize >= LOGO[0].chars().count() {
-        &[true, false]
-    } else {
-        &[false]
-    };
-    let (full_badge, gap, items) = badges
-        .iter()
-        .flat_map(|&full| {
-            std::iter::once((full, 1, MAX_ITEMS)).chain(
-                (MIN_ITEMS..=MAX_ITEMS)
-                    .rev()
-                    .map(move |items| (full, 0, items)),
-            )
+    let fixed = |full: bool, gap: u16| (if full { BADGE_HEIGHT } else { 1 }) + 6 + footer + 3 * gap;
+    let fits_badge = width as usize >= LOGO[0].chars().count();
+    let (full_badge, gap) = [(true, 1, ROOMY), (true, 0, 0), (false, 0, 0)]
+        .into_iter()
+        .filter(|&(full, ..)| fits_badge || !full)
+        .find(|&(full, gap, roomy)| {
+            area.height >= fixed(full, gap) + roomy.max(MIN_ASK + 2 * MIN_ITEMS)
         })
-        .find(|&(full, gap, items)| height(full, gap, items) <= area.height)
-        .unwrap_or_else(|| {
-            let spare = area.height.saturating_sub(height(false, 0, 0)) / 2;
-            (false, 0, spare as usize)
-        });
-    let used = height(full_badge, gap, items).min(area.height);
+        .map_or((false, 0), |(full, gap, _)| (full, gap));
+    let free = area.height.saturating_sub(fixed(full_badge, gap));
+    // Too short for both minimums, the list keeps New session and Ask the rest.
+    let items = (free * 3 / 10)
+        .max(MIN_ITEMS)
+        .min(free.saturating_sub(MIN_ASK) / 2)
+        .max(1);
+    let ask = free.saturating_sub(2 * items);
+    let used = (fixed(full_badge, gap) + ask + 2 * items).min(area.height);
     Plan {
         column: Rect::new(
             area.x + (area.width - width) / 2,
@@ -72,6 +70,7 @@ pub(super) fn plan(area: Rect, footer: u16) -> Plan {
         ),
         full_badge,
         gap,
+        ask,
         items,
     }
 }
@@ -80,8 +79,8 @@ fn column_width(area: Rect) -> u16 {
     area.width.min(COLUMN_MAX)
 }
 
-// Word-wraps an error into at most `max` lines of `width`, ending in … if it runs over.
-fn wrap_error(text: &str, width: usize, max: usize) -> Vec<String> {
+// Word-wraps text into at most `max` lines of `width`, ending in … if it runs over.
+fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines: Vec<String> = Vec::new();
     for paragraph in text.lines() {
@@ -124,6 +123,13 @@ fn wrap_error(text: &str, width: usize, max: usize) -> Vec<String> {
 pub(super) enum Focus {
     Catalog,
     Agent,
+}
+
+// One entry of the Ask pane's transcript.
+enum Said {
+    You(String),
+    Agent(String),
+    Activity(String),
 }
 
 // Fixed text with a char cursor: the filter and the message box.
@@ -208,10 +214,20 @@ pub(super) struct Greeting {
     pub(super) focus: Focus,
     pub(super) filter: Field,
     pub(super) message: Field,
-    // The agent's latest reply.
-    pub(super) reply: Option<String>,
+    transcript: Vec<Said>,
+    // Transcript lines scrolled back from the newest; 0 follows it.
+    ask_scroll: usize,
+    // Where the panes were last drawn, for the wheel.
+    ask_area: Rect,
+    catalog_area: Rect,
     pub(super) asking: bool,
+    // Set on each showing; the run loop drops the agent's conversation.
+    pub(super) reset_ask: bool,
     rows: Vec<Listing>,
+    // The rows are the agent's candidates, not the catalog's.
+    suggested: bool,
+    // The agent's candidates, which the filter narrows while they're shown.
+    suggestions: Vec<Listing>,
     total: usize,
     // 0 is Fresh; i + 1 is rows[i].
     pub(super) selected: usize,
@@ -235,9 +251,15 @@ impl Greeting {
             focus: Focus::Catalog,
             filter: Field::default(),
             message: Field::default(),
-            reply: None,
+            transcript: Vec::new(),
+            ask_scroll: 0,
+            ask_area: Rect::default(),
+            catalog_area: Rect::default(),
             asking: false,
+            reset_ask: false,
             rows: Vec::new(),
+            suggested: false,
+            suggestions: Vec::new(),
             total: 0,
             selected: 0,
             top: 0,
@@ -253,12 +275,16 @@ impl Greeting {
     }
 
     // Each showing starts over in the catalog, unfiltered and reloaded, so liveness and new
-    // sessions are current.
+    // sessions are current, and with a new agent conversation.
     pub(super) fn reset(&mut self) {
         self.focus = Focus::Catalog;
         self.filter.clear();
         self.message.clear();
-        self.reply = None;
+        self.transcript.clear();
+        self.ask_scroll = 0;
+        self.asking = false;
+        self.reset_ask = true;
+        self.suggested = false;
         self.error = None;
         self.refilter = true;
     }
@@ -267,13 +293,92 @@ impl Greeting {
     pub(super) fn set_rows(&mut self, rows: Vec<Listing>, total: usize) {
         self.selected = usize::from(!self.filter.text.trim().is_empty() && !rows.is_empty());
         self.rows = rows;
+        self.suggested = false;
         self.total = total;
         self.top = 0;
     }
 
+    // Candidates replace the list, their top one selected; an open opens as a picked row does.
     pub(super) fn answered(&mut self, reply: Reply) {
         self.asking = false;
-        self.reply = Some(reply.message);
+        if !reply.message.is_empty() {
+            self.said(Said::Agent(reply.message));
+        }
+        if let Some(target) = reply.open {
+            if self.opening.is_none() {
+                self.opening = Some(match &target {
+                    OpenTarget::Resume { id } => self
+                        .rows
+                        .iter()
+                        .find(|r| &r.card.id == id)
+                        .map_or_else(|| id.chars().take(8).collect(), card_label),
+                    _ => "a new session".into(),
+                });
+                self.request = Some(Request::Open(target));
+            }
+        } else if !reply.candidates.is_empty() {
+            self.filter.clear();
+            self.suggestions = reply.candidates;
+            self.suggested = true;
+            self.narrow();
+            self.focus = Focus::Catalog;
+        }
+    }
+
+    // The suggestions holding every word of the filter, case-insensitively, anywhere in
+    // their card or the agent's reason.
+    fn narrow(&mut self) {
+        let words: Vec<String> = self
+            .filter
+            .text
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        self.rows = self
+            .suggestions
+            .iter()
+            .filter(|l| {
+                let c = &l.card;
+                let text = [
+                    Some(c.id.as_str()),
+                    c.name.as_deref(),
+                    c.branch.as_deref(),
+                    Some(c.cwd.as_str()),
+                    c.summary.as_deref(),
+                    c.first_prompt.as_deref(),
+                    l.note.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+                words.iter().all(|w| text.contains(w.as_str()))
+            })
+            .cloned()
+            .collect();
+        self.total = self.rows.len();
+        self.selected = usize::from(!self.rows.is_empty());
+        self.top = 0;
+    }
+
+    // A filter edit narrows the suggestions in place, or else asks the catalog again.
+    fn filtered(&mut self) {
+        if self.suggested {
+            self.narrow();
+        } else {
+            self.refilter = true;
+        }
+    }
+
+    // What the agent is doing or thinking while it works, e.g. `searching "relay"`.
+    pub(super) fn activity(&mut self, line: String) {
+        self.said(Said::Activity(line));
+    }
+
+    fn said(&mut self, said: Said) {
+        self.transcript.push(said);
+        self.ask_scroll = 0;
     }
 
     pub(super) fn selected_target(&self) -> OpenTarget {
@@ -308,14 +413,26 @@ impl Greeting {
             Event::Paste(text) => {
                 self.focused()
                     .insert(&sanitize_span_text(text.lines().next().unwrap_or("")));
-                self.refilter |= self.focus == Focus::Catalog;
+                if self.focus == Focus::Catalog {
+                    self.filtered();
+                }
                 true
             }
-            Event::Mouse(m) => match m.kind {
-                MouseEventKind::ScrollUp => self.step(-1),
-                MouseEventKind::ScrollDown => self.step(1),
-                _ => false,
-            },
+            Event::Mouse(m) => {
+                let up = match m.kind {
+                    MouseEventKind::ScrollUp => true,
+                    MouseEventKind::ScrollDown => false,
+                    _ => return false,
+                };
+                let at = Position::new(m.column, m.row);
+                if self.ask_area.contains(at) {
+                    self.scroll_back(if up { WHEEL_LINES } else { -WHEEL_LINES })
+                } else if self.catalog_area.contains(at) {
+                    self.step(if up { -1 } else { 1 })
+                } else {
+                    false
+                }
+            }
             Event::Resize(..) => true,
             _ => false,
         }
@@ -326,6 +443,12 @@ impl Greeting {
             .selected
             .saturating_add_signed(delta)
             .min(self.rows.len());
+        true
+    }
+
+    // Render clamps it to the transcript's length.
+    fn scroll_back(&mut self, lines: isize) -> bool {
+        self.ask_scroll = self.ask_scroll.saturating_add_signed(lines);
         true
     }
 
@@ -367,19 +490,29 @@ impl Greeting {
             }
             KeyCode::Esc if !self.filter.text.is_empty() => {
                 self.filter.clear();
-                self.refilter = true;
+                self.filtered();
             }
+            KeyCode::Esc if self.suggested => self.refilter = true,
             KeyCode::Esc => self.request = Some(Request::Back),
-            _ => self.refilter |= self.filter.edit(key),
+            _ => {
+                if self.filter.edit(key) {
+                    self.filtered();
+                }
+            }
         }
     }
 
     fn agent_key(&mut self, key: KeyEvent) {
+        let page = self.ask_area.height.saturating_sub(3).max(1) as isize;
         match key.code {
             KeyCode::Enter if !self.asking && !self.message.text.trim().is_empty() => {
                 self.asking = true;
-                self.request = Some(Request::Ask(self.message.take()));
+                let message = self.message.take();
+                self.said(Said::You(message.clone()));
+                self.request = Some(Request::Ask(message));
             }
+            KeyCode::PageUp => _ = self.scroll_back(page),
+            KeyCode::PageDown => _ = self.scroll_back(-page),
             KeyCode::Esc => self.message.clear(),
             _ => _ = self.message.edit(key),
         }
@@ -401,7 +534,7 @@ impl Greeting {
     pub(super) fn render(&mut self, f: &mut ratatui::Frame, open: &[String]) {
         // Inside the footer's one-column indent.
         let error_lines = match (&self.opening, &self.error) {
-            (None, Some(e)) => wrap_error(e, column_width(f.area()) as usize - 1, MAX_ERROR_LINES),
+            (None, Some(e)) => wrap(e, column_width(f.area()) as usize - 1, MAX_ERROR_LINES),
             _ => Vec::new(),
         };
         let plan = plan(f.area(), error_lines.len().max(1) as u16);
@@ -409,13 +542,14 @@ impl Greeting {
         let [badge, _, agent, _, catalog, _, footer] = Layout::vertical([
             Constraint::Length(if plan.full_badge { BADGE_HEIGHT } else { 1 }),
             gap,
-            Constraint::Length(ASK_HEIGHT),
+            Constraint::Length(3 + plan.ask),
             gap,
-            Constraint::Length(3 + 2 * plan.items as u16),
+            Constraint::Length(3 + 2 * plan.items),
             gap,
             Constraint::Length(error_lines.len().max(1) as u16),
         ])
         .areas(plan.column);
+        (self.ask_area, self.catalog_area) = (agent, catalog);
         let width = plan.column.width as usize;
         let theme = &self.theme;
         let version = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -441,28 +575,22 @@ impl Greeting {
         let inner = block.inner(agent);
         f.render_widget(block, agent);
         let [said, typed] =
-            Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
-        let said_line = if self.asking {
-            let spin = SPINNER_FRAMES[self.spinner_frame % SPINNER_FRAMES.len()];
-            Line::styled(format!("{spin} …"), theme.muted)
-        } else if let Some(reply) = &self.reply {
-            Line::raw(truncate_chars(
-                &sanitize_span_text(reply),
-                inner.width as usize,
-            ))
-        } else {
-            Line::styled(
-                truncate_chars(
-                    "Describe a session to find it, e.g. \"the relay reconnect fix\"",
-                    inner.width as usize,
-                ),
-                theme.hint,
-            )
-        };
-        f.render_widget(Paragraph::new(said_line), said);
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+        let lines = self.transcript_lines(said.width as usize);
+        let bottom = lines.len().saturating_sub(said.height as usize);
+        self.ask_scroll = self.ask_scroll.min(bottom);
+        f.render_widget(
+            Paragraph::new(lines).scroll(((bottom - self.ask_scroll) as u16, 0)),
+            said,
+        );
         let message_cursor = self.input_line(f, typed, "> ", Focus::Agent);
 
-        let block = self.pane("Sessions", Focus::Catalog);
+        let title = if self.suggested {
+            "Suggested"
+        } else {
+            "Sessions"
+        };
+        let block = self.pane(title, Focus::Catalog);
         let inner = block.inner(catalog);
         f.render_widget(block, catalog);
         let [list, filter] =
@@ -496,8 +624,13 @@ impl Greeting {
                 String::new()
             };
             let hint = match self.focus {
+                Focus::Catalog if self.suggested => {
+                    " ↑↓ select · Enter open · Esc all sessions · Ctrl-C quit"
+                }
                 Focus::Catalog => " ↑↓ select · Enter open · Tab ask · Esc back · Ctrl-C quit",
-                Focus::Agent => " Enter send · Tab sessions · Esc clear · Ctrl-C quit",
+                Focus::Agent => {
+                    " Enter send · PgUp/PgDn scroll · Tab sessions · Esc clear · Ctrl-C quit"
+                }
             };
             let room = width.saturating_sub(count.chars().count());
             let hint = truncate_chars(hint, room);
@@ -509,6 +642,52 @@ impl Greeting {
             ])
         };
         f.render_widget(Paragraph::new(status), footer);
+    }
+
+    // The whole transcript wrapped to `width`; a spinner ends it while the agent works.
+    fn transcript_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let theme = &self.theme;
+        let indented = |text: &str, prefix: &'static str, lead: Style, style: Style| {
+            wrap(text, width.saturating_sub(2), usize::MAX)
+                .into_iter()
+                .enumerate()
+                .map(move |(i, line)| {
+                    Line::from(vec![
+                        Span::styled(if i == 0 { prefix } else { "  " }, lead),
+                        Span::styled(line, style),
+                    ])
+                })
+        };
+        let mut lines = Vec::new();
+        for said in &self.transcript {
+            match said {
+                Said::You(text) => {
+                    if !lines.is_empty() {
+                        lines.push(Line::raw(""));
+                    }
+                    lines.extend(indented(text, "> ", theme.accent, Style::default()));
+                }
+                Said::Activity(text) => {
+                    lines.extend(indented(text, "· ", theme.muted, theme.muted))
+                }
+                Said::Agent(text) => {
+                    lines.extend(wrap(text, width, usize::MAX).into_iter().map(Line::raw))
+                }
+            }
+        }
+        if self.asking {
+            let spin = SPINNER_FRAMES[self.spinner_frame % SPINNER_FRAMES.len()];
+            lines.push(Line::styled(format!("{spin} …"), theme.muted));
+        } else if lines.is_empty() {
+            lines.push(Line::styled(
+                truncate_chars(
+                    "Describe a session to find it, e.g. \"the relay reconnect fix\"",
+                    width,
+                ),
+                theme.hint,
+            ));
+        }
+        lines
     }
 
     // Draws a prompt and its field; returns where the cursor goes when the pane has focus.
@@ -850,16 +1029,127 @@ mod tests {
         let mut g = greeting();
         press(&mut g, KeyCode::Tab);
         press(&mut g, KeyCode::Enter);
+        typed(&mut g, "  ");
+        press(&mut g, KeyCode::Enter);
+        press(&mut g, KeyCode::Down);
         assert_eq!(g.request, None, "nothing to send");
+        g.message.clear();
         typed(&mut g, "find it");
         press(&mut g, KeyCode::Enter);
         assert_eq!(g.request, Some(Request::Ask("find it".into())));
         assert!(g.message.text.is_empty() && g.asking);
         g.answered(Reply {
-            message: "not yet".into(),
+            message: "Which project?".into(),
+            ..Reply::default()
         });
-        assert_eq!(g.reply.as_deref(), Some("not yet"));
+        let rows = screen(&mut g, 80, 24);
+        assert!(row_of(&rows, "> find it") < row_of(&rows, "Which project?"));
         assert!(!g.asking);
+        assert!(!g.suggested, "no candidates leave the list alone");
+    }
+
+    #[test]
+    fn the_filter_narrows_the_suggestions_without_searching_the_catalog() {
+        let mut g = greeting();
+        let mut tap = listing("cccccccc-dddd", Some("tap-setup"), false);
+        tap.note = Some("set up the homebrew tap".into());
+        let relay = listing("0e1b8a08-aaaa", Some("relay-fix"), false);
+        g.answered(Reply {
+            message: "One of these?".into(),
+            candidates: vec![tap, relay],
+            open: None,
+        });
+
+        typed(&mut g, "HOMEBREW tap");
+        assert!(!g.refilter, "the catalog isn't searched");
+        let text = screen(&mut g, 80, 24).join("\n");
+        assert!(
+            text.contains("tap-setup") && !text.contains("relay-fix"),
+            "{text}"
+        );
+        assert_eq!(
+            g.selected_target(),
+            OpenTarget::Resume {
+                id: "cccccccc-dddd".into()
+            }
+        );
+
+        press(&mut g, KeyCode::Esc);
+        assert!(g.filter.text.is_empty() && !g.refilter);
+        let text = screen(&mut g, 80, 24).join("\n");
+        assert!(
+            text.contains("╭ Suggested")
+                && text.contains("tap-setup")
+                && text.contains("relay-fix"),
+            "{text}"
+        );
+        press(&mut g, KeyCode::Esc);
+        assert!(g.refilter, "a second Esc goes back to all sessions");
+    }
+
+    #[test]
+    fn candidates_replace_the_list_with_their_reasons_and_esc_restores_it() {
+        let mut g = greeting();
+        press(&mut g, KeyCode::Tab);
+        let mut candidate = listing("cccccccc-dddd", Some("tap-setup"), false);
+        candidate.note = Some("set up the homebrew tap".into());
+        g.answered(Reply {
+            message: "One of these?".into(),
+            candidates: vec![candidate],
+            open: None,
+        });
+        assert_eq!(g.focus, Focus::Catalog, "focus moves to the list");
+        assert_eq!(
+            g.selected_target(),
+            OpenTarget::Resume {
+                id: "cccccccc-dddd".into()
+            }
+        );
+        let text = screen(&mut g, 80, 24).join("\n");
+        assert!(text.contains("╭ Suggested"), "{text}");
+        assert!(text.contains("set up the homebrew tap"), "{text}");
+        assert!(!text.contains("relay-fix"), "{text}");
+        assert!(text.contains("Esc all sessions"), "{text}");
+
+        g.refilter = false;
+        press(&mut g, KeyCode::Esc);
+        assert!(g.refilter && g.request.is_none(), "Esc reloads the list");
+        g.set_rows(vec![listing("0e1b8a08-aaaa", Some("relay-fix"), true)], 1);
+        let text = screen(&mut g, 80, 24).join("\n");
+        assert!(
+            text.contains("╭ Sessions") && text.contains("relay-fix"),
+            "{text}"
+        );
+        press(&mut g, KeyCode::Esc);
+        assert_eq!(g.request, Some(Request::Back));
+    }
+
+    #[test]
+    fn the_agents_open_opens_the_session_and_showing_again_resets_the_agent() {
+        let mut g = greeting();
+        g.answered(Reply {
+            open: Some(OpenTarget::Resume {
+                id: "0e1b8a08-aaaa".into(),
+            }),
+            ..Reply::default()
+        });
+        assert_eq!(
+            g.request,
+            Some(Request::Open(OpenTarget::Resume {
+                id: "0e1b8a08-aaaa".into()
+            }))
+        );
+        assert_eq!(g.opening.as_deref(), Some("relay-fix"));
+
+        g.asking = true;
+        g.activity("searching \"relay\"".into());
+        g.reset();
+        assert!(g.reset_ask && !g.asking);
+        let text = screen(&mut g, 80, 24).join("\n");
+        assert!(
+            !text.contains("searching") && text.contains("Describe a session"),
+            "reset clears the transcript:\n{text}"
+        );
     }
 
     #[test]
@@ -893,27 +1183,28 @@ mod tests {
     #[test]
     fn short_terminals_give_up_spacing_then_items_then_the_full_badge() {
         let at = |w, h| plan(Rect::new(0, 0, w, h), 1);
+        let shape = |p: &Plan| (p.full_badge, p.gap, p.ask, p.items);
         let roomy = at(120, 40);
-        assert_eq!(
-            (roomy.full_badge, roomy.gap, roomy.items),
-            (true, 1, MAX_ITEMS)
-        );
-        assert_eq!(
-            roomy.column,
-            Rect::new(17, 5, 86, 29),
-            "bounded and centered"
-        );
+        assert_eq!(shape(&roomy), (true, 1, 10, 7));
+        assert_eq!(roomy.column, Rect::new(0, 0, 120, 40), "fills the height");
         let standard = at(80, 24);
-        assert_eq!(
-            (standard.full_badge, standard.gap, standard.items),
-            (true, 0, 5)
-        );
+        assert_eq!(shape(&standard), (true, 0, 5, 3));
         assert_eq!(standard.column, Rect::new(0, 0, 80, 24));
-        let short = at(80, 18);
-        assert_eq!((short.full_badge, short.gap, short.items), (false, 0, 4));
-        let tiny = at(80, 12);
-        assert_eq!((tiny.full_badge, tiny.items), (false, 1));
+        assert_eq!(shape(&at(80, 18)), (false, 0, 4, 3));
+        assert_eq!(shape(&at(80, 12)), (false, 0, 2, 1), "New session stays");
         assert!(!at(30, 40).full_badge, "the art is wider than the terminal");
+    }
+
+    #[test]
+    fn ask_grows_on_tall_terminals_and_keeps_a_few_lines_on_short_ones() {
+        let at = |h| plan(Rect::new(0, 0, 120, h), 1);
+        assert_eq!((at(60).ask, at(60).items), (18, 13));
+        assert_eq!((at(17).ask, at(17).items), (MIN_ASK, MIN_ITEMS));
+        for h in 17..=60 {
+            let p = at(h);
+            assert!(p.ask >= MIN_ASK && p.items >= MIN_ITEMS, "{h}: {p:?}");
+            assert!(p.ask >= p.items, "Ask has the larger share at {h}: {p:?}");
+        }
     }
 
     #[test]
@@ -952,7 +1243,7 @@ mod tests {
     #[test]
     fn a_wide_terminal_keeps_the_column_bounded_and_centered() {
         let rows = screen(&mut greeting(), 200, 50);
-        let (left, right) = (57, 57 + 86);
+        let (left, right) = (40, 40 + 120);
         for row in &rows {
             let cells: Vec<char> = row.chars().collect();
             assert!(
@@ -976,7 +1267,8 @@ mod tests {
         g.set_rows(many, 20);
         let rows = screen(&mut g, 120, 40);
         let shown = rows.iter().filter(|r| r.contains("○ s")).count();
-        assert_eq!(shown, MAX_ITEMS - 1, "New session takes the first item");
+        let items = plan(Rect::new(0, 0, 120, 40), 1).items as usize;
+        assert_eq!(shown, items - 1, "New session takes the first item");
         for _ in 0..12 {
             press(&mut g, KeyCode::Down);
         }
@@ -1014,9 +1306,9 @@ mod tests {
             if (w, h) == (80, 24) {
                 let p = plan(Rect::new(0, 0, w, h), 3);
                 assert_eq!(
-                    (p.full_badge, p.items),
-                    (true, 4),
-                    "the list gave up a row pair"
+                    (p.full_badge, p.ask, p.items),
+                    (true, MIN_ASK, MIN_ITEMS),
+                    "the transcript gave up rows"
                 );
             }
             press(&mut g, KeyCode::Down);
@@ -1026,18 +1318,147 @@ mod tests {
 
     #[test]
     fn an_error_past_four_lines_ends_in_an_ellipsis_and_long_words_break() {
-        let lines = wrap_error(&"word ".repeat(40), 20, 4);
+        let lines = wrap(&"word ".repeat(40), 20, 4);
         assert_eq!(lines.len(), 4);
         assert!(
             lines[3].ends_with('…') && lines[3].chars().count() <= 20,
             "{lines:?}"
         );
         assert_eq!(
-            wrap_error("abcdefghij", 4, 4),
+            wrap("abcdefghij", 4, 4),
             ["abcd", "efgh", "ij"],
             "a word wider than the line breaks"
         );
-        assert_eq!(wrap_error("a\nb", 10, 4), ["a", "b"], "newlines are kept");
+        assert_eq!(wrap("a\nb", 10, 4), ["a", "b"], "newlines are kept");
+    }
+
+    fn wheel(g: &mut Greeting, kind: MouseEventKind, at: Rect) {
+        g.handle_input(Event::Mouse(crossterm::event::MouseEvent {
+            kind,
+            column: at.x + 2,
+            row: at.y + 1,
+            modifiers: KeyModifiers::NONE,
+        }));
+    }
+
+    // The rows from the Ask pane's top border to its input line.
+    fn ask_pane(rows: &[String]) -> String {
+        let top = row_of(rows, "╭ Ask");
+        let input = top + rows[top..].iter().position(|r| r.contains("│ > ")).unwrap();
+        rows[top..=input].join("\n")
+    }
+
+    const LONG_REPLY: &str = "I found three sessions about the relay: one fixed the reconnect \
+        after a laptop sleeps, one added pairing codes, and one moved the relay to Cloudflare \
+        Workers. Pick one below, or tell me more about what you were doing then.";
+
+    #[test]
+    fn a_long_reply_wraps_in_full() {
+        let mut g = greeting();
+        g.answered(Reply {
+            message: LONG_REPLY.into(),
+            ..Reply::default()
+        });
+        let pane = ask_pane(&screen(&mut g, 80, 24));
+        let shown: String = pane
+            .lines()
+            .flat_map(|r| r.trim_matches(|c| c == '│' || c == ' ').split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(shown.contains(LONG_REPLY), "{pane}");
+        assert!(!pane.contains('…'), "{pane}");
+    }
+
+    #[test]
+    fn activity_shows_in_order_above_the_spinner_while_the_agent_works() {
+        let mut g = greeting();
+        press(&mut g, KeyCode::Tab);
+        typed(&mut g, "the tap");
+        press(&mut g, KeyCode::Enter);
+        g.activity("thinking: Look for a tap repo.".into());
+        g.activity("searching \"homebrew tap\"".into());
+        g.activity("inspecting 9dc6b45f".into());
+        let rows = screen(&mut g, 120, 40);
+        let order = [
+            "> the tap",
+            "· thinking: Look for a tap repo.",
+            "· searching \"homebrew tap\"",
+            "· inspecting 9dc6b45f",
+        ]
+        .map(|needle| row_of(&rows, needle));
+        assert!(order.is_sorted(), "{}", rows.join("\n"));
+        let spin = SPINNER_FRAMES[0];
+        assert!(row_of(&rows, &format!("{spin} …")) > order[3]);
+        g.answered(Reply {
+            message: "Opening it.".into(),
+            ..Reply::default()
+        });
+        let rows = screen(&mut g, 120, 40);
+        assert!(row_of(&rows, "Opening it.") > row_of(&rows, "· inspecting"));
+        assert!(!ask_pane(&rows).contains(spin), "the spinner is gone");
+    }
+
+    // A transcript longer than the 80×24 pane's five lines.
+    fn chatty() -> Greeting {
+        let mut g = greeting();
+        press(&mut g, KeyCode::Tab);
+        for i in 0..10 {
+            g.activity(format!("step {i}"));
+        }
+        g
+    }
+
+    #[test]
+    fn the_transcript_follows_new_lines_and_pages_back() {
+        let mut g = chatty();
+        let pane = ask_pane(&screen(&mut g, 80, 24));
+        assert!(
+            pane.contains("step 9") && !pane.contains("step 4"),
+            "{pane}"
+        );
+        press(&mut g, KeyCode::PageUp);
+        let pane = ask_pane(&screen(&mut g, 80, 24));
+        assert!(
+            pane.contains("step 4") && !pane.contains("step 9"),
+            "{pane}"
+        );
+        for _ in 0..5 {
+            press(&mut g, KeyCode::PageUp);
+        }
+        let pane = ask_pane(&screen(&mut g, 80, 24));
+        assert!(pane.contains("step 0"), "stops at the top:\n{pane}");
+        press(&mut g, KeyCode::PageDown);
+        let pane = ask_pane(&screen(&mut g, 80, 24));
+        assert!(pane.contains("step 5"), "one page back down:\n{pane}");
+        g.activity("step 10".into());
+        let pane = ask_pane(&screen(&mut g, 80, 24));
+        assert!(pane.contains("step 10"), "a new line follows:\n{pane}");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_pane_under_the_pointer() {
+        let mut g = chatty();
+        let many = (0..20)
+            .map(|i| listing(&format!("{i:08}-x"), Some(&format!("s{i}")), false))
+            .collect();
+        g.set_rows(many, 20);
+        screen(&mut g, 80, 24);
+        let (ask, catalog) = (g.ask_area, g.catalog_area);
+        wheel(&mut g, MouseEventKind::ScrollUp, ask);
+        let pane = ask_pane(&screen(&mut g, 80, 24));
+        assert!(
+            pane.contains("step 6") && !pane.contains("step 9"),
+            "{pane}"
+        );
+        assert_eq!(g.selected, 0, "the list stays");
+        wheel(&mut g, MouseEventKind::ScrollDown, catalog);
+        wheel(&mut g, MouseEventKind::ScrollDown, catalog);
+        assert_eq!(g.selected, 2);
+        let pane = ask_pane(&screen(&mut g, 80, 24));
+        assert!(pane.contains("step 6"), "the transcript stays:\n{pane}");
+        wheel(&mut g, MouseEventKind::ScrollDown, ask);
+        let pane = ask_pane(&screen(&mut g, 80, 24));
+        assert!(pane.contains("step 9"), "{pane}");
     }
 
     // `cargo test greeting_snapshot -- --ignored --nocapture` prints the screens.
@@ -1050,6 +1471,21 @@ mod tests {
         let mut g = greeting();
         g.error = Some(LONG_ERROR.into());
         println!("80×24, an error\n{}", screen(&mut g, 80, 24).join("\n"));
+        let mut g = greeting();
+        press(&mut g, KeyCode::Tab);
+        typed(&mut g, "the relay fix");
+        press(&mut g, KeyCode::Enter);
+        g.activity("searching \"relay reconnect\"".into());
+        g.answered(Reply {
+            message: LONG_REPLY.into(),
+            ..Reply::default()
+        });
+        typed(&mut g, "the sleep one");
+        press(&mut g, KeyCode::Enter);
+        g.activity("inspecting 0e1b8a08".into());
+        for (w, h) in [(120, 40), (80, 24)] {
+            println!("{w}×{h}, asking\n{}\n", screen(&mut g, w, h).join("\n"));
+        }
     }
 
     #[test]

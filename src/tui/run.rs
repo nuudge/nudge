@@ -15,6 +15,7 @@ use std::future::Future;
 use std::io::{self, Stdout, Write};
 use std::pin::Pin;
 use std::task::Poll;
+use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
 use crate::core::{ClientIdentity, SessionHandle};
@@ -55,6 +56,13 @@ async fn settled<T>(pending: &mut Option<Pending<'_, T>>) -> Result<T> {
     }
 }
 
+async fn next_line(lines: &mut Option<mpsc::UnboundedReceiver<String>>) -> Option<String> {
+    match lines {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn run_loop<O: Opener>(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     opener: &O,
@@ -67,13 +75,23 @@ async fn run_loop<O: Opener>(
     // A newer query replaces the search in flight.
     let mut finding: Option<Pending<'_, (Vec<Listing>, usize)>> = None;
     let mut asking: Option<Pending<'_, Reply>> = None;
+    let mut activity: Option<mpsc::UnboundedReceiver<String>> = None;
 
     let mut redraw = true;
     loop {
         match ws.take_request() {
             Some(Request::Open(target)) => opening = Some(Box::pin(opener.open(target))),
-            Some(Request::Ask(message)) => asking = Some(Box::pin(opener.ask(message))),
+            Some(Request::Ask(message)) => {
+                let (tx, rx) = mpsc::unbounded_channel();
+                asking = Some(Box::pin(opener.ask(message, tx)));
+                activity = Some(rx);
+            }
             _ => {}
+        }
+        if std::mem::take(&mut ws.greeting.reset_ask) {
+            asking = None;
+            activity = None;
+            opener.reset_ask();
         }
         if std::mem::take(&mut ws.greeting.refilter) {
             finding = Some(Box::pin(opener.find(&ws.greeting.filter.text)));
@@ -141,15 +159,19 @@ async fn run_loop<O: Opener>(
                 }
                 redraw = ws.active.is_none();
             }
+            Some(line) = next_line(&mut activity) => {
+                ws.activity(line);
+                redraw = ws.active.is_none();
+            }
             reply = settled(&mut asking) => {
                 asking = None;
-                match reply {
-                    Ok(reply) => ws.greeting.answered(reply),
-                    Err(e) => {
-                        ws.greeting.asking = false;
-                        ws.greeting.error = Some(format!("{e:#}"));
+                // select! may pick the reply before lines sent just ahead of it.
+                if let Some(mut rx) = activity.take() {
+                    while let Ok(line) = rx.try_recv() {
+                        ws.activity(line);
                     }
                 }
+                ws.answered(reply);
                 redraw = ws.active.is_none();
             }
             result = settled(&mut opening) => {
