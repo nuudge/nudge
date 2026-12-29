@@ -146,8 +146,9 @@ the highlighted border takes your typing; `Tab` moves between them.
   [`InspectSession`](sessions.md) tool: it searches across them, searches inside a likely
   one, and reads the transcript around a hit. Then it opens the one you mean or, when it
   isn't sure, asks: up to three candidates replace the list as
-  **Suggested**, each noted with why it may be the one. A subagent's session stands for the
-  session that spawned it. `Enter` there opens the selected
+  **Suggested**, each noted with why it may be the one. When nothing convincing turns up, it
+  asks for something concrete instead, such as the project or roughly when. A subagent's
+  session stands for the session that spawned it. `Enter` there opens the selected
   one. Typing in the filter narrows the suggestions; `Esc` clears it, then brings back the
   full list. Typing in Ask again answers its question.
   `Enter` sends, `Esc` clears the message. Above the message line, the pane keeps the
