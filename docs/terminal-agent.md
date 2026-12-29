@@ -131,6 +131,12 @@ OPTIONS:
 Plain `nudge` opens a greeting page instead of a session. It has two panes, and the one with
 the highlighted border takes your typing; `Tab` moves between them.
 
+<p align="center">
+  <img src="assets/nudge-greeting-page.png" alt="the nudge greeting page: a Sessions pane with New session above recent sessions from every project, each with its state, last activity, directory, branch and summary, and an Ask pane for finding a session by describing it" width="800">
+  <br>
+  <em>Start a new session, reopen a recent one, or ask for one by describing it.</em>
+</p>
+
 - **Sessions** (focused at start). **New session** is selected, so `Enter` starts one in
   the current directory right away. Below it are your recent sessions from every project,
   newest first: name (or short id), `●` running or `○` ended, when it was last active, its
