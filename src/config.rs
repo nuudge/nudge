@@ -63,8 +63,8 @@ fn ensure_global_config(path: &Path) -> Result<()> {
 // The test below pins its values to the code constants.
 const TEMPLATE: &str = include_str!("../config.env.example");
 
-/// `NUDGE_THINKING` and `NUDGE_NAME` are read outside this struct because the guest
-/// `--attach` path needs them without an API key.
+/// `NUDGE_THINKING` and `NUDGE_NAME` are read outside this struct because the TUI client
+/// needs them without an API key.
 pub struct Config {
     pub anthropic_api_key: String,
     pub relay: Option<String>,
@@ -88,7 +88,7 @@ impl Config {
     }
 }
 
-/// A free function so the keyless guest `--attach` path resolves it identically.
+/// A free function so the TUI client, which may have no API key, resolves it identically.
 pub fn default_model() -> String {
     nonempty_var("NUDGE_MODEL").unwrap_or_else(|| FALLBACK_MODEL.into())
 }
@@ -139,7 +139,7 @@ pub enum ThemeMode {
     Light,
 }
 
-/// A free function so the keyless guest `--attach` path resolves it identically.
+/// A free function so the TUI client, which may have no API key, resolves it identically.
 pub fn theme_mode() -> Result<ThemeMode> {
     parse_theme_mode(nonempty_var("NUDGE_THEME").as_deref())
 }
